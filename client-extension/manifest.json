@@ -1,0 +1,12 @@
+{
+  "display_name": "绘幕 (CineFrame)",
+  "loading_order": 12,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "lndex",
+  "version": "2.1.0",
+  "homePage": "https://github.com/lndexx33/st-cineframe",
+  "i18n": {}
+}

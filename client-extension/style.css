@@ -1,0 +1,263 @@
+/**
+ * 绘幕 (CineFrame) v2.0 宿主层样式
+ * 风格定位：Studio Cine-Inspector（自适应酒馆任意明暗主题，零突兀硬编码杂色）
+ * 核心工作台与画框全部运行在独立 Shadow DOM 中，本文件仅作用于宿主层入口元素。
+ */
+
+.cf-mes-btn {
+  --cf-host-accent: #0f766e;
+  --cf-host-accent-soft: rgba(15, 118, 110, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 26px;
+  block-size: 26px;
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  vertical-align: middle;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: opacity 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.cf-mes-btn:hover {
+  opacity: 1;
+  color: var(--cf-host-accent);
+  background: var(--cf-host-accent-soft);
+}
+
+.cf-mes-btn:focus-visible {
+  outline: 2px solid var(--cf-host-accent);
+  outline-offset: 2px;
+  opacity: 1;
+}
+
+.cf-mes-btn.is-busy {
+  color: var(--cf-host-accent);
+  opacity: 1;
+}
+
+.cf-mes-btn svg {
+  display: block;
+  inline-size: 14px;
+  block-size: 14px;
+  pointer-events: none;
+}
+
+.cf-illust-host {
+  display: block;
+  inline-size: 100%;
+  margin-block: 10px;
+}
+
+/* 酒馆扩展抽屉面板（Studio Cine-Inspector 极简对齐） */
+#cf-ext-panel {
+  --cf-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --cf-ext-accent: #0f766e;
+  --cf-ext-accent-hover: #0d9488;
+  --cf-ext-ln: rgba(128, 128, 128, 0.22);
+  --cf-ext-ln-strong: rgba(128, 128, 128, 0.34);
+  --cf-ext-surface: rgba(128, 128, 128, 0.08);
+  --cf-ext-hover: rgba(128, 128, 128, 0.16);
+  --cf-ext-ok: #16a34a;
+  --cf-ext-err: #e11d48;
+  font-family: var(--cf-font-sans);
+}
+
+@supports (color: color-mix(in srgb, red, blue)) {
+  .cf-mes-btn {
+    --cf-host-accent-soft: color-mix(in srgb, var(--cf-host-accent) 14%, transparent);
+  }
+  #cf-ext-panel {
+    --cf-ext-ln: color-mix(in srgb, currentColor 14%, transparent);
+    --cf-ext-ln-strong: color-mix(in srgb, currentColor 24%, transparent);
+    --cf-ext-surface: color-mix(in srgb, currentColor 5%, transparent);
+    --cf-ext-hover: color-mix(in srgb, currentColor 11%, transparent);
+  }
+}
+
+#cf-ext-panel .cf-ext-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 2px 4px;
+  min-inline-size: 0;
+}
+
+#cf-ext-panel .cf-ext-status,
+#cf-ext-panel .cf-ext-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--cf-ext-ln);
+  background: var(--cf-ext-surface);
+  font-size: 12px;
+  line-height: 1.35;
+  min-inline-size: 0;
+}
+
+#cf-ext-panel .cf-ext-status-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-inline-size: 0;
+}
+
+#cf-ext-panel .cf-ext-engine {
+  font-size: 11.5px;
+  font-weight: 500;
+  opacity: 0.78;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--cf-ext-ln);
+  white-space: nowrap;
+  flex: none;
+}
+
+#cf-ext-panel .cf-ext-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.45;
+  flex: none;
+}
+
+#cf-ext-panel .cf-ext-dot.is-on {
+  opacity: 1;
+  background: var(--cf-ext-ok);
+  box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.22);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cf-ext-ok) 22%, transparent);
+}
+
+#cf-ext-panel .cf-ext-dot.is-busy {
+  opacity: 1;
+  background: var(--cf-ext-accent-hover);
+  box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.26);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cf-ext-accent-hover) 26%, transparent);
+}
+
+#cf-ext-panel .cf-ext-dot.is-off {
+  opacity: 1;
+  background: var(--cf-ext-err);
+}
+
+#cf-ext-panel .cf-ext-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+#cf-ext-panel .cf-ext-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  inline-size: auto !important;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  flex: 1 1 auto;
+  block-size: 30px;
+  min-block-size: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--cf-ext-ln-strong);
+  background: var(--cf-ext-surface);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap !important;
+  cursor: pointer;
+  margin: 0;
+  touch-action: manipulation;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+#cf-ext-panel .cf-ext-btn svg {
+  flex: none;
+  display: block;
+}
+
+#cf-ext-panel .cf-ext-btn:hover {
+  background: var(--cf-ext-hover);
+}
+
+#cf-ext-panel .cf-ext-btn:focus-visible {
+  outline: 2px solid var(--cf-ext-accent-hover);
+  outline-offset: 2px;
+}
+
+#cf-ext-panel .cf-ext-btn--primary {
+  background: var(--cf-ext-accent);
+  border-color: var(--cf-ext-accent);
+  color: #ffffff;
+}
+
+#cf-ext-panel .cf-ext-btn--primary:hover {
+  background: var(--cf-ext-accent-hover);
+  border-color: var(--cf-ext-accent-hover);
+}
+
+#cf-ext-panel .cf-ext-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-block: 2px;
+}
+
+#cf-ext-panel .cf-ext-toggles .checkbox_label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  margin: 0;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+#cf-ext-panel .cf-ext-toggles input[type="checkbox"] {
+  accent-color: var(--cf-ext-accent);
+}
+
+#cf-ext-panel .cf-ext-hint {
+  font-size: 11px;
+  opacity: 0.72;
+  line-height: 1.4;
+  margin: 0;
+}
+
+@media (pointer: coarse) {
+  .cf-mes-btn {
+    position: relative;
+  }
+  .cf-mes-btn::after {
+    content: "";
+    position: absolute;
+    inset: -9px;
+  }
+  #cf-ext-panel .cf-ext-btn {
+    min-block-size: 36px;
+  }
+}
+
+html[data-cf-theme-switching] .cf-mes-btn,
+html[data-cf-theme-switching] #cf-ext-panel,
+html[data-cf-theme-switching] #cf-ext-panel *,
+html[data-cf-theme-switching] #cf-ext-panel *::before,
+html[data-cf-theme-switching] #cf-ext-panel *::after {
+  transition: none !important;
+}

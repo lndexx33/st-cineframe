@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) 楼层画框、四步步进骨架屏、审片/单步重跑抽屉与全屏对比灯箱 (v2.0)
  */
-import { svgIcon } from './icons.js?v=2.1.0';
-import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.0';
+import { svgIcon } from './icons.js?v=2.1.1';
+import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.1';
 import {
   QUICK_PATCH_CHIPS,
   SHOT_PRESETS,
@@ -15,7 +15,7 @@ import {
   safeImageUrl,
   showModalWithGuard,
   wireLightDismissFallback,
-} from './shared.js?v=2.1.0';
+} from './shared.js?v=2.1.1';
 
 export const ANCHOR_EXCLUDE_SELECTOR = [
   '.cf-illust-host',

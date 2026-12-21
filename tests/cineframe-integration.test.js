@@ -4411,7 +4411,7 @@ test('NAI V5 全链路枚举、载荷契约、T5 精修与原子主题切换回�
   assert.equal(defCfg.nai.model, 'nai-diffusion-5-full');
 
   const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.0');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.1');
   assert.equal(sharedMod.NAI_MODELS[0].value, 'nai-diffusion-5-full');
   assert.equal(sharedMod.NAI_MODELS[1].value, 'nai-diffusion-5-curated');
 
@@ -5632,7 +5632,7 @@ test('v2.0.9 回归：思考等级配置归一化、三层优先级解析、全�
   assert.equal(resolveEffectiveReasoningEffort(mergedCfg, 'step2', profAuto), 'auto', '均未指定时保底 auto');
 
   // 前端 shared.js 同步一致
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.0');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.1');
   assert.equal(sharedMod.normalizeReasoningEffort('MEDIUM'), 'medium');
   assert.equal(sharedMod.formatReasoningEffortBadge('high'), '思考: 高');
   assert.equal(sharedMod.formatReasoningEffortBadge('auto'), '');
@@ -6856,14 +6856,14 @@ test('v2.0.11 回归：body.xiaobaix-active 祖先边界隔离、正文美化容
   assert.equal(saveChatCalls, 0, '等待 MVU 期间切换聊天档必须中止错档 saveChat');
 });
 
-test('v2.1.0 免后端纯前端直装模式 (Standalone Mode) 端到端全链路测试', async (t) => {
+test('v2.1.1 免后端纯前端直装模式 (Standalone Mode) 端到端全链路测试', async (t) => {
   // 0. 顶层 GitHub 一键安装结构与版本一致校验
   const rootManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../manifest.json'), 'utf8'));
   const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
   const srvPkg = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../server-plugin/package.json'), 'utf8'));
-  assert.equal(rootManifest.version, '2.1.0');
-  assert.equal(extManifest.version, '2.1.0');
-  assert.equal(srvPkg.version, '2.1.0');
+  assert.equal(rootManifest.version, '2.1.1');
+  assert.equal(extManifest.version, '2.1.1');
+  assert.equal(srvPkg.version, '2.1.1');
   assert.equal(rootManifest.js, 'index.js');
   assert.equal(rootManifest.css, 'style.css');
   assert.ok(fs.existsSync(path.resolve(__dirname, '../index.js')));
@@ -7026,9 +7026,11 @@ test('v2.1.0 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
       });
     }
 
-    // 模拟 CORS TypeError 的独立 LLM 与 Claude/Gemini 端点
+    // 模拟 CORS TypeError 的独立 LLM 与 Claude/Gemini/OpenCode/Zhipu 端点
     if (
       urlStr.startsWith('https://cors-llm.example/')
+      || urlStr.startsWith('https://opencode.ai/')
+      || urlStr.startsWith('https://open.bigmodel.cn/')
       || urlStr.startsWith('https://api.anthropic.com/')
       || urlStr.startsWith('https://generativelanguage.googleapis.com/')
     ) {
@@ -7048,8 +7050,30 @@ test('v2.1.0 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
     if (urlStr === '/api/backends/chat-completions/generate' && method === 'POST') {
       const body = JSON.parse(init.body);
       apiAudit.stChatGenerate.push(body);
+      const customBody = body.custom_include_body ? JSON.parse(body.custom_include_body) : {};
+      // 模拟 OpenCode 上游模型不支持 reasoning_effort 且 ST 代理吞掉详情仅返回泛化 "Bad Request"
+      if (body.chat_completion_source === 'custom' && String(body.custom_url || '').includes('opencode.ai') && customBody.reasoning_effort !== undefined) {
+        return new Response(JSON.stringify({
+          error: { message: 'Bad Request' },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      const lastUser = String(body.messages?.[body.messages.length - 1]?.content || '');
+      let content = 'OK';
+      if (lastUser.includes('角色描述')) {
+        content = JSON.stringify({
+          book_name: 'CORS降级书',
+          world_entry: { title: '现代基调', content_step2: '现代都市', content_step3: '' },
+          characters: [{
+            name: '白露',
+            gender: 'female',
+            appearance_cn: '银长发',
+            dna_tags: 'silver hair, blue eyes',
+            base_outfits: [{ label: '常服', tags_en: 'white coat', rating: 'S' }],
+          }],
+        });
+      }
       return new Response(JSON.stringify({
-        choices: [{ message: { content: 'OK' } }],
+        choices: [{ message: { content } }],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
 
@@ -7239,7 +7263,9 @@ test('v2.1.0 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
   assert.equal(corsModelsRes.ok, true);
   assert.equal(corsModelsRes.models.length, 2);
   assert.equal(apiAudit.stChatStatus.length, 1);
-  assert.equal(apiAudit.stChatStatus[0].reverse_proxy, 'https://cors-llm.example/v1');
+  assert.equal(apiAudit.stChatStatus[0].chat_completion_source, 'custom');
+  assert.equal(apiAudit.stChatStatus[0].custom_url, 'https://cors-llm.example/v1');
+  assert.equal(JSON.parse(apiAudit.stChatStatus[0].custom_include_headers).Authorization, 'Bearer sk-cors-1');
 
   const corsTestOai = await sharedMod.apiFetch('/llm/test', {
     method: 'POST',
@@ -7256,6 +7282,128 @@ test('v2.1.0 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
   });
   assert.equal(corsTestOai.ok, true);
   assert.equal(corsTestOai.reply, 'OK');
+  const corsOaiGenReq = apiAudit.stChatGenerate[apiAudit.stChatGenerate.length - 1];
+  assert.equal(corsOaiGenReq.chat_completion_source, 'custom');
+  assert.equal(corsOaiGenReq.custom_url, 'https://cors-llm.example/v1');
+  assert.equal(JSON.parse(corsOaiGenReq.custom_include_headers).Authorization, 'Bearer sk-cors-1');
+
+  // ⑤-b OpenCode Go (opencode.ai) 无 CORS 降级：保留 x-opencode-session 与 Authorization、自定义请求体思考参数，且遇 ST 吞掉细节的泛化 400 Bad Request 时触发 1 次剥离重试
+  const opencodeModelsRes = await sharedMod.apiFetch('/llm/models', {
+    method: 'POST',
+    body: {
+      profile: {
+        id: 'opencode_cors',
+        providerId: 'opencode',
+        protocol: 'openai',
+        baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+        apiKey: 'sk-opencode-99',
+        extraHeaders: { 'HTTP-Referer': 'https://st.example', 'X-Title': 'CineFrame' },
+      },
+    },
+  });
+  assert.equal(opencodeModelsRes.ok, true);
+  const opencodeStatusReq = apiAudit.stChatStatus[apiAudit.stChatStatus.length - 1];
+  assert.equal(opencodeStatusReq.chat_completion_source, 'custom');
+  assert.equal(opencodeStatusReq.custom_url, 'https://opencode.ai/inference/go/openai/v1');
+  const opencodeStatusHdrs = JSON.parse(opencodeStatusReq.custom_include_headers);
+  assert.equal(opencodeStatusHdrs['x-opencode-session'], 'cineframe');
+  assert.equal(opencodeStatusHdrs.Authorization, 'Bearer sk-opencode-99');
+  assert.equal(opencodeStatusHdrs['HTTP-Referer'], 'https://st.example');
+  assert.equal(opencodeStatusHdrs['X-Title'], 'CineFrame');
+
+  await sharedMod.apiFetch('/config', {
+    method: 'POST',
+    body: {
+      llm: {
+        profiles: [
+          {
+            id: 'direct_llm',
+            name: '直连测试模型',
+            providerId: 'openai_compat',
+            protocol: 'openai',
+            baseUrl: 'https://direct-llm.example/v1',
+            apiKey: 'sk-direct-secret-1122',
+            model: 'gpt-4.1-mini',
+          },
+          {
+            id: 'opencode_cors',
+            name: 'OpenCode CORS',
+            providerId: 'opencode',
+            protocol: 'openai',
+            baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+            apiKey: 'sk-opencode-99',
+            model: 'deepseek-v4.1-flash',
+            reasoningEffort: 'high',
+            extraHeaders: { 'HTTP-Referer': 'https://st.example', 'X-Title': 'CineFrame' },
+          },
+          {
+            id: 'zhipu_cors',
+            name: 'Zhipu CORS',
+            providerId: 'zhipu',
+            protocol: 'openai',
+            baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+            apiKey: 'sk-zhipu-77',
+            model: 'glm-4.5-air',
+            reasoningEffort: 'high',
+          },
+        ],
+        slots: { writer: 'opencode_cors', step1: 'direct_llm', step2: 'direct_llm', step3: 'direct_llm' },
+      },
+    },
+  });
+
+  const opencodeGenBefore = apiAudit.stChatGenerate.length;
+  const opencodeWriterRes = await sharedMod.apiFetch('/worldbooks/writer/run', {
+    method: 'POST',
+    body: {
+      mode: 'full_skeleton',
+      cardSlug: 'opencode_test_card',
+      cardName: '白露',
+      description: '银长发少女',
+      reasoningEffort: 'high',
+    },
+  });
+  assert.equal(opencodeWriterRes.ok, true, 'OpenCode CORS 降级在首次 400 Bad Request 后应自动剥离思考参数重试成功');
+  const opencodeGenReqs = apiAudit.stChatGenerate.slice(opencodeGenBefore);
+  assert.equal(opencodeGenReqs.length, 2, '应在 ST 返回泛化 Bad Request 后精准触发 1 次剥离思考参数重试');
+  assert.equal(opencodeGenReqs[0].chat_completion_source, 'custom');
+  assert.equal(opencodeGenReqs[0].custom_url, 'https://opencode.ai/inference/go/openai/v1');
+  const ocHdr0 = JSON.parse(opencodeGenReqs[0].custom_include_headers);
+  assert.equal(ocHdr0['x-opencode-session'], 'cineframe');
+  assert.equal(ocHdr0.Authorization, 'Bearer sk-opencode-99');
+  assert.equal(ocHdr0['HTTP-Referer'], 'https://st.example');
+  assert.equal(ocHdr0['X-Title'], 'CineFrame');
+  const ocBody0 = JSON.parse(opencodeGenReqs[0].custom_include_body);
+  assert.equal(ocBody0.reasoning_effort, 'high', '首次请求 custom_include_body 必须保留 reasoning_effort');
+  const ocBody1 = opencodeGenReqs[1].custom_include_body ? JSON.parse(opencodeGenReqs[1].custom_include_body) : {};
+  assert.equal(ocBody1.reasoning_effort, undefined, '剥离重试请求不应再包含 reasoning_effort');
+
+  // ⑤-c 验证 thinking 对象等非白名单扩展请求体参数通过 custom_include_body 完整透传
+  await sharedMod.apiFetch('/config', {
+    method: 'POST',
+    body: { llm: { slots: { writer: 'zhipu_cors' } } },
+  });
+  const zhipuGenBefore = apiAudit.stChatGenerate.length;
+  const zhipuWriterRes = await sharedMod.apiFetch('/worldbooks/writer/run', {
+    method: 'POST',
+    body: {
+      mode: 'full_skeleton',
+      cardSlug: 'zhipu_test_card',
+      cardName: '白露',
+      description: '银长发少女',
+      reasoningEffort: 'high',
+    },
+  });
+  assert.equal(zhipuWriterRes.ok, true);
+  const zhipuGenReq = apiAudit.stChatGenerate[zhipuGenBefore];
+  assert.equal(zhipuGenReq.chat_completion_source, 'custom');
+  assert.equal(zhipuGenReq.custom_url, 'https://open.bigmodel.cn/api/paas/v4');
+  assert.deepEqual(JSON.parse(zhipuGenReq.custom_include_body).thinking, { type: 'enabled' }, 'custom_include_body 必须完整保留 thinking 扩展字段');
+  // 恢复 writer 槽位为 direct_llm
+  await sharedMod.apiFetch('/config', {
+    method: 'POST',
+    body: { llm: { slots: { writer: 'direct_llm' } } },
+  });
 
   // 验证 Claude 裸根域名不传 reverse_proxy、Gemini 剥离 /v1beta
   await sharedMod.apiFetch('/llm/test', {

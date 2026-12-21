@@ -14451,6 +14451,7 @@ async function callLlmStructured({
         signal,
       });
 
+      // 400/422 且确实附带思考扩展参数时（含 ST 原生代理吞掉上游详情仅返回泛化 "Bad Request"），无条件剥离思考参数降级重试 1 次
       if (!res.ok && (res.status === 400 || res.status === 422) && spec.appliedReasoningEffort && spec.appliedReasoningEffort !== 'auto') {
         activeReasoningEffort = 'auto';
         reasoningFallbackNotice = '上游接口不支持当前思考等级参数，已自动回退默认模式完成请求';

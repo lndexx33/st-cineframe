@@ -1,5 +1,5 @@
 /**
- * 绘幕 (CineFrame) v2.1.0 纯前端本地运行时网关
+ * 绘幕 (CineFrame) v2.1.1 纯前端本地运行时网关
  *
  * 职责：
  * - 无服务端插件时在浏览器侧提供与 server-plugin/index.js 100% 对齐的 26+ API 路由与内存事件总线
@@ -8,7 +8,7 @@
  * - NAI / ComfyUI / LLM 首选浏览器直连，遇 CORS TypeError 自动降级走 ST 原生代理端点
  */
 
-import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.0';
+import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.1';
 
 const IDB_NAME = 'cineframe_standalone_v1';
 const IDB_STORE = 'files';
@@ -316,6 +316,51 @@ export function createLocalBackend({ fetchImpl } = {}) {
     }
   }
 
+  const STRIPPED_PROXY_HEADERS = new Set([
+    'content-type',
+    'content-length',
+    'host',
+    'connection',
+    'accept-encoding',
+  ]);
+
+  const ST_TOP_LEVEL_BODY_KEYS = new Set([
+    'messages',
+    'model',
+    'temperature',
+    'max_tokens',
+    'max_completion_tokens',
+    'stream',
+    'presence_penalty',
+    'frequency_penalty',
+    'top_p',
+    'top_k',
+    'stop',
+    'logit_bias',
+    'seed',
+    'n',
+  ]);
+
+  function buildForwardedHeaders(reqHeaders, fallbackBearer = '') {
+    const forwarded = {};
+    let hasAuth = false;
+    for (const [k, v] of Object.entries(reqHeaders || {})) {
+      if (v == null) continue;
+      const low = k.toLowerCase();
+      if (STRIPPED_PROXY_HEADERS.has(low)) continue;
+      if (low === 'authorization') {
+        forwarded.Authorization = String(v);
+        hasAuth = true;
+      } else {
+        forwarded[k] = String(v);
+      }
+    }
+    if (!hasAuth && fallbackBearer) {
+      forwarded.Authorization = `Bearer ${fallbackBearer}`;
+    }
+    return forwarded;
+  }
+
   async function callStChatCompletionsFallback(url, options, signal) {
     const reqHeaders = options.headers || {};
     const bodyObj = typeof options.body === 'string'
@@ -323,14 +368,14 @@ export function createLocalBackend({ fetchImpl } = {}) {
       : (options.body && typeof options.body === 'object' ? options.body : {});
 
     let protocol = 'openai';
-    let source = 'openai';
+    let source = 'custom';
     let reverseProxy = '';
     let proxyPassword = '';
     let model = String(bodyObj.model || '');
     let messages = Array.isArray(bodyObj.messages) ? bodyObj.messages : [];
     let temperature = bodyObj.temperature;
     let maxTokens = bodyObj.max_tokens;
-    let reasoningEffort = bodyObj.reasoning_effort;
+    const reasoningEffort = bodyObj.reasoning_effort;
 
     if (/\/messages(?:\?|$)/i.test(url)) {
       protocol = 'anthropic';
@@ -384,31 +429,56 @@ export function createLocalBackend({ fetchImpl } = {}) {
       maxTokens = bodyObj.generationConfig?.maxOutputTokens;
     } else {
       protocol = 'openai';
+      source = 'custom';
       const auth = extractBearerOrKey(reqHeaders, 'authorization');
       proxyPassword = auth.replace(/^bearer\s+/i, '').trim();
       reverseProxy = url.replace(/\/chat\/completions(?:\?.*)?$/i, '').replace(/\/+$/, '');
-      try {
-        const parsed = new URL(reverseProxy);
-        if (parsed.hostname.toLowerCase() === 'api.deepseek.com') {
-          source = 'deepseek';
-        }
-      } catch {
-        if (/api\.deepseek\.com/i.test(reverseProxy)) source = 'deepseek';
-      }
     }
 
-    const stPayload = {
-      chat_completion_source: source,
-      ...(reverseProxy ? { reverse_proxy: reverseProxy } : {}),
-      proxy_password: proxyPassword,
-      model,
-      messages,
-      ...(temperature !== undefined ? { temperature } : {}),
-      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
-      stream: false,
-      use_sysprompt: true,
-      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-    };
+    let stPayload;
+    if (protocol === 'openai') {
+      const forwardedHeaders = buildForwardedHeaders(reqHeaders, proxyPassword);
+      const extraBody = {};
+      for (const [k, v] of Object.entries(bodyObj || {})) {
+        if (!ST_TOP_LEVEL_BODY_KEYS.has(k) && v !== undefined) {
+          extraBody[k] = v;
+        }
+      }
+      stPayload = {
+        chat_completion_source: 'custom',
+        custom_url: reverseProxy,
+        model,
+        messages,
+        ...(temperature !== undefined ? { temperature } : {}),
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+        ...(bodyObj.max_completion_tokens !== undefined ? { max_completion_tokens: bodyObj.max_completion_tokens } : {}),
+        ...(bodyObj.top_p !== undefined ? { top_p: bodyObj.top_p } : {}),
+        ...(bodyObj.top_k !== undefined ? { top_k: bodyObj.top_k } : {}),
+        ...(bodyObj.presence_penalty !== undefined ? { presence_penalty: bodyObj.presence_penalty } : {}),
+        ...(bodyObj.frequency_penalty !== undefined ? { frequency_penalty: bodyObj.frequency_penalty } : {}),
+        ...(bodyObj.stop !== undefined ? { stop: bodyObj.stop } : {}),
+        ...(bodyObj.logit_bias !== undefined ? { logit_bias: bodyObj.logit_bias } : {}),
+        ...(bodyObj.seed !== undefined ? { seed: bodyObj.seed } : {}),
+        ...(bodyObj.n !== undefined ? { n: bodyObj.n } : {}),
+        stream: false,
+        use_sysprompt: true,
+        ...(Object.keys(forwardedHeaders).length > 0 ? { custom_include_headers: JSON.stringify(forwardedHeaders) } : {}),
+        ...(Object.keys(extraBody).length > 0 ? { custom_include_body: JSON.stringify(extraBody) } : {}),
+      };
+    } else {
+      stPayload = {
+        chat_completion_source: source,
+        ...(reverseProxy ? { reverse_proxy: reverseProxy } : {}),
+        proxy_password: proxyPassword,
+        model,
+        messages,
+        ...(temperature !== undefined ? { temperature } : {}),
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+        stream: false,
+        use_sysprompt: true,
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+      };
+    }
 
     const stRes = await doFetch('/api/backends/chat-completions/generate', {
       method: 'POST',
@@ -463,15 +533,16 @@ export function createLocalBackend({ fetchImpl } = {}) {
     const auth = extractBearerOrKey(reqHeaders, 'authorization');
     const proxyPassword = auth.replace(/^bearer\s+/i, '').trim();
     const reverseProxy = url.replace(/\/models(?:\?.*)?$/i, '').replace(/\/+$/, '');
+    const forwardedHeaders = buildForwardedHeaders(reqHeaders, proxyPassword);
 
     const stRes = await doFetch('/api/backends/chat-completions/status', {
       method: 'POST',
       headers: getStRequestHeaders(),
       credentials: 'same-origin',
       body: JSON.stringify({
-        chat_completion_source: 'openai',
-        reverse_proxy: reverseProxy,
-        proxy_password: proxyPassword,
+        chat_completion_source: 'custom',
+        custom_url: reverseProxy,
+        ...(Object.keys(forwardedHeaders).length > 0 ? { custom_include_headers: JSON.stringify(forwardedHeaders) } : {}),
       }),
       signal,
     });

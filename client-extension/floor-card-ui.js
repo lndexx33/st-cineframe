@@ -1,21 +1,22 @@
 /**
  * 绘幕 (CineFrame) 楼层画框、四步步进骨架屏、审片/单步重跑抽屉与全屏对比灯箱 (v2.0)
  */
-import { svgIcon } from './icons.js?v=2.1.1';
-import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.1';
+import { svgIcon } from './icons.js?v=2.1.2';
+import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.2';
 import {
   QUICK_PATCH_CHIPS,
   SHOT_PRESETS,
   applyAtomicTheme,
   escapeHtml,
   getCtx,
+  isHostMvuExtraAnalysisRunning,
   previewSdxlPromptFromTracks,
   resetDialogLightDismiss,
   resolveEffectiveTheme,
   safeImageUrl,
   showModalWithGuard,
   wireLightDismissFallback,
-} from './shared.js?v=2.1.1';
+} from './shared.js?v=2.1.2';
 
 export const ANCHOR_EXCLUDE_SELECTOR = [
   '.cf-illust-host',
@@ -666,15 +667,13 @@ export function createFloorCardManager(deps) {
     getPrefs,
     getActiveEngine,
     onTriggerDraw,
-    onCancelJob,
     onRerollFromStep3,
     onRerollFromStep4,
     onRerollSeed,
     onPatchImage,
     onSetActiveVersion,
     onDeleteVersion,
-    onRetryError,
-    onDismissError,
+    onMvuSkippedReconcile,
     showToast,
   } = deps;
 
@@ -684,7 +683,6 @@ export function createFloorCardManager(deps) {
   const pendingActionLocks = new Map(); // lockKey -> expiresAt
   let lightboxOverlayHost = null;
   let lightboxShadow = null;
-  let timerInterval = null;
 
   const lightboxState = {
     dialog: null,
@@ -822,35 +820,6 @@ export function createFloorCardManager(deps) {
     showToast?.(text, kind);
   }
 
-  function syncDrawerAndJobTimers() {
-    const jobs = Array.from(getState().activeJobs.values());
-    const hasRunning = jobs.some((j) => j.status === 'running');
-    if (hasRunning && !timerInterval) {
-      timerInterval = setInterval(() => {
-        const list = Array.from(getState().activeJobs.values());
-        if (!list.some((j) => j.status === 'running')) {
-          clearInterval(timerInterval);
-          timerInterval = null;
-          return;
-        }
-        const hosts = document.querySelectorAll('.cf-illust-host[data-cf-kind="job"]');
-        for (const h of hosts) {
-          const jobId = h.dataset.cfSlotId;
-          const job = getState().activeJobs.get(jobId);
-          if (!job || !h.shadowRoot) continue;
-          const el = h.shadowRoot.querySelector('[data-cf-elapsed]');
-          if (el) {
-            const sec = Math.max(0, (Date.now() - (job.startedAt || Date.now())) / 1000);
-            el.textContent = `${sec.toFixed(1)}s`;
-          }
-        }
-      }, 250);
-    } else if (!hasRunning && timerInterval) {
-      clearInterval(timerInterval);
-      timerInterval = null;
-    }
-  }
-
   function createShadowHost(kind, mesId, swipeId, slotId) {
     const host = document.createElement('div');
     host.className = 'cf-illust-host';
@@ -867,33 +836,6 @@ export function createFloorCardManager(deps) {
     root.className = 'cf-card-mount';
     shadow.appendChild(root);
     return host;
-  }
-
-  function renderStepsHtml(step, status) {
-    const defs = [
-      { id: 1, label: '① 挂书' },
-      { id: 2, label: '② 分镜' },
-      { id: 3, label: '③ 扩词' },
-      { id: 4, label: '④ 出图' },
-    ];
-    const isPaused2 = status === 'paused_step2';
-    const isPaused3 = status === 'paused_step3';
-
-    return `<div class="cf-pipe" role="list" aria-label="四步生成管线">${defs.map((d) => {
-      let cls = '';
-      let dotCls = 'is-muted';
-      if ((isPaused2 && d.id === 2) || (isPaused3 && d.id === 3)) {
-        cls = 'is-paused';
-        dotCls = 'is-warn';
-      } else if (d.id < step) {
-        cls = 'is-done';
-        dotCls = 'is-ok';
-      } else if (d.id === step) {
-        cls = 'is-active';
-        dotCls = 'is-accent';
-      }
-      return `<div class="cf-pipe-step ${cls}" role="listitem"><span class="cf-pipe-name"><span>${d.label}</span><span class="cf-dot ${dotCls}" aria-hidden="true"></span></span></div>`;
-    }).join('')}</div>`;
   }
 
   function buildReviewDrawerHtml({ slotGroupId, storyboardRaw, baseCaption, charCaptions, negativePrompt, canStep3 = true }) {
@@ -1046,93 +988,6 @@ export function createFloorCardManager(deps) {
         expandedFrames: edited.expandedFrames,
       }));
     });
-  }
-
-  function renderJobSkeletonHost(host, job) {
-    applyAtomicTheme(currentThemeAttr(), [host]);
-    const root = host.shadowRoot.querySelector('.cf-card-mount');
-    const sec = Math.max(0, (Date.now() - (job.startedAt || Date.now())) / 1000).toFixed(1);
-    const isPaused = job.status === 'paused_step2' || job.status === 'paused_step3';
-    const sbRaw = job.storyboard || {};
-    const expArr = Array.isArray(job.expandedFrames)
-      ? job.expandedFrames
-      : (Array.isArray(job.expandedFrames?.frames) ? job.expandedFrames.frames : (job.expandedFrames ? [job.expandedFrames] : []));
-    const expFrame = expArr[0] || {};
-    const expCharCaptions = expFrame.char_captions || expFrame.charCaptions || expFrame.characters || [];
-    const expNegative = expFrame.negative_prompt ?? expFrame.negativePrompt ?? expFrame.negative_extra ?? '';
-
-    root.innerHTML = `
-      <div class="cf-card">
-        <div class="cf-skel">
-          <div class="cf-skel-top">
-            <span class="cf-skel-brand">
-              ${svgIcon(isPaused ? 'pause' : 'sparkles', { size: 14 })}
-              <span>绘幕 · ${isPaused ? '审片确认中' : '正在生成'}</span>
-            </span>
-            <span class="cf-badge cf-num" data-cf-elapsed>${sec}s</span>
-          </div>
-          ${renderStepsHtml(job.step || 1, job.status)}
-          <div class="cf-skel-foot">
-            <span class="cf-skel-msg">${escapeHtml(job.message || '正在处理中...')}</span>
-            <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-act="cancel">
-              ${svgIcon('stop', { size: 12 })}<span>取消</span>
-            </button>
-          </div>
-        </div>
-        ${isPaused ? buildReviewDrawerHtml({
-          slotGroupId: `job_${job.jobId}`,
-          storyboardRaw: sbRaw,
-          baseCaption: expFrame.base_caption || expFrame.baseCaption || '',
-          charCaptions: expCharCaptions,
-          negativePrompt: expNegative,
-          canStep3: true,
-        }) : ''}
-      </div>
-    `;
-
-    root.querySelector('[data-cf-act="cancel"]')?.addEventListener('click', () => {
-      onCancelJob?.(job.jobId);
-    });
-
-    if (isPaused) {
-      wireReviewDrawerEvents(root, {
-        mesId: job.mesId,
-        swipeId: job.swipeId,
-        slotGroupId: `job_${job.jobId}`,
-        storyboardRaw: sbRaw,
-        charCaptions: expCharCaptions,
-        origExpandedFrames: expArr,
-        jobId: job.jobId,
-      });
-    }
-  }
-
-  function renderErrorHost(host, errItem) {
-    applyAtomicTheme(currentThemeAttr(), [host]);
-    const root = host.shadowRoot.querySelector('.cf-card-mount');
-    root.innerHTML = `
-      <div class="cf-card">
-        <div class="cf-err-box">
-          <div class="cf-banner is-err" role="alert">
-            <div class="cf-inline cf-grow">
-              ${svgIcon('alert', { size: 15 })}
-              <div class="cf-stack--xs cf-grow">
-                <strong class="cf-label">绘幕生成未完成</strong>
-                <span class="cf-meta">${escapeHtml(errItem.message || '未知错误')}</span>
-              </div>
-            </div>
-            <div class="cf-cluster">
-              <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-act="retry">
-                ${svgIcon('refresh', { size: 13 })}<span>重试</span>
-              </button>
-              <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-act="dismiss">关闭</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-    root.querySelector('[data-cf-act="retry"]')?.addEventListener('click', () => onRetryError?.(errItem));
-    root.querySelector('[data-cf-act="dismiss"]')?.addEventListener('click', () => onDismissError?.(errItem.key));
   }
 
   function renderSlotHost(host, mesId, swipeId, slot) {
@@ -1442,14 +1297,6 @@ export function createFloorCardManager(deps) {
     ].join('::');
   }
 
-  function computeJobRenderSig(job) {
-    return `${job.jobId}::${job.status || ''}::${job.step || 1}::${job.message || ''}`;
-  }
-
-  function computeErrRenderSig(errItem) {
-    return `${errItem.key}::${errItem.message || ''}`;
-  }
-
   function mountHostInMessage(mesTextEl, host, anchorQuote, anchorFingerprint) {
     const insertPos = getPrefs().insertPosition || 'anchor';
     if (insertPos === 'bottom') {
@@ -1510,14 +1357,10 @@ export function createFloorCardManager(deps) {
       if (!arr) { arr = []; jobsByMsgSwipe.set(k, arr); }
       arr.push(j);
     }
-    const errsByMsgSwipe = new Map();
-    for (const it of st.inlineErrors?.values?.() || []) {
-      if (!it) continue;
-      const k = `${Number(it.mesId)}:${Number(it.swipeId)}`;
-      let arr = errsByMsgSwipe.get(k);
-      if (!arr) { arr = []; errsByMsgSwipe.set(k, arr); }
-      arr.push(it);
-    }
+
+    const mvuBusy = isHostMvuExtraAnalysisRunning();
+    const latestMesIdx = Array.isArray(ctx.chat) ? ctx.chat.length - 1 : -1;
+    let skippedLatestForMvu = false;
 
     const insertPos = getPrefs().insertPosition || 'anchor';
     const mesNodes = chatEl.querySelectorAll('.mes[mesid]');
@@ -1528,6 +1371,11 @@ export function createFloorCardManager(deps) {
         const mes = ctx.chat?.[mesId];
         if (!mes) continue;
 
+        if (mvuBusy && mesId === latestMesIdx && !mes.is_user && !mes.is_system) {
+          skippedLatestForMvu = true;
+          continue;
+        }
+
         const swipeId = getMessageSwipeId(mes);
         const bucketKey = `${mesId}:${swipeId}`;
         const jobs = jobsByMsgSwipe.get(bucketKey) || [];
@@ -1537,19 +1385,14 @@ export function createFloorCardManager(deps) {
         if (!mesTextEl) continue;
 
         const slots = collectDisplaySlotsForSwipe(mes, swipeId, mesId);
-        const errItems = errsByMsgSwipe.get(bucketKey) || [];
-
-        const desiredKeys = new Set([
-          ...slots.map((s) => `slot:${s.slotGroupId}`),
-          ...jobs.map((j) => `job:${j.jobId}`),
-          ...errItems.map((e) => `err:${e.key}`),
-        ]);
+        // v2.1.2 规则 1：楼层 .mes_text 仅挂载已出图完成的最终画框（slot），不插入 job/err 节点
+        const desiredKeys = new Set(slots.map((s) => `slot:${s.slotGroupId}`));
 
         const existingHosts = Array.from(mesTextEl.querySelectorAll(':scope .cf-illust-host'));
         const hostMap = new Map();
         for (const h of existingHosts) {
           const k = `${h.dataset.cfKind}:${h.dataset.cfSlotId}`;
-          if (h.dataset.cfSwipeId !== String(swipeId) || !desiredKeys.has(k)) {
+          if (h.dataset.cfKind !== 'slot' || h.dataset.cfSwipeId !== String(swipeId) || !desiredKeys.has(k)) {
             h.remove();
           } else {
             hostMap.set(k, h);
@@ -1590,51 +1433,14 @@ export function createFloorCardManager(deps) {
             st.dirtyHosts.delete(dirtyKey);
           }
         }
-
-        for (const job of jobs) {
-          const key = `job:${job.jobId}`;
-          let host = hostMap.get(key);
-          const dirtyKey = `${mesId}:job_${job.jobId}`;
-          const sig = computeJobRenderSig(job);
-          if (!host || !host.isConnected) {
-            host = createShadowHost('job', mesId, swipeId, job.jobId);
-            host.dataset.cfRenderSig = sig;
-            renderJobSkeletonHost(host, job);
-            insertBeforeTrailingFrontend(mesTextEl, host);
-            st.dirtyHosts.delete(dirtyKey);
-          } else {
-            if (host.dataset.cfRenderSig !== sig || st.dirtyHosts.has(dirtyKey)) {
-              host.dataset.cfRenderSig = sig;
-              renderJobSkeletonHost(host, job);
-            }
-            ensureHostClearOfTrailingFrontend(mesTextEl, host, true);
-            st.dirtyHosts.delete(dirtyKey);
-          }
-        }
-
-        for (const errItem of errItems) {
-          const key = `err:${errItem.key}`;
-          let host = hostMap.get(key);
-          const sig = computeErrRenderSig(errItem);
-          if (!host || !host.isConnected) {
-            host = createShadowHost('err', mesId, swipeId, errItem.key);
-            host.dataset.cfRenderSig = sig;
-            renderErrorHost(host, errItem);
-            insertBeforeTrailingFrontend(mesTextEl, host);
-          } else {
-            if (host.dataset.cfRenderSig !== sig) {
-              host.dataset.cfRenderSig = sig;
-              renderErrorHost(host, errItem);
-            }
-            ensureHostClearOfTrailingFrontend(mesTextEl, host, true);
-          }
-        }
       } catch (err) {
         console.warn(`[CineFrame] reconcile message #${mesId} failed:`, err);
       }
     }
 
-    syncDrawerAndJobTimers();
+    if (skippedLatestForMvu) {
+      onMvuSkippedReconcile?.();
+    }
     if (lightboxState.dialog?.open) {
       try {
         renderLightbox();

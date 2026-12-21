@@ -4411,7 +4411,7 @@ test('NAI V5 全链路枚举、载荷契约、T5 精修与原子主题切换回�
   assert.equal(defCfg.nai.model, 'nai-diffusion-5-full');
 
   const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.1');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.2');
   assert.equal(sharedMod.NAI_MODELS[0].value, 'nai-diffusion-5-full');
   assert.equal(sharedMod.NAI_MODELS[1].value, 'nai-diffusion-5-curated');
 
@@ -5632,7 +5632,7 @@ test('v2.0.9 回归：思考等级配置归一化、三层优先级解析、全�
   assert.equal(resolveEffectiveReasoningEffort(mergedCfg, 'step2', profAuto), 'auto', '均未指定时保底 auto');
 
   // 前端 shared.js 同步一致
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.1');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.2');
   assert.equal(sharedMod.normalizeReasoningEffort('MEDIUM'), 'medium');
   assert.equal(sharedMod.formatReasoningEffortBadge('high'), '思考: 高');
   assert.equal(sharedMod.formatReasoningEffortBadge('auto'), '');
@@ -6049,6 +6049,20 @@ function createMiniDomHarness() {
       this.disabled = false;
       this.title = '';
       this._listeners = new Map();
+      const styleMap = new Map();
+      this.style = new Proxy({
+        setProperty(k, v) { styleMap.set(String(k), String(v)); },
+        getPropertyValue(k) { return styleMap.get(String(k)) || ''; },
+      }, {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          return styleMap.get(String(prop)) || '';
+        },
+        set(_, prop, val) {
+          styleMap.set(String(prop), String(val));
+          return true;
+        },
+      });
       const self = this;
       this.dataset = new Proxy({}, {
         get(_, prop) {
@@ -6117,6 +6131,16 @@ function createMiniDomHarness() {
     set innerHTML(v) {
       this._innerHTML = String(v ?? '');
       if (this._isShadowMount) stats.shadowInnerHtmlWrites += 1;
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 36, height: 36, right: 36, bottom: 36 };
+    }
+    replaceChildren(...nodes) {
+      for (const ch of [...this.children]) this._detach(ch);
+      this._textContent = '';
+      for (const n of nodes) {
+        if (n && typeof n === 'object') this.appendChild(n);
+      }
     }
     setAttribute(k, v) { this._attrs.set(String(k), String(v)); }
     getAttribute(k) { return this._attrs.has(String(k)) ? this._attrs.get(String(k)) : null; }
@@ -6275,6 +6299,9 @@ test('v2.0.10 回归：Bug A 尾部前端状态栏防吃掉、锚点排除与幂
   const chatEl = doc.createElement('div');
   chatEl.id = 'chat';
   doc.body.appendChild(chatEl);
+  const extPanelContainer = doc.createElement('div');
+  extPanelContainer.id = 'extensions_settings2';
+  doc.body.appendChild(extPanelContainer);
 
   const mesEl = doc.createElement('div');
   mesEl.className = 'mes';
@@ -6385,11 +6412,13 @@ test('v2.0.10 回归：Bug A 尾部前端状态栏防吃掉、锚点排除与幂
   mgr.reconcileAllMessages();
   const kids1 = mesTextEl.children;
   const thIdx1 = kids1.indexOf(thRender);
-  const slotHost = mesTextEl.querySelector('.cf-illust-host[data-cf-kind="slot"]');
+  const slotHost = mesTextEl.querySelector('.cf-illust-host[data-cf-slot-id="slot_main"]');
   const jobHost = mesTextEl.querySelector('.cf-illust-host[data-cf-kind="job"]');
-  assert.ok(slotHost && jobHost, '应挂载插槽卡与任务骨架卡');
+  const errHost = mesTextEl.querySelector('.cf-illust-host[data-cf-kind="err"]');
+  assert.ok(slotHost, '应挂载已完成出图的插槽卡');
+  assert.equal(jobHost, null, 'v2.1.2 生图运行期间 .mes_text 内不得挂载 job 骨架卡（零占坑）');
+  assert.equal(errHost, null, 'v2.1.2 .mes_text 内不得挂载 err 报错卡（零占坑）');
   assert.ok(kids1.indexOf(slotHost) < thIdx1, '插槽卡必须位于 .TH-render 之前');
-  assert.ok(kids1.indexOf(jobHost) < thIdx1, '任务骨架卡必须位于 .TH-render 之前');
   assert.equal(thRender.querySelector('.cf-illust-host'), null, '不得插入到 .TH-render 内部');
 
   // 3. 幂等 Reconcile：未变更时零拆卸、零重渲染
@@ -6400,17 +6429,21 @@ test('v2.0.10 回归：Bug A 尾部前端状态栏防吃掉、锚点排除与幂
   assert.equal(stats.shadowInnerHtmlWrites, rendersBefore, '未变化时不应重写 shadow innerHTML');
   assert.equal(stats.removeCalls, removesBefore, '未变化时不应拆卸 DOM 节点');
 
-  // 4. 若任务卡因异步竞态落到 .TH-render 后方，下次 reconcile 自动 moveBefore 挪到前端容器之前且不动 .TH-render
-  mesTextEl.appendChild(jobHost);
-  assert.ok(mesTextEl.children.indexOf(jobHost) > mesTextEl.children.indexOf(thRender));
+  // 4. 若插槽卡因异步竞态落到 .TH-render 后方，下次 reconcile 自动 moveBefore 挪到前端容器之前且不动 .TH-render
+  mesTextEl.appendChild(slotHost);
+  assert.ok(mesTextEl.children.indexOf(slotHost) > mesTextEl.children.indexOf(thRender));
   const moveBeforePrev = stats.moveBeforeCalls;
   mgr.reconcileAllMessages();
-  assert.ok(mesTextEl.children.indexOf(jobHost) < mesTextEl.children.indexOf(thRender), '错位骨架卡应被挪回 .TH-render 之前');
+  assert.ok(mesTextEl.children.indexOf(slotHost) < mesTextEl.children.indexOf(thRender), '错位插槽卡应被挪回 .TH-render 之前');
   assert.ok(stats.moveBeforeCalls > moveBeforePrev, '优先使用 moveBefore 原地移位');
   assert.equal(thRender.parentElement, mesTextEl, '.TH-render 自身始终完好留在原父节点');
 
+  // 5. 报错态也不在 .mes_text 内注入任何节点
   stateStub.activeJobs.clear();
+  stateStub.inlineErrors.set('0:0:main', { key: '0:0:main', mesId: 0, swipeId: 0, message: '测试错误' });
   mgr.reconcileAllMessages();
+  assert.equal(mesTextEl.querySelectorAll('.cf-illust-host[data-cf-kind="err"]').length, 0, '报错期间 .mes_text 内 err 节点数量必须为 0');
+  assert.equal(mesTextEl.querySelectorAll('.cf-illust-host').length, 1, '仅有 1 个已完成 slot 卡，零占坑');
 });
 
 test('v2.0.10 回归：Bug B 轮询瞬断容错禁误取消、多图单次保存、UID 写回与孤儿任务补挂载防诈尸', async (t) => {
@@ -6724,6 +6757,9 @@ test('v2.0.11 回归：body.xiaobaix-active 祖先边界隔离、正文美化容
   const chatEl = doc.createElement('div');
   chatEl.id = 'chat';
   doc.body.appendChild(chatEl);
+  const extPanelContainer = doc.createElement('div');
+  extPanelContainer.id = 'extensions_settings2';
+  doc.body.appendChild(extPanelContainer);
 
   const mesEl = doc.createElement('div');
   mesEl.className = 'mes';
@@ -6856,14 +6892,14 @@ test('v2.0.11 回归：body.xiaobaix-active 祖先边界隔离、正文美化容
   assert.equal(saveChatCalls, 0, '等待 MVU 期间切换聊天档必须中止错档 saveChat');
 });
 
-test('v2.1.1 免后端纯前端直装模式 (Standalone Mode) 端到端全链路测试', async (t) => {
+test('v2.1.2 免后端纯前端直装模式 (Standalone Mode) 端到端全链路测试', async (t) => {
   // 0. 顶层 GitHub 一键安装结构与版本一致校验
   const rootManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../manifest.json'), 'utf8'));
   const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
   const srvPkg = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../server-plugin/package.json'), 'utf8'));
-  assert.equal(rootManifest.version, '2.1.1');
-  assert.equal(extManifest.version, '2.1.1');
-  assert.equal(srvPkg.version, '2.1.1');
+  assert.equal(rootManifest.version, '2.1.2');
+  assert.equal(extManifest.version, '2.1.2');
+  assert.equal(srvPkg.version, '2.1.2');
   assert.equal(rootManifest.js, 'index.js');
   assert.equal(rootManifest.css, 'style.css');
   assert.ok(fs.existsSync(path.resolve(__dirname, '../index.js')));
@@ -7482,5 +7518,368 @@ test('v2.1.1 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
   assert.equal(reboot.ok, true);
   assert.equal(reboot.mode, 'standalone');
   assert.ok(reboot.worldbooks.some((w) => w.id === writerRes.worldbook.id), '跨设备重连后应从 ST /user/files 自动恢复绘图世界书');
+});
+
+test('v2.1.2 回归：悬浮球全步进进度胶囊自动显隐、总控在线审片/报错操控，以及 MVU 额外模型解析窗口全周期零占坑隔离', async (t) => {
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevElProto = globalThis.Element;
+  const prevFetch = globalThis.fetch;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevRAF = globalThis.requestAnimationFrame;
+
+  const eventHandlers = new Map();
+  const eventSource = {
+    on(evt, fn) {
+      const arr = eventHandlers.get(evt) || [];
+      arr.push(fn);
+      eventHandlers.set(evt, arr);
+    },
+    removeListener(evt, fn) {
+      const arr = eventHandlers.get(evt) || [];
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    emit(evt, ...args) {
+      for (const fn of [...(eventHandlers.get(evt) || [])]) fn(...args);
+    },
+  };
+
+  let mvuBusy = true;
+  let saveChatCalls = 0;
+  const curChatId = 'chat_v212_mvu_isolation';
+  const chatMessages = [
+    { is_user: true, mes: '你还好吗？', swipe_id: 0 },
+  ];
+
+  const stObj = {
+    getContext: () => ({
+      chat: chatMessages,
+      chatId: curChatId,
+      getCurrentChatId: () => curChatId,
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'v212-csrf' }),
+      saveChat: async () => { saveChatCalls += 1; },
+      extensionSettings: {
+        'st-cineframe': {
+          autoIllustrate: true,
+          showFloatingDock: false,
+          insertPosition: 'anchor',
+          engineOverride: 'comfyui',
+          pauseMode: 'none',
+        },
+      },
+      eventSource,
+      eventTypes: {
+        MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+        CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+        USER_MESSAGE_RENDERED: 'USER_MESSAGE_RENDERED',
+        MESSAGE_UPDATED: 'MESSAGE_UPDATED',
+        MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+        MESSAGE_DELETED: 'MESSAGE_DELETED',
+        CHAT_CHANGED: 'CHAT_CHANGED',
+      },
+    }),
+  };
+
+  const chatEl = doc.createElement('div');
+  chatEl.id = 'chat';
+  doc.body.appendChild(chatEl);
+  const extPanelContainer = doc.createElement('div');
+  extPanelContainer.id = 'extensions_settings2';
+  doc.body.appendChild(extPanelContainer);
+
+  let finishPipelineNow = null;
+  const mockFetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    if (urlStr === '/api/plugins/cineframe/bootstrap') {
+      return new Response(JSON.stringify({
+        ok: true,
+        config: {
+          activeEngine: 'comfyui',
+          comfyui: { baseUrl: 'http://127.0.0.1:8188' },
+          llm: { slots: { writer: 'mock', step1: 'mock', step2: 'mock', step3: 'mock' } },
+        },
+        chains: [{ id: '2.5d串', name: '2.5d串' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/jobs/run') {
+      // 模拟 Step 4 异步出图完成返回
+      await new Promise((resolve) => { finishPipelineNow = resolve; });
+      return new Response(JSON.stringify({
+        ok: true,
+        completed: true,
+        jobId: 'srv_job_v212_1',
+        storyboard: {
+          frames: [{
+            frame_id: 'f1',
+            title: '雨夜窗边',
+            anchor_quote: '林晚靠在雨夜窗边轻声回应',
+          }],
+        },
+        expandedFrames: [{
+          frame_id: 'f1',
+          base_caption: '1girl, solo, rain, window',
+          char_captions: [{ char_caption: 'silver hair, amber eyes', centers: [{ x: 0.5, y: 0.5 }] }],
+          negative_prompt: 'lowres',
+        }],
+        images: [{
+          id: 'cf_v212_img1',
+          imageId: 'cf_v212_img1',
+          cardSlug: 'test_card',
+          imageUrl: '/user/images/cineframe/test_card/cf_v212_img1.png',
+          engine: 'comfyui',
+          seed: 778899,
+        }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr.includes('/ack')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.fetch = mockFetch;
+  globalThis.SillyTavern = stObj;
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: true }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: stObj,
+    Mvu: {
+      isDuringExtraAnalysis: () => mvuBusy,
+      events: { VARIABLE_UPDATE_ENDED: 'mvu_var_ended' },
+    },
+    CineFrame: {
+      collectTurnContext: async ({ mesId, swipeId }) => ({
+        mesId,
+        swipeId,
+        chatId: curChatId,
+        targetText: '林晚靠在雨夜窗边轻声回应，指尖还握着未拆封的信纸。',
+        historyText: '',
+        stateVars: {},
+        mvuStateSummary: '',
+        userDemand: '',
+        cardBundle: { cardSlug: 'test_card', cardName: '林晚' },
+      }),
+      collectCardBundle: async () => ({ cardSlug: 'test_card', cardName: '林晚' }),
+    },
+  };
+  globalThis.setTimeout = (fn, ms, ...args) => prevSetTimeout(fn, ms >= 150 && ms <= 10500 ? 10 : ms, ...args);
+  globalThis.requestAnimationFrame = (fn) => prevSetTimeout(fn, 1);
+
+  t.after(async () => {
+    for (const jid of Array.from(idxMod.state.activeJobs.keys())) {
+      await idxMod.cancelJobById(jid);
+    }
+    idxMod.teardownFloatingDock();
+    idxMod.state.activeJobs.clear();
+    idxMod.state.inlineErrors.clear();
+    idxMod.state.autoDrawnKeys.clear();
+    idxMod.state.eventsWired = false;
+    idxMod.state.initialized = false;
+    await new Promise((r) => prevSetTimeout(r, 60));
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.Element = prevElProto;
+    globalThis.fetch = prevFetch;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.requestAnimationFrame = prevRAF;
+  });
+
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  sharedMod.resetRuntimeModeForTests();
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  idxMod.resetRuntimeModeForTests();
+  const dirMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-director.js')).href);
+
+  // 初始化扩展（此时 showFloatingDock=false 且无活动任务）
+  idxMod.state.activeJobs.clear();
+  idxMod.state.inlineErrors.clear();
+  idxMod.state.autoDrawnKeys.clear();
+  idxMod.state.eventsWired = false;
+  idxMod.state.initialized = false;
+  await idxMod.bootstrap();
+  assert.equal(doc.getElementById('cf-floating-dock-host'), null, '空闲且关闭常驻悬浮球时不挂载悬浮球');
+
+  // 1. 收到最新 AI 楼层（MVU 解析窗口期间）触发 MESSAGE_RECEIVED 自动配图：绝对零触碰楼层与 mes.extra
+  chatMessages.push({
+    is_user: false,
+    is_system: false,
+    mes: '林晚靠在雨夜窗边轻声回应，指尖还握着未拆封的信纸。',
+    swipe_id: 0,
+  });
+  const mesEl = doc.createElement('div');
+  mesEl.className = 'mes';
+  mesEl.setAttribute('mesid', '1');
+  const mesBtns = doc.createElement('div');
+  mesBtns.className = 'mes_buttons';
+  mesEl.appendChild(mesBtns);
+  const mesTextEl = doc.createElement('div');
+  mesTextEl.className = 'mes_text';
+  const pAnchor = doc.createElement('p');
+  pAnchor.textContent = '林晚靠在雨夜窗边轻声回应，指尖还握着未拆封的信纸。';
+  mesTextEl.appendChild(pAnchor);
+  mesEl.appendChild(mesTextEl);
+  chatEl.appendChild(mesEl);
+
+  assert.equal(idxMod.isHostMvuExtraAnalysisRunning(), true);
+  eventSource.emit('MESSAGE_RECEIVED', 1);
+  await new Promise((r) => prevSetTimeout(r, 35));
+
+  // 即使关闭常驻悬浮球，运行中任务也必须自动拉起悬浮球进度胶囊
+  const dockHostRunning = doc.getElementById('cf-floating-dock-host');
+  assert.ok(dockHostRunning, '运行中即使关闭常驻悬浮球也应自动临时显示悬浮球进度胶囊');
+  const orbTextRunning = dockHostRunning.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent || '';
+  assert.match(orbTextRunning, /① 认卡挂书 · \d+s/);
+  assert.equal(dockHostRunning.shadowRoot.querySelector('[data-cf-orb]')?.style.getPropertyValue('--cf-step-pct'), '25');
+
+  // 此时 mes.extra 严禁被写入 __uid，.mes_text 与 .mes_buttons 零注入
+  assert.equal(chatMessages[1].extra, undefined, 'MVU 额外解析期间绝不能写入 mes.extra');
+  assert.equal(mesTextEl.querySelectorAll('.cf-illust-host').length, 0, 'MVU 额外解析与生图期间 .mes_text 零 DOM 占坑');
+  assert.equal(mesBtns.querySelectorAll('.cf-mes-btn').length, 0, 'MVU 解析期间不得往最新 AI 楼层 .mes_buttons 注入按钮');
+  assert.equal(saveChatCalls, 0, 'MVU 解析期间严禁调用 saveChat');
+
+  // 放行服务端 Step 4 返回结果，但 mvuBusy 仍为 true -> 必须挂起等待 MVU 落盘
+  assert.equal(typeof finishPipelineNow, 'function');
+  finishPipelineNow();
+  await new Promise((r) => prevSetTimeout(r, 30));
+
+  assert.equal(chatMessages[1].extra, undefined, 'Step 4 出图完成但 MVU 仍在解析时，仍不得写入 mes.extra');
+  assert.equal(saveChatCalls, 0, 'Step 4 出图完成但 MVU 仍在解析时，仍不得调用 saveChat');
+  assert.equal(mesTextEl.querySelectorAll('.cf-illust-host').length, 0, 'MVU 未落盘前 .mes_text 仍为零占坑');
+  assert.equal(
+    dockHostRunning.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent,
+    '④ 待状态栏落盘…',
+    '等待 MVU 结算时悬浮球应提示 ④ 待状态栏落盘…',
+  );
+
+  // 2. MVU 完成落盘，翻转状态并触发 VARIABLE_UPDATE_ENDED -> 立即写入 mes.extra 并挂载至锚点后
+  mvuBusy = false;
+  eventSource.emit('mvu_var_ended');
+  await new Promise((r) => prevSetTimeout(r, 40));
+
+  assert.ok(chatMessages[1].extra?.cineframe?.__uid, 'MVU 完成后才安全写入 __uid');
+  assert.equal(chatMessages[1].extra.cineframe.swipes['0'].slots.length, 1, 'MVU 完成后图片结果写入 mes.extra.cineframe');
+  assert.equal(saveChatCalls, 1, 'MVU 完成后应触发 saveChat');
+  assert.equal(mesBtns.querySelectorAll('.cf-mes-btn').length, 1, 'MVU 完成后才注入楼层配图按钮');
+  const slotHostsAfter = mesTextEl.querySelectorAll('.cf-illust-host[data-cf-kind="slot"]');
+  assert.equal(slotHostsAfter.length, 1, 'MVU 完成后仅挂载 1 个 slot 画框');
+  assert.equal(pAnchor.nextElementSibling, slotHostsAfter[0], 'slot 画框应精确挂载到对应 <p> 锚点之后');
+  assert.equal(doc.getElementById('cf-floating-dock-host'), null, '任务完成恢复空闲且常驻关闭时，悬浮球自动隐藏');
+
+  // 3. 验证悬浮球各阶段状态文本、多帧进度、快捷取消、审片暂停态与报错态 + 总控页编辑面板
+  idxMod.state.activeJobs.set('j_step4_multi', {
+    jobId: 'j_step4_multi',
+    mesId: 1,
+    swipeId: 0,
+    status: 'running',
+    step: 4,
+    message: 'Step 4: 正在绘制第 1/2 帧 (雨夜窗边)...',
+    startedAt: Date.now() - 23000,
+  });
+  idxMod.updateFloatingDockUI();
+  const dockMulti = doc.getElementById('cf-floating-dock-host');
+  assert.ok(dockMulti);
+  assert.equal(dockMulti.shadowRoot.querySelector('[data-cf-orb]')?.style.getPropertyValue('--cf-step-pct'), '90');
+  assert.match(dockMulti.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent || '', /^④ 出图中 1\/2 · 2[34]s$/);
+
+  // 点击快捷 × 取消按钮直接取消运行任务
+  const cancelBtn = dockMulti.shadowRoot.querySelector('[data-cf-orb-cancel]');
+  assert.equal(cancelBtn.hidden, false);
+  const clickEv = { preventDefault() {}, stopPropagation() {} };
+  for (const fn of cancelBtn._listeners.get('click') || []) fn(clickEv);
+  await new Promise((r) => prevSetTimeout(r, 15));
+  assert.equal(idxMod.state.activeJobs.size, 0, '点击胶囊 × 应直接取消运行中任务');
+  assert.equal(Boolean(doc.getElementById('cf-floating-dock-host')), false, '取消后恢复空闲并隐藏悬浮球');
+
+  // 审片暂停态 paused_step2 与 paused_step3 的悬浮球 & 总控页 HTML 验证
+  idxMod.state.activeJobs.set('j_pause2', {
+    jobId: 'j_pause2',
+    mesId: 1,
+    swipeId: 0,
+    status: 'paused_step2',
+    step: 2,
+    storyboard: {
+      frames: [{
+        frame_id: 'f1',
+        title: '窗边凝望',
+        anchor_quote: '她望向雨幕',
+        camera: { shot: 'upper body' },
+        environment: { location: '书房窗边' },
+        interaction_desc: '单手撑窗沿',
+        subjects: [{ name: '林晚', wardrobe_plan: '白衬衫', kinematic_completion: '轻靠窗框', micro_expression: '微垂眼眸' }],
+      }],
+    },
+  });
+  idxMod.updateFloatingDockUI();
+  const dockP2 = doc.getElementById('cf-floating-dock-host');
+  assert.equal(dockP2.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent, '② 待审片 · 点击继续');
+  assert.equal(dockP2.shadowRoot.querySelector('[data-cf-orb]')?.classList.contains('is-paused'), true);
+
+  const dirTab = dirMod.createDirectorTab({
+    getState: () => idxMod.state,
+    getPrefs: () => ({}),
+    getServerConfig: () => ({}),
+    getActiveEngine: () => 'comfyui',
+    getAllChains: () => [],
+    getActiveChain: () => null,
+    resolveSlotLabel: () => 'mock',
+    resolveSizeLabel: () => '自动',
+    openDetailsSet: new Set(),
+  });
+  const htmlP2 = dirTab.render();
+  assert.match(htmlP2, /data-cf-dir-act="confirm-step2"/);
+  assert.match(htmlP2, /确认并继续扩词出图/);
+  assert.match(htmlP2, /重跑分镜/);
+  assert.match(htmlP2, /窗边凝望/);
+
+  idxMod.state.activeJobs.clear();
+  idxMod.state.activeJobs.set('j_pause3', {
+    jobId: 'j_pause3',
+    mesId: 1,
+    swipeId: 0,
+    status: 'paused_step3',
+    step: 3,
+    expandedFrames: [{
+      frame_id: 'f1',
+      base_caption: '1girl, solo, window',
+      char_captions: [{ name: '林晚', char_caption: 'silver hair' }],
+      negative_prompt: 'lowres',
+    }],
+  });
+  idxMod.updateFloatingDockUI();
+  assert.equal(
+    doc.getElementById('cf-floating-dock-host').shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent,
+    '③ 待审词 · 点击继续',
+  );
+  const htmlP3 = dirTab.render();
+  assert.match(htmlP3, /data-cf-dir-act="confirm-step3"/);
+  assert.match(htmlP3, /确认并开始出图/);
+  assert.match(htmlP3, /退回重扩词/);
+
+  // 报错态的悬浮球 & 总控页重试/忽略按钮
+  idxMod.state.activeJobs.clear();
+  idxMod.state.inlineErrors.set('1:0:main', { key: '1:0:main', mesId: 1, swipeId: 0, message: '上游接口超时' });
+  idxMod.updateFloatingDockUI();
+  const dockErr = doc.getElementById('cf-floating-dock-host');
+  assert.equal(dockErr.shadowRoot.querySelector('[data-cf-orb]')?.classList.contains('is-err'), true);
+  assert.equal(dockErr.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent, '配图失败 · 点击查看');
+  const htmlErr = dirTab.render();
+  assert.match(htmlErr, /上游接口超时/);
+  assert.match(htmlErr, /立即重试/);
+  assert.match(htmlErr, /data-cf-dir-act="dismiss-err"/);
+
+  // 点击报错胶囊 × 一键忽略并隐藏悬浮球
+  const dismissErrBtn = dockErr.shadowRoot.querySelector('[data-cf-orb-cancel]');
+  for (const fn of dismissErrBtn._listeners.get('click') || []) fn(clickEv);
+  assert.equal(idxMod.state.inlineErrors.size, 0);
+  assert.equal(doc.getElementById('cf-floating-dock-host'), null);
 });
 

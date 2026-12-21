@@ -294,6 +294,14 @@ export const CONTROLS_CSS = `
   border-inline-start: 2px solid var(--cf-accent);
 }
 
+.cf-subzone--warn {
+  border-inline-start: 2px solid var(--cf-warn);
+}
+
+.cf-subzone--err {
+  border-inline-start: 2px solid var(--cf-err);
+}
+
 .cf-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -2873,6 +2881,21 @@ ${THEME_TOKENS_CSS}
   border-color: var(--cf-warn-bd);
 }
 
+.cf-orb.is-err {
+  opacity: 1;
+  color: var(--cf-err);
+  border-color: var(--cf-err-bd);
+}
+
+@keyframes cf-orb-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .cf-orb-ring {
   position: absolute;
   inset: -3px;
@@ -2890,44 +2913,126 @@ ${THEME_TOKENS_CSS}
 
 .cf-orb.is-busy .cf-orb-ring {
   opacity: 1;
+  animation: cf-orb-spin 2.4s linear infinite;
 }
 
 .cf-orb.is-paused .cf-orb-ring {
   opacity: 1;
+  animation: none;
   background: conic-gradient(
     var(--cf-warn) calc(var(--cf-step-pct, 0) * 1%),
     transparent 0
   );
 }
 
+.cf-orb.is-err .cf-orb-ring {
+  opacity: 1;
+  animation: none;
+  background: conic-gradient(
+    var(--cf-err) calc(var(--cf-step-pct, 100) * 1%),
+    transparent 0
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cf-orb.is-busy .cf-orb-ring {
+    animation: none !important;
+  }
+}
+
 .cf-orb-pill {
-  appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  block-size: 26px;
-  padding-inline: 9px;
+  gap: 2px;
+  block-size: 28px;
+  padding-inline: 4px;
   border-radius: var(--cf-radius-pill);
   border: 1px solid var(--cf-ln-strong);
   background: var(--cf-bg-panel);
   color: var(--cf-ink-1);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
   box-shadow: var(--cf-shadow-pop);
-  white-space: nowrap;
   pointer-events: auto;
-  cursor: pointer;
-  touch-action: manipulation;
   user-select: none;
   -webkit-user-select: none;
-  -webkit-tap-highlight-color: transparent;
+  max-inline-size: min(74vw, 320px);
+}
+
+.cf-orb-pill.is-busy {
+  border-color: var(--cf-accent-bd);
 }
 
 .cf-orb-pill.is-paused {
   border-color: var(--cf-warn-bd);
   color: var(--cf-warn);
+}
+
+.cf-orb-pill.is-err {
+  border-color: var(--cf-err-bd);
+  color: var(--cf-err);
+}
+
+.cf-orb-pill-main {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  block-size: 100%;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--cf-radius-pill);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cf-orb-pill-main:hover {
+  background: var(--cf-bg-hover);
+}
+
+.cf-orb-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-inline-size: 0;
+}
+
+.cf-orb-pill-close {
+  appearance: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 20px;
+  block-size: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--cf-ink-3);
+  cursor: pointer;
+  flex: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cf-orb-pill-close:hover {
+  background: var(--cf-bg-hover);
+  color: var(--cf-ink-1);
+}
+
+.cf-orb-pill.is-err .cf-orb-pill-close {
+  color: var(--cf-err);
 }
 
 @media (pointer: coarse) {
@@ -2939,6 +3044,19 @@ ${THEME_TOKENS_CSS}
     content: "";
     position: absolute;
     inset: -4px;
+  }
+  .cf-orb-pill {
+    block-size: 32px;
+    gap: 4px;
+  }
+  .cf-orb-pill-close {
+    inline-size: 24px;
+    block-size: 24px;
+  }
+  .cf-orb-pill-close::after {
+    content: "";
+    position: absolute;
+    inset: -8px -8px -8px 2px;
   }
 }
 

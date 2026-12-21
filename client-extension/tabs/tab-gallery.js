@@ -2,8 +2,8 @@
  * 绘幕 (CineFrame) v2.0 画廊与全向底座页签 (tabs/tab-gallery.js)
  * 紧凑底座状态条 + 画廊筛选工具栏 + 零弹窗二次确认 + 极简缩略图网格
  */
-import { svgIcon } from '../icons.js?v=2.1.1';
-import { escapeHtml, safeImageUrl } from '../shared.js?v=2.1.1';
+import { svgIcon } from '../icons.js?v=2.1.2';
+import { escapeHtml, safeImageUrl } from '../shared.js?v=2.1.2';
 
 const GALLERY_PAGE_SIZE = 60;
 const BROKEN_IMG_FALLBACK_SRC = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';

@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) 前端共享常量、API 封装、预设解析器与无障碍原语
  */
 
-export const CLIENT_VERSION = '2.1.1';
+export const CLIENT_VERSION = '2.1.2';
 export const MODULE_NAME = 'st-cineframe';
 export const API_BASE = '/api/plugins/cineframe';
 export const PREF_STORAGE_KEY = 'cf_client_prefs_v1';
@@ -394,7 +394,136 @@ export const DEFAULT_LOCAL_PREFS = {
 };
 
 export function getCtx() {
+  if (typeof window === 'undefined') return null;
   return window.SillyTavern?.getContext?.() || null;
+}
+
+export function getHostMvuObj() {
+  try {
+    if (typeof window === 'undefined') return null;
+    if (window.Mvu) return window.Mvu;
+    if (window.parent && window.parent !== window && window.parent.Mvu) return window.parent.Mvu;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function getHostTavernHelperObj() {
+  try {
+    if (typeof window === 'undefined') return null;
+    if (window.TavernHelper) return window.TavernHelper;
+    if (window.parent && window.parent !== window && window.parent.TavernHelper) return window.parent.TavernHelper;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+export function isHostMvuExtraAnalysisRunning() {
+  try {
+    if (typeof window === 'undefined') return false;
+    return Boolean(
+      window.Mvu?.isDuringExtraAnalysis?.()
+      || (window.parent && window.parent !== window && window.parent.Mvu?.isDuringExtraAnalysis?.()),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function waitForHostMvuExtraAnalysisSettled({ maxWaitMs = 15000, shouldAbort = null } = {}) {
+  if (typeof shouldAbort === 'function' && shouldAbort()) {
+    return { settled: false, aborted: true, reason: 'aborted' };
+  }
+  if (!isHostMvuExtraAnalysisRunning()) {
+    return { settled: true, reason: 'already_idle' };
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let pollTimer = null;
+    let maxTimer = null;
+    let retryTimer = null;
+    const cleanups = [];
+
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      for (const fn of cleanups) {
+        try { fn(); } catch { /* ignore */ }
+      }
+      cleanups.length = 0;
+      resolve(result);
+    };
+
+    const checkNow = (viaEvent = false) => {
+      if (done) return;
+      if (typeof shouldAbort === 'function' && shouldAbort()) {
+        finish({ settled: false, aborted: true, reason: 'aborted' });
+        return;
+      }
+      if (!isHostMvuExtraAnalysisRunning()) {
+        finish({ settled: true, reason: viaEvent ? 'variable_update_ended' : 'poll_settled' });
+      }
+    };
+
+    const mvu = getHostMvuObj();
+    const evtName = mvu?.events?.VARIABLE_UPDATE_ENDED;
+    if (evtName) {
+      const onEnded = () => {
+        if (done) return;
+        if (typeof shouldAbort === 'function' && shouldAbort()) {
+          finish({ settled: false, aborted: true, reason: 'aborted' });
+          return;
+        }
+        if (!isHostMvuExtraAnalysisRunning()) {
+          finish({ settled: true, reason: 'variable_update_ended' });
+        } else {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => checkNow(true), 20);
+        }
+      };
+
+      const ctx = getCtx();
+      if (ctx?.eventSource && typeof ctx.eventSource.on === 'function') {
+        ctx.eventSource.on(evtName, onEnded);
+        cleanups.push(() => {
+          if (typeof ctx.eventSource.removeListener === 'function') {
+            ctx.eventSource.removeListener(evtName, onEnded);
+          } else if (typeof ctx.eventSource.off === 'function') {
+            ctx.eventSource.off(evtName, onEnded);
+          }
+        });
+      }
+
+      const th = getHostTavernHelperObj();
+      if (th && typeof th.eventOn === 'function') {
+        try {
+          const ret = th.eventOn(evtName, onEnded);
+          cleanups.push(() => {
+            if (ret && typeof ret.stop === 'function') ret.stop();
+            else if (typeof th.eventRemoveListener === 'function') th.eventRemoveListener(evtName, onEnded);
+            else if (typeof th.eventOff === 'function') th.eventOff(evtName, onEnded);
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    pollTimer = setInterval(() => checkNow(false), 200);
+    maxTimer = setTimeout(() => {
+      if (done) return;
+      if (!isHostMvuExtraAnalysisRunning()) {
+        finish({ settled: true, reason: 'timeout_but_idle' });
+      } else {
+        finish({ settled: false, timedOut: true, reason: 'max_wait_timeout' });
+      }
+    }, Math.max(200, Number(maxWaitMs) || 15000));
+  });
 }
 
 export function escapeHtml(str) {
@@ -570,7 +699,7 @@ export function resetRuntimeModeForTests() {
 
 async function loadLocalBackendModule() {
   if (!localBackendModPromise) {
-    localBackendModPromise = import('./local-backend.js?v=2.1.1').then(async (mod) => {
+    localBackendModPromise = import('./local-backend.js?v=2.1.2').then(async (mod) => {
       loadedLocalBackendMod = mod;
       await mod.initLocalBackend();
       return mod;

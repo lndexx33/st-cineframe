@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) v2.0 总控页签 (tabs/tab-director.js)
  * 四步流水线态势 + 快捷开拍 + 核心画风画幅检视 + 引擎高阶参数 + 导演调度 + 试拍沙盒
  */
-import { svgIcon } from '../icons.js?v=2.1.1';
+import { svgIcon } from '../icons.js?v=2.1.2';
 import {
   COMFY_SAMPLERS,
   COMFY_SCHEDULERS,
@@ -11,8 +11,9 @@ import {
   NAI_SAMPLERS,
   NAI_SIZE_PRESETS,
   NAI_UC_PRESETS,
+  SHOT_PRESETS,
   escapeHtml,
-} from '../shared.js?v=2.1.1';
+} from '../shared.js?v=2.1.2';
 
 const CHARACTER_SCOPE_OPTIONS = [
   { value: 'all', label: '不限（人物与空境皆可）' },
@@ -117,6 +118,286 @@ export function createDirectorTab(uiCtx) {
   let paramsDirty = false;
   let naiDraft = null;
   let comfyDraft = null;
+  let reviewDraftJobId = '';
+  let reviewStoryboardDraft = null;
+  let reviewExpandedDraft = null;
+
+  function normalizeStoryboardForEditor(rawSb) {
+    const src = rawSb && typeof rawSb === 'object' ? cloneJsonSafe(rawSb) : {};
+    const rawFrames = Array.isArray(src.frames)
+      ? src.frames
+      : (Array.isArray(rawSb) ? cloneJsonSafe(rawSb) : (Object.keys(src).length ? [src] : []));
+    const frames = rawFrames.map((f, idx) => {
+      const frame = f && typeof f === 'object' ? f : {};
+      const cam = frame.camera && typeof frame.camera === 'object' ? frame.camera : {};
+      const env = frame.environment && typeof frame.environment === 'object' ? frame.environment : {};
+      const rawSubs = Array.isArray(frame.subjects)
+        ? frame.subjects
+        : (Array.isArray(frame.characters) ? frame.characters : []);
+      const subjects = rawSubs.map((s, sIdx) => ({
+        ...(s && typeof s === 'object' ? s : {}),
+        name: String(s?.name || `角色${sIdx + 1}`),
+        wardrobe_plan: String(s?.wardrobe_plan || s?.outfit_desc || s?.outfit || ''),
+        kinematic_completion: String(s?.kinematic_completion || s?.posture_and_hands || s?.action || ''),
+        micro_expression: String(s?.micro_expression || s?.expression_and_gaze || s?.expression || ''),
+      }));
+      return {
+        ...frame,
+        frame_id: String(frame.frame_id || `f${idx + 1}`),
+        title: String(frame.title || `瞬间定格 ${idx + 1}`),
+        anchor_quote: String(frame.anchor_quote || frame.anchorText || ''),
+        camera: {
+          ...cam,
+          shot: String(cam.shot || frame.shot || ''),
+          angle: String(cam.angle || ''),
+        },
+        environment: {
+          ...env,
+          location: String(env.location || frame.environment_zh || ''),
+          lighting: String(env.lighting || ''),
+        },
+        interaction_desc: String(frame.interaction_desc || frame.scene_zh || ''),
+        subjects,
+      };
+    });
+    return {
+      skipped: false,
+      skip_reason: '',
+      ...(Array.isArray(rawSb) ? {} : src),
+      frames,
+    };
+  }
+
+  function normalizeExpandedForEditor(rawExp, rawSb) {
+    const sb = normalizeStoryboardForEditor(rawSb);
+    const rawArr = Array.isArray(rawExp)
+      ? cloneJsonSafe(rawExp)
+      : (Array.isArray(rawExp?.frames) ? cloneJsonSafe(rawExp.frames) : (rawExp && typeof rawExp === 'object' ? [cloneJsonSafe(rawExp)] : []));
+    return rawArr.map((ef, idx) => {
+      const f = ef && typeof ef === 'object' ? ef : {};
+      const sbFrame = sb.frames[idx] || sb.frames[0] || {};
+      const rawChars = Array.isArray(f.char_captions)
+        ? f.char_captions
+        : (Array.isArray(f.characters) ? f.characters : []);
+      const charCaptions = rawChars.map((cc, cIdx) => {
+        const txt = String(cc?.char_caption ?? cc?.caption ?? cc?.prompt ?? '');
+        const name = String(cc?.name || sbFrame.subjects?.[cIdx]?.name || `角色 #${cIdx + 1}`);
+        return {
+          ...(cc && typeof cc === 'object' ? cc : {}),
+          name,
+          char_caption: txt,
+          prompt: txt,
+        };
+      });
+      const neg = String(f.negative_prompt ?? f.negativePrompt ?? f.negative_extra ?? '');
+      return {
+        ...f,
+        frame_id: String(f.frame_id || sbFrame.frame_id || `f${idx + 1}`),
+        title: String(f.title || sbFrame.title || `瞬间定格 ${idx + 1}`),
+        base_caption: String(f.base_caption ?? f.baseCaption ?? f.positive ?? ''),
+        char_captions: charCaptions,
+        characters: charCaptions,
+        negative_prompt: neg,
+        negative_extra: neg,
+      };
+    });
+  }
+
+  function syncReviewDraft(curJob) {
+    if (!curJob || !curJob.status?.startsWith('paused')) {
+      reviewDraftJobId = '';
+      reviewStoryboardDraft = null;
+      reviewExpandedDraft = null;
+      return;
+    }
+    if (curJob.jobId !== reviewDraftJobId) {
+      reviewDraftJobId = curJob.jobId;
+      reviewStoryboardDraft = curJob.status === 'paused_step2'
+        ? normalizeStoryboardForEditor(curJob.storyboard)
+        : null;
+      reviewExpandedDraft = curJob.status === 'paused_step3'
+        ? normalizeExpandedForEditor(curJob.expandedFrames, curJob.storyboard)
+        : null;
+    }
+  }
+
+  function renderActiveTaskOrReviewHtml(curJob, runningJobs, errItems) {
+    if (curJob && curJob.status === 'running') {
+      const sec = Math.max(0, Math.floor((Date.now() - (curJob.startedAt || Date.now())) / 1000));
+      const floorText = Number.isInteger(curJob.mesId) && curJob.mesId >= 0 ? `#第 ${curJob.mesId} 楼` : '沙盒';
+      return `
+        <div class="cf-subzone cf-subzone--accent cf-stack--xs" role="status" aria-live="polite" data-cf-dir-active-job="${escapeHtml(curJob.jobId)}">
+          <div class="cf-cluster--between">
+            <span class="cf-inline">
+              <span class="cf-dot is-accent" aria-hidden="true"></span>
+              <span class="cf-badge">${escapeHtml(floorText)}</span>
+              <span class="cf-label">第 ${escapeHtml(curJob.step || 1)} 步</span>
+              ${runningJobs.length > 1 ? `<span class="cf-badge cf-num">队列 ${runningJobs.length}</span>` : ''}
+            </span>
+            <span class="cf-cluster">
+              <span class="cf-badge cf-badge--accent cf-num" data-cf-dir-elapsed>${sec}s</span>
+              <button type="button" class="cf-btn cf-btn--sm cf-btn--danger" data-cf-dir-act="cancel-job" data-job-id="${escapeHtml(curJob.jobId)}">
+                ${svgIcon('stop', { size: 12 })}<span>取消生成</span>
+              </button>
+            </span>
+          </div>
+          <span class="cf-meta">${escapeHtml(curJob.message || '正在执行流水线…')}</span>
+        </div>
+      `;
+    }
+
+    if (curJob && curJob.status === 'paused_step2') {
+      const sb = reviewStoryboardDraft || normalizeStoryboardForEditor(curJob.storyboard);
+      const floorText = Number.isInteger(curJob.mesId) && curJob.mesId >= 0 ? `#第 ${curJob.mesId} 楼` : '当前楼层';
+      return `
+        <div class="cf-subzone cf-subzone--warn cf-stack--sm" role="region" aria-label="分镜审片确认">
+          <div class="cf-cluster--between">
+            <span class="cf-inline">
+              <span class="cf-dot is-warn" aria-hidden="true"></span>
+              <span class="cf-badge cf-badge--warn">② 待审片</span>
+              <span class="cf-badge">${escapeHtml(floorText)}</span>
+              <span class="cf-meta">可微调分镜后再扩词出图</span>
+            </span>
+          </div>
+          ${sb.frames.map((frame, fIdx) => {
+            const shotVal = String(frame.camera?.shot || '');
+            const hasPreset = SHOT_PRESETS.some((p) => p.value === shotVal);
+            return `
+              <div class="cf-stack--xs" data-cf-rev2-frame-box="${fIdx}">
+                ${sb.frames.length > 1 ? `<span class="cf-label">第 ${fIdx + 1} 帧</span>` : ''}
+                <div class="cf-grid-2">
+                  <div class="cf-field">
+                    <label class="cf-label" for="cf-rev2-title-${fIdx}">帧标题</label>
+                    <input id="cf-rev2-title-${fIdx}" class="cf-input" type="text" data-cf-rev2-frame="${fIdx}" data-cf-rev2-field="title" value="${escapeHtml(frame.title || '')}" />
+                  </div>
+                  <div class="cf-field">
+                    <label class="cf-label" for="cf-rev2-shot-${fIdx}">景别机位</label>
+                    <select id="cf-rev2-shot-${fIdx}" class="cf-select" data-cf-rev2-frame="${fIdx}" data-cf-rev2-field="shot">
+                      ${SHOT_PRESETS.map((p) => `<option value="${escapeHtml(p.value)}" ${shotVal === p.value ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
+                      ${shotVal && !hasPreset ? `<option value="${escapeHtml(shotVal)}" selected>${escapeHtml(shotVal)}</option>` : ''}
+                    </select>
+                  </div>
+                </div>
+                <div class="cf-grid-2">
+                  <div class="cf-field">
+                    <label class="cf-label" for="cf-rev2-anchor-${fIdx}">正文锚点原句</label>
+                    <input id="cf-rev2-anchor-${fIdx}" class="cf-input" type="text" data-cf-rev2-frame="${fIdx}" data-cf-rev2-field="anchor_quote" value="${escapeHtml(frame.anchor_quote || '')}" />
+                  </div>
+                  <div class="cf-field">
+                    <label class="cf-label" for="cf-rev2-loc-${fIdx}">环境与光影</label>
+                    <input id="cf-rev2-loc-${fIdx}" class="cf-input" type="text" data-cf-rev2-frame="${fIdx}" data-cf-rev2-field="location" value="${escapeHtml(frame.environment?.location || '')}" />
+                  </div>
+                </div>
+                <div class="cf-field">
+                  <label class="cf-label" for="cf-rev2-desc-${fIdx}">画面与互动描写</label>
+                  <textarea id="cf-rev2-desc-${fIdx}" class="cf-textarea cf-textarea--sm" data-cf-rev2-frame="${fIdx}" data-cf-rev2-field="interaction_desc">${escapeHtml(frame.interaction_desc || '')}</textarea>
+                </div>
+                ${(frame.subjects || []).map((sub, sIdx) => `
+                  <div class="cf-grid-3" data-cf-rev2-sub-box="${fIdx}:${sIdx}">
+                    <div class="cf-field">
+                      <label class="cf-label" for="cf-rev2-act-${fIdx}-${sIdx}">${escapeHtml(sub.name)} · 动作姿态</label>
+                      <input id="cf-rev2-act-${fIdx}-${sIdx}" class="cf-input" type="text" data-cf-rev2-sub="${fIdx}:${sIdx}" data-cf-rev2-sfield="action" value="${escapeHtml(sub.kinematic_completion || '')}" />
+                    </div>
+                    <div class="cf-field">
+                      <label class="cf-label" for="cf-rev2-outfit-${fIdx}-${sIdx}">${escapeHtml(sub.name)} · 衣着穿搭</label>
+                      <input id="cf-rev2-outfit-${fIdx}-${sIdx}" class="cf-input" type="text" data-cf-rev2-sub="${fIdx}:${sIdx}" data-cf-rev2-sfield="outfit" value="${escapeHtml(sub.wardrobe_plan || '')}" />
+                    </div>
+                    <div class="cf-field">
+                      <label class="cf-label" for="cf-rev2-exp-${fIdx}-${sIdx}">${escapeHtml(sub.name)} · 神态表情</label>
+                      <input id="cf-rev2-exp-${fIdx}-${sIdx}" class="cf-input" type="text" data-cf-rev2-sub="${fIdx}:${sIdx}" data-cf-rev2-sfield="expression" value="${escapeHtml(sub.micro_expression || '')}" />
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            `;
+          }).join('<div class="cf-divider"></div>')}
+          <div class="cf-cluster">
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-dir-act="confirm-step2" data-job-id="${escapeHtml(curJob.jobId)}">
+              ${svgIcon('play', { size: 12 })}<span>确认并继续扩词出图</span>
+            </button>
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-dir-act="rerun-step2" data-job-id="${escapeHtml(curJob.jobId)}">
+              ${svgIcon('refresh', { size: 12 })}<span>重跑分镜</span>
+            </button>
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-dir-act="cancel-job" data-job-id="${escapeHtml(curJob.jobId)}">取消</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (curJob && curJob.status === 'paused_step3') {
+      const frames = reviewExpandedDraft || normalizeExpandedForEditor(curJob.expandedFrames, curJob.storyboard);
+      const floorText = Number.isInteger(curJob.mesId) && curJob.mesId >= 0 ? `#第 ${curJob.mesId} 楼` : '当前楼层';
+      return `
+        <div class="cf-subzone cf-subzone--warn cf-stack--sm" role="region" aria-label="提示词审阅确认">
+          <div class="cf-cluster--between">
+            <span class="cf-inline">
+              <span class="cf-dot is-warn" aria-hidden="true"></span>
+              <span class="cf-badge cf-badge--warn">③ 待审词</span>
+              <span class="cf-badge">${escapeHtml(floorText)}</span>
+              <span class="cf-meta">可编辑双轨英文提示词后再出图</span>
+            </span>
+          </div>
+          ${frames.map((frame, fIdx) => `
+            <div class="cf-stack--xs" data-cf-rev3-frame-box="${fIdx}">
+              ${frames.length > 1 ? `<span class="cf-label">第 ${fIdx + 1} 帧 · ${escapeHtml(frame.title || '')}</span>` : ''}
+              <div class="cf-field">
+                <label class="cf-label" for="cf-rev3-base-${fIdx}">主画面词 (base_caption)</label>
+                <textarea id="cf-rev3-base-${fIdx}" class="cf-textarea cf-textarea--sm cf-mono" data-cf-rev3-frame="${fIdx}" data-cf-rev3-field="base_caption" autocorrect="off" autocapitalize="none" spellcheck="false">${escapeHtml(frame.base_caption || '')}</textarea>
+              </div>
+              ${(frame.char_captions || []).map((ch, cIdx) => `
+                <div class="cf-field">
+                  <label class="cf-label" for="cf-rev3-char-${fIdx}-${cIdx}">${escapeHtml(ch.name || `角色 #${cIdx + 1}`)} (char_caption)</label>
+                  <textarea id="cf-rev3-char-${fIdx}-${cIdx}" class="cf-textarea cf-textarea--sm cf-mono" data-cf-rev3-char="${fIdx}:${cIdx}" autocorrect="off" autocapitalize="none" spellcheck="false">${escapeHtml(ch.char_caption || '')}</textarea>
+                </div>
+              `).join('')}
+              <div class="cf-field">
+                <label class="cf-label" for="cf-rev3-neg-${fIdx}">负面排除词 (negative_prompt)</label>
+                <textarea id="cf-rev3-neg-${fIdx}" class="cf-textarea cf-textarea--sm cf-mono" data-cf-rev3-frame="${fIdx}" data-cf-rev3-field="negative_prompt" autocorrect="off" autocapitalize="none" spellcheck="false">${escapeHtml(frame.negative_prompt || '')}</textarea>
+              </div>
+            </div>
+          `).join('<div class="cf-divider"></div>')}
+          <div class="cf-cluster">
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-dir-act="confirm-step3" data-job-id="${escapeHtml(curJob.jobId)}">
+              ${svgIcon('play', { size: 12 })}<span>确认并开始出图</span>
+            </button>
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-dir-act="rerun-step3" data-job-id="${escapeHtml(curJob.jobId)}">
+              ${svgIcon('refresh', { size: 12 })}<span>退回重扩词</span>
+            </button>
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-dir-act="cancel-job" data-job-id="${escapeHtml(curJob.jobId)}">取消</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (errItems.length > 0) {
+      const latestFirst = errItems.slice().reverse();
+      return latestFirst.map((err) => {
+        const floorText = Number.isInteger(err.mesId) && err.mesId >= 0 ? `#第 ${err.mesId} 楼` : '配图任务';
+        return `
+          <div class="cf-banner is-err" role="alert">
+            <div class="cf-inline cf-grow">
+              ${svgIcon('alert', { size: 15 })}
+              <div class="cf-stack--xs cf-grow">
+                <span class="cf-inline">
+                  <strong class="cf-label">配图失败</strong>
+                  <span class="cf-badge cf-badge--err">${escapeHtml(floorText)}</span>
+                </span>
+                <span class="cf-meta">${escapeHtml(err.message || '未知错误')}</span>
+              </div>
+            </div>
+            <div class="cf-cluster">
+              <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-dir-act="retry-err" data-err-key="${escapeHtml(err.key)}">
+                ${svgIcon('refresh', { size: 12 })}<span>立即重试</span>
+              </button>
+              <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-dir-act="dismiss-err" data-err-key="${escapeHtml(err.key)}">忽略</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    return '';
+  }
 
   function render() {
     const prefs = uiCtx.getPrefs();
@@ -131,8 +412,11 @@ export function createDirectorTab(uiCtx) {
 
     const allJobs = Array.from(st.activeJobs?.values?.() || []);
     const runningJobs = allJobs.filter((j) => j.status === 'running');
-    const curJob = runningJobs[0] || allJobs[0] || null;
+    const pausedJobs = allJobs.filter((j) => j.status?.startsWith('paused'));
+    const curJob = runningJobs[0] || pausedJobs[0] || null;
+    const errItems = Array.from(st.inlineErrors?.values?.() || []);
     const jobStep = Number(curJob?.step || 0);
+    syncReviewDraft(curJob);
 
     const savedNai = srv.nai || {};
     const savedComfy = srv.comfyui || {};
@@ -253,16 +537,7 @@ export function createDirectorTab(uiCtx) {
               </div>
             </div>
 
-            ${curJob ? `
-              <div class="cf-subzone cf-subzone--accent cf-cluster--between" role="status">
-                <span class="cf-inline">
-                  <span class="cf-dot ${curJob.status?.startsWith('paused') ? 'is-warn' : 'is-accent'}" aria-hidden="true"></span>
-                  <span class="cf-label">第 ${escapeHtml(jobStep || 1)} 步</span>
-                  <span class="cf-meta">${escapeHtml(curJob.message || '正在执行流水线…')}</span>
-                </span>
-                <span class="cf-badge cf-badge--accent cf-num">进行中 ${runningJobs.length}</span>
-              </div>
-            ` : ''}
+            ${renderActiveTaskOrReviewHtml(curJob, runningJobs, errItems)}
 
             <div class="cf-divider"></div>
 
@@ -705,6 +980,169 @@ export function createDirectorTab(uiCtx) {
     rootEl.querySelector('[data-cf-dir-act="goto-styles"]')?.addEventListener('click', () => {
       uiCtx.switchTab('styles');
     }, opts);
+
+    // 1b. 在线任务取消 / 分镜与提示词审片编辑 / 报错重试与忽略
+    rootEl.querySelectorAll('[data-cf-dir-act="cancel-job"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const jid = btn.dataset.jobId;
+        if (!jid) return;
+        uiCtx.deps.onCancelJob?.(jid);
+        uiCtx.showToast?.('已取消配图', 'info');
+      }, opts);
+    });
+
+    rootEl.querySelectorAll('[data-cf-rev2-frame]').forEach((el) => {
+      const syncField = () => {
+        if (!reviewStoryboardDraft?.frames) return;
+        const fIdx = Number(el.dataset.cfRev2Frame);
+        const field = el.dataset.cfRev2Field;
+        const frame = reviewStoryboardDraft.frames[fIdx];
+        if (!frame) return;
+        if (field === 'shot') {
+          frame.shot = el.value;
+          frame.camera = { ...(frame.camera || {}), shot: el.value };
+        } else if (field === 'location') {
+          frame.environment_zh = el.value;
+          frame.environment = { ...(frame.environment || {}), location: el.value };
+        } else if (field === 'interaction_desc') {
+          frame.interaction_desc = el.value;
+          frame.scene_zh = el.value;
+        } else {
+          frame[field] = el.value;
+        }
+      };
+      el.addEventListener('input', syncField, opts);
+      el.addEventListener('change', syncField, opts);
+    });
+
+    rootEl.querySelectorAll('[data-cf-rev2-sub]').forEach((el) => {
+      const syncSub = () => {
+        if (!reviewStoryboardDraft?.frames) return;
+        const [fIdxStr, sIdxStr] = String(el.dataset.cfRev2Sub || '').split(':');
+        const sub = reviewStoryboardDraft.frames[Number(fIdxStr)]?.subjects?.[Number(sIdxStr)];
+        if (!sub) return;
+        const sf = el.dataset.cfRev2Sfield;
+        const val = el.value;
+        if (sf === 'action') {
+          sub.kinematic_completion = val;
+          sub.posture_and_hands = val;
+          sub.action = val;
+        } else if (sf === 'outfit') {
+          sub.wardrobe_plan = val;
+          sub.outfit_desc = val;
+          sub.outfit = val;
+        } else if (sf === 'expression') {
+          sub.micro_expression = val;
+          sub.expression_and_gaze = val;
+          sub.expression = val;
+        }
+      };
+      el.addEventListener('input', syncSub, opts);
+      el.addEventListener('change', syncSub, opts);
+    });
+
+    rootEl.querySelector('[data-cf-dir-act="confirm-step2"]')?.addEventListener('click', (e) => {
+      const jid = e.currentTarget.dataset.jobId;
+      const job = uiCtx.getState()?.activeJobs?.get?.(jid);
+      if (!job) return;
+      const editedSb = reviewStoryboardDraft || normalizeStoryboardForEditor(job.storyboard);
+      uiCtx.deps.onContinueFromStep2?.({
+        jobId: jid,
+        mesId: job.mesId,
+        swipeId: job.swipeId,
+        slotGroupId: job.slotGroupId,
+        storyboard: cloneJsonSafe(editedSb),
+      });
+    }, opts);
+
+    rootEl.querySelector('[data-cf-dir-act="rerun-step2"]')?.addEventListener('click', (e) => {
+      const jid = e.currentTarget.dataset.jobId;
+      const job = uiCtx.getState()?.activeJobs?.get?.(jid);
+      if (!job) return;
+      uiCtx.deps.onRerunStep2?.({
+        jobId: jid,
+        mesId: job.mesId,
+        swipeId: job.swipeId,
+        slotGroupId: job.slotGroupId,
+        userDemand: job.userDemand || '',
+      });
+    }, opts);
+
+    rootEl.querySelectorAll('[data-cf-rev3-frame]').forEach((el) => {
+      el.addEventListener('input', () => {
+        if (!Array.isArray(reviewExpandedDraft)) return;
+        const fIdx = Number(el.dataset.cfRev3Frame);
+        const field = el.dataset.cfRev3Field;
+        const frame = reviewExpandedDraft[fIdx];
+        if (!frame) return;
+        if (field === 'negative_prompt') {
+          frame.negative_prompt = el.value;
+          frame.negative_extra = el.value;
+        } else {
+          frame[field] = el.value;
+        }
+      }, opts);
+    });
+
+    rootEl.querySelectorAll('[data-cf-rev3-char]').forEach((el) => {
+      el.addEventListener('input', () => {
+        if (!Array.isArray(reviewExpandedDraft)) return;
+        const [fIdxStr, cIdxStr] = String(el.dataset.cfRev3Char || '').split(':');
+        const frame = reviewExpandedDraft[Number(fIdxStr)];
+        const cc = frame?.char_captions?.[Number(cIdxStr)];
+        if (cc) {
+          cc.char_caption = el.value;
+          cc.prompt = el.value;
+        }
+        if (frame?.characters?.[Number(cIdxStr)]) {
+          frame.characters[Number(cIdxStr)].char_caption = el.value;
+          frame.characters[Number(cIdxStr)].prompt = el.value;
+        }
+      }, opts);
+    });
+
+    rootEl.querySelector('[data-cf-dir-act="confirm-step3"]')?.addEventListener('click', (e) => {
+      const jid = e.currentTarget.dataset.jobId;
+      const job = uiCtx.getState()?.activeJobs?.get?.(jid);
+      if (!job) return;
+      const editedFrames = reviewExpandedDraft || normalizeExpandedForEditor(job.expandedFrames, job.storyboard);
+      uiCtx.deps.onContinueFromStep3?.({
+        jobId: jid,
+        mesId: job.mesId,
+        swipeId: job.swipeId,
+        slotGroupId: job.slotGroupId,
+        storyboard: job.storyboard,
+        expandedFrames: cloneJsonSafe(editedFrames),
+      });
+    }, opts);
+
+    rootEl.querySelector('[data-cf-dir-act="rerun-step3"]')?.addEventListener('click', (e) => {
+      const jid = e.currentTarget.dataset.jobId;
+      const job = uiCtx.getState()?.activeJobs?.get?.(jid);
+      if (!job) return;
+      uiCtx.deps.onRerunStep3?.({
+        jobId: jid,
+        mesId: job.mesId,
+        swipeId: job.swipeId,
+        slotGroupId: job.slotGroupId,
+        storyboard: job.storyboard,
+      });
+    }, opts);
+
+    rootEl.querySelectorAll('[data-cf-dir-act="retry-err"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.errKey;
+        const errItem = uiCtx.getState()?.inlineErrors?.get?.(key);
+        if (errItem) uiCtx.deps.onRetryError?.(errItem);
+      }, opts);
+    });
+
+    rootEl.querySelectorAll('[data-cf-dir-act="dismiss-err"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.errKey;
+        if (key) uiCtx.deps.onDismissError?.(key);
+      }, opts);
+    });
 
     // 2. 快捷开拍与指定楼层配图
     const floorInp = rootEl.querySelector('[data-cf-dir-floor]');

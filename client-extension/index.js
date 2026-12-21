@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) SillyTavern 前端扩展主入口
  */
-import { svgIcon } from './icons.js?v=2.1.1';
-import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.1';
+import { svgIcon } from './icons.js?v=2.1.2';
+import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.2';
 import {
   DEFAULT_LOCAL_PREFS,
   DOCK_POS_STORAGE_KEY,
@@ -12,18 +12,22 @@ import {
   applyAtomicTheme,
   escapeHtml,
   getCtx,
+  getHostMvuObj,
   getRuntimeMode,
   installUniversalScriptToTavernHelper,
+  isHostMvuExtraAnalysisRunning,
+  resetRuntimeModeForTests,
   resolveEffectiveTheme,
   subscribeRuntimeLocalEvents,
-} from './shared.js?v=2.1.1';
+  waitForHostMvuExtraAnalysisSettled,
+} from './shared.js?v=2.1.2';
 import {
   collectDisplaySlotsForSwipe,
   createFloorCardManager,
   getCineframeSwipeBucket,
   getMessageSwipeId,
-} from './floor-card-ui.js?v=2.1.1';
-import { createWorkbenchManager } from './workbench-ui.js?v=2.1.1';
+} from './floor-card-ui.js?v=2.1.2';
+import { createWorkbenchManager } from './workbench-ui.js?v=2.1.2';
 
 const CLIENT_OWNER_TOKEN = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
   ? crypto.randomUUID()
@@ -391,35 +395,50 @@ function resolveMesIndexByUid(chat, targetUid, fallbackMesId = -1) {
 }
 
 function scheduleReconcile() {
-  if (state.reconcileRaf) return;
+  if (state.reconcileRaf || typeof document === 'undefined') return;
   if (typeof requestAnimationFrame !== 'function') {
     state.reconcileRaf = setTimeout(() => {
       state.reconcileRaf = 0;
+      if (typeof document === 'undefined') return;
       floorCardMgr?.reconcileAllMessages();
-      if (typeof document !== 'undefined') updateFloatingDockUI();
+      updateFloatingDockUI();
     }, 0);
     return;
   }
   state.reconcileRaf = requestAnimationFrame(() => {
     state.reconcileRaf = 0;
+    if (typeof document === 'undefined') return;
     floorCardMgr?.reconcileAllMessages();
-    if (typeof document !== 'undefined') updateFloatingDockUI();
+    updateFloatingDockUI();
   });
 }
 
 let pendingChatSaveCount = 0;
-const MVU_ANALYSIS_WAIT_POLL_MS = 250;
-const MVU_ANALYSIS_WAIT_MAX_MS = 12000;
+const MVU_ANALYSIS_WAIT_MAX_MS = 15000;
+let mvuReconcileWatchPromise = null;
+let hookedMvuEventName = '';
 
-function isHostMvuExtraAnalysisRunning() {
-  try {
-    if (typeof window === 'undefined') return false;
-    return Boolean(
-      window.Mvu?.isDuringExtraAnalysis?.()
-      || (window.parent && window.parent !== window && window.parent.Mvu?.isDuringExtraAnalysis?.()),
-    );
-  } catch {
-    return false;
+function ensureMvuSettledReconcileWatcher() {
+  if (mvuReconcileWatchPromise || !isHostMvuExtraAnalysisRunning()) return;
+  mvuReconcileWatchPromise = waitForHostMvuExtraAnalysisSettled({ maxWaitMs: 20000 })
+    .then(() => {
+      scheduleReconcile();
+    })
+    .finally(() => {
+      mvuReconcileWatchPromise = null;
+    });
+}
+
+function ensureMvuEventHooked() {
+  const mvu = getHostMvuObj();
+  const evtName = mvu?.events?.VARIABLE_UPDATE_ENDED;
+  if (!evtName || hookedMvuEventName === evtName) return;
+  const ctx = getCtx();
+  if (ctx?.eventSource && typeof ctx.eventSource.on === 'function') {
+    hookedMvuEventName = evtName;
+    ctx.eventSource.on(evtName, () => {
+      scheduleReconcile();
+    });
   }
 }
 
@@ -441,11 +460,10 @@ function persistChatSafely(expectedChatId = getCurrentChatId()) {
       };
       if (checkChatMismatch()) return;
       if (isHostMvuExtraAnalysisRunning()) {
-        const waitStart = Date.now();
-        while (isHostMvuExtraAnalysisRunning() && Date.now() - waitStart < MVU_ANALYSIS_WAIT_MAX_MS) {
-          await new Promise((resolve) => setTimeout(resolve, MVU_ANALYSIS_WAIT_POLL_MS));
-          if (checkChatMismatch()) return;
-        }
+        await waitForHostMvuExtraAnalysisSettled({
+          maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
+          shouldAbort: checkChatMismatch,
+        });
       }
       if (checkChatMismatch()) return;
       const curCtx = getCtx();
@@ -824,6 +842,7 @@ function upsertResultsIntoMessage({
 
   const ackRecorded = ackJobId ? recordAckedJobId(mes, ackJobId) : false;
   if (writtenCount > 0 || ackRecorded) {
+    ensureMessageUid(mes);
     const saveChatId = resolvedByUid >= 0 ? curChatId : (expectedChatId || curChatId);
     const savePromise = persistChatSafely(saveChatId);
     scheduleReconcile();
@@ -861,6 +880,7 @@ function updateJobState(localJobId, patch) {
   Object.assign(job, patch);
   state.dirtyHosts.add(`${job.mesId}:job_${localJobId}`);
   scheduleReconcile();
+  workbenchMgr?.renderIfOpen?.();
 }
 
 function sleepWithAbort(ms, signal, wakeTarget = null) {
@@ -1056,6 +1076,7 @@ async function executePipeline({
   seed = '',
   forceNew = false,
   autoDedupKey = '',
+  pauseModeOverride = undefined,
   isSandbox = false,
   sandboxContext = null,
 }) {
@@ -1073,7 +1094,7 @@ async function executePipeline({
   const enrichmentLevel = prefs.enrichmentLevel || srv.enrichmentLevel || 'cinematic';
   const promptFormat = prefs.promptFormat || srv.promptFormat || 'mixed';
   const ratingCap = srv.ratingCap || 'X';
-  const effectivePauseMode = isSandbox ? 'none' : (prefs.pauseMode || 'none');
+  const effectivePauseMode = isSandbox ? 'none' : (pauseModeOverride !== undefined ? pauseModeOverride : (prefs.pauseMode || 'none'));
   const customWidth = Number(prefs.customWidth) || 832;
   const customHeight = Number(prefs.customHeight) || 1216;
   const naiCfg = srv.nai || {};
@@ -1121,7 +1142,10 @@ async function executePipeline({
   const initialSwipeId = Number.isInteger(swipeId)
     ? swipeId
     : (initialMes ? getMessageSwipeId(initialMes) : 0);
-  const initialUid = (!isSandbox && initialMes) ? ensureMessageUid(initialMes) : '';
+  const existingInitialUid = String(initialMes?.extra?.cineframe?.__uid || '');
+  const initialUid = (!isSandbox && initialMes)
+    ? (existingInitialUid || (isHostMvuExtraAnalysisRunning() ? '' : ensureMessageUid(initialMes)))
+    : '';
   const expectedChatId = isSandbox ? '' : getCurrentChatId();
 
   let targetMesId = isSandbox ? -1 : initialMesId;
@@ -1143,11 +1167,13 @@ async function executePipeline({
     targetUid: initialUid,
     chatId: expectedChatId,
     slotGroupId,
+    userDemand: String(userDemand || ''),
     step: startStep,
     status: 'running',
     message: '正在准备流水线...',
     startedAt: Date.now(),
     pausedAt: 0,
+    waitingMvu: false,
     storyboard,
     expandedFrames,
     cancelled: false,
@@ -1162,8 +1188,7 @@ async function executePipeline({
     showToast(startMessages[startStep] || startMessages[1], 'info');
     floorCardMgr?.reconcileAllMessages();
     updateFloatingDockUI();
-    const jobHost = document.querySelector(`.cf-illust-host[data-cf-kind="job"][data-cf-slot-id="${localJobId}"]`);
-    jobHost?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    workbenchMgr?.renderIfOpen?.();
   }
 
   try {
@@ -1185,7 +1210,8 @@ async function executePipeline({
     targetSwipeId = turnCtx.swipeId ?? initialSwipeId ?? 0;
     const latestChat = Array.isArray(getCtx()?.chat) ? getCtx().chat : chat;
     if (!isSandbox && targetMesId >= 0 && latestChat[targetMesId]) {
-      targetUid = ensureMessageUid(latestChat[targetMesId]);
+      const curExistingUid = String(latestChat[targetMesId]?.extra?.cineframe?.__uid || '');
+      targetUid = curExistingUid || (isHostMvuExtraAnalysisRunning() ? '' : ensureMessageUid(latestChat[targetMesId]));
       job.targetUid = targetUid;
       job.chatId = turnCtx.chatId || expectedChatId;
     }
@@ -1247,6 +1273,7 @@ async function executePipeline({
         if (curStep !== 1 && res?.skipped) {
           state.activeJobs.delete(localJobId);
           scheduleReconcile();
+          workbenchMgr?.renderIfOpen?.();
           if (!isSandbox) showToast(res.reason || '已按出图范围设定跳过本楼配图', 'info');
           return { skipped: true, reason: res.reason || '' };
         }
@@ -1340,6 +1367,7 @@ async function executePipeline({
           state.activeJobs.delete(localJobId);
           if (job.serverJobId) state.serverJobMap.delete(job.serverJobId);
           scheduleReconcile();
+          workbenchMgr?.renderIfOpen?.();
           if (!isSandbox) showToast(stageResult.reason || '已按出图范围设定跳过本楼配图', 'info');
           return { skipped: true, reason: stageResult.reason || '' };
         }
@@ -1402,6 +1430,30 @@ async function executePipeline({
               storyboard: curStoryboard,
             };
           }
+          if (isHostMvuExtraAnalysisRunning()) {
+            updateJobState(localJobId, {
+              step: 4,
+              status: 'running',
+              waitingMvu: true,
+              message: '④ 等待状态栏结算…',
+            });
+            await waitForHostMvuExtraAnalysisSettled({
+              maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
+              shouldAbort: () => (
+                job.cancelled
+                || job.signal.aborted
+                || Boolean(expectedChatId && getCurrentChatId() && getCurrentChatId() !== expectedChatId)
+              ),
+            });
+            if (job.cancelled || job.signal.aborted) {
+              throw new Error('已取消');
+            }
+            if (expectedChatId && getCurrentChatId() && getCurrentChatId() !== expectedChatId) {
+              throw new Error('已取消');
+            }
+            job.waitingMvu = false;
+          }
+
           const sbFrames = Array.isArray(curStoryboard?.frames)
             ? curStoryboard.frames
             : (Array.isArray(curStoryboard) ? curStoryboard : (curStoryboard ? [curStoryboard] : []));
@@ -1449,6 +1501,7 @@ async function executePipeline({
     state.activeJobs.delete(localJobId);
     if (job.serverJobId) state.serverJobMap.delete(job.serverJobId);
     scheduleReconcile();
+    workbenchMgr?.renderIfOpen?.();
     return { ok: true };
   } catch (err) {
     rollbackAutoDedup();
@@ -1469,6 +1522,7 @@ async function executePipeline({
       });
     }
     scheduleReconcile();
+    workbenchMgr?.renderIfOpen?.();
     if (isSandbox) throw err;
     showToast(err.message || '配图失败', 'err');
     return { ok: false, error: err.message };
@@ -1540,7 +1594,9 @@ async function cancelJobById(localJobId) {
     state.serverJobMap.delete(job.serverJobId);
   }
   state.activeJobs.delete(localJobId);
+  if (typeof document !== 'undefined') updateFloatingDockUI();
   scheduleReconcile();
+  workbenchMgr?.renderIfOpen?.();
 }
 
 /* ============================================================================
@@ -1873,6 +1929,22 @@ async function resumeRecoveredRunningJob(sj, localJobId) {
       ? doneResult.images
       : (Array.isArray(sj.images) ? sj.images : []);
     if (images.length > 0) {
+      if (isHostMvuExtraAnalysisRunning()) {
+        updateJobState(localJobId, {
+          step: 4,
+          status: 'running',
+          waitingMvu: true,
+          message: '④ 等待状态栏结算…',
+        });
+        await waitForHostMvuExtraAnalysisSettled({
+          maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
+          shouldAbort: () => local.cancelled || local.signal?.aborted,
+        });
+        if (local.cancelled || local.signal?.aborted) {
+          throw new Error('已取消');
+        }
+        local.waitingMvu = false;
+      }
       const sbFrames = Array.isArray(doneResult?.storyboard?.frames)
         ? doneResult.storyboard.frames
         : (Array.isArray(sj.storyboard?.frames) ? sj.storyboard.frames : []);
@@ -2047,6 +2119,9 @@ async function runRecoverCompletedJobsOnce() {
       clearTrackedJobsAndErrorsForServerJob(sj.id, resolvedMesId, swipeId, sj.slotGroupId);
 
       if (missingItems.length > 0) {
+        if (isHostMvuExtraAnalysisRunning()) {
+          await waitForHostMvuExtraAnalysisSettled({ maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS });
+        }
         const wr = upsertResultsIntoMessage({
           mesId: resolvedMesId,
           targetUid: sj.targetUid || ensureMessageUid(mes),
@@ -2062,6 +2137,9 @@ async function runRecoverCompletedJobsOnce() {
           ackQueue.push(sj.id);
         }
       } else {
+        if (isHostMvuExtraAnalysisRunning()) {
+          await waitForHostMvuExtraAnalysisSettled({ maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS });
+        }
         const recorded = recordAckedJobId(mes, sj.id);
         if (recorded) {
           savePromises.push(persistChatSafely(curChatId || sj.chatId));
@@ -2235,7 +2313,7 @@ function applyDockPos(wrap) {
   wrap.classList.toggle('is-right', isRight);
   wrap.classList.toggle('is-left', !isRight);
 
-  const wrapRect = wrap.getBoundingClientRect();
+  const wrapRect = wrap.getBoundingClientRect?.() || { width: orbW, height: orbH };
   const wrapW = Math.max(orbW, wrapRect.width || orbW);
   const wrapH = Math.max(orbH, wrapRect.height || orbH);
   const desiredLeft = isRight ? rawOrbLeft - Math.max(0, wrapW - orbW) : rawOrbLeft;
@@ -2243,22 +2321,169 @@ function applyDockPos(wrap) {
   const maxTop = Math.max(8, vh - wrapH - 8);
   const left = Math.max(8, Math.min(maxLeft, desiredLeft));
   const top = Math.max(8, Math.min(maxTop, pos.yRatio * vh));
-  wrap.style.left = `${left}px`;
-  wrap.style.top = `${top}px`;
+  if (wrap.style) {
+    wrap.style.left = `${left}px`;
+    wrap.style.top = `${top}px`;
+  }
 }
 
-function ensureFloatingDockMounted({ syncTheme = true } = {}) {
+let orbTickTimer = null;
+
+function hasFloatingDockActivity() {
+  for (const j of state.activeJobs.values()) {
+    if (j && (j.status === 'running' || j.status?.startsWith('paused'))) return true;
+  }
+  return state.inlineErrors.size > 0;
+}
+
+function getOrbDisplayModel() {
+  const jobs = Array.from(state.activeJobs.values());
+  const runningJobs = jobs.filter((j) => j.status === 'running');
+  const pausedJobs = jobs.filter((j) => j.status?.startsWith('paused'));
+  const cur = runningJobs[0] || pausedJobs[0] || null;
+  if (cur) {
+    const step = Math.min(4, Math.max(1, Number(cur.step) || 1));
+    const isPaused = Boolean(cur.status?.startsWith('paused'));
+    if (isPaused) {
+      const text = cur.status === 'paused_step3' ? '③ 待审词 · 点击继续' : '② 待审片 · 点击继续';
+      const pct = cur.status === 'paused_step3' ? 75 : 50;
+      return {
+        mode: 'paused',
+        pct,
+        text,
+        ariaLabel: `绘幕待审：${text}`,
+        title: `绘幕 · ${text}`,
+        showCancel: false,
+        cancelAriaLabel: '',
+        cancelTitle: '',
+        job: cur,
+        errItem: null,
+      };
+    }
+
+    const pctMap = { 1: 25, 2: 50, 3: 75, 4: 90 };
+    const pct = pctMap[step] ?? 25;
+    const sec = Math.max(0, Math.floor((Date.now() - (cur.startedAt || Date.now())) / 1000));
+    const msg = String(cur.message || '');
+    let text = '';
+    if (step === 1) text = `① 认卡挂书 · ${sec}s`;
+    else if (step === 2) text = `② 撰写分镜 · ${sec}s`;
+    else if (step === 3) text = `③ 扩充词条 · ${sec}s`;
+    else if (cur.waitingMvu || /等待状态栏结算|待状态栏落盘/.test(msg)) {
+      text = '④ 待状态栏落盘…';
+    } else {
+      const fm = msg.match(/(\d+\s*\/\s*\d+)/);
+      const frameProgress = fm ? fm[1].replace(/\s+/g, '') : '';
+      text = frameProgress ? `④ 出图中 ${frameProgress} · ${sec}s` : `④ 出图中 · ${sec}s`;
+    }
+    return {
+      mode: 'running',
+      pct,
+      text,
+      ariaLabel: `绘幕运行中：${text}（点击打开总控）`,
+      title: `绘幕 · ${text} · 点击打开总控`,
+      showCancel: true,
+      cancelAriaLabel: '取消当前配图',
+      cancelTitle: '取消配图',
+      job: cur,
+      errItem: null,
+    };
+  }
+
+  const errList = Array.from(state.inlineErrors.values());
+  const latestErr = errList[errList.length - 1] || null;
+  if (latestErr) {
+    return {
+      mode: 'err',
+      pct: 100,
+      text: '配图失败 · 点击查看',
+      ariaLabel: '绘幕配图失败（点击打开总控查看或重试）',
+      title: `绘幕配图失败：${latestErr.message || '点击查看'}`,
+      showCancel: true,
+      cancelAriaLabel: '忽略失败提醒',
+      cancelTitle: '忽略',
+      job: null,
+      errItem: latestErr,
+    };
+  }
+
+  return {
+    mode: 'idle',
+    pct: 0,
+    text: '',
+    ariaLabel: '打开绘幕工作台（可拖拽移动）',
+    title: '绘幕工作台 · 点击打开，拖拽贴边',
+    showCancel: false,
+    cancelAriaLabel: '',
+    cancelTitle: '',
+    job: null,
+    errItem: null,
+  };
+}
+
+function stopOrbTickTimer() {
+  if (orbTickTimer) {
+    clearInterval(orbTickTimer);
+    orbTickTimer = null;
+  }
+}
+
+function syncOrbTickTimer() {
+  const hasRunning = Array.from(state.activeJobs.values()).some((j) => j.status === 'running');
+  if (!hasRunning) {
+    stopOrbTickTimer();
+    return;
+  }
+  if (orbTickTimer) return;
+  orbTickTimer = setInterval(() => {
+    const stillRunning = Array.from(state.activeJobs.values()).some((j) => j.status === 'running');
+    if (!stillRunning) {
+      stopOrbTickTimer();
+      return;
+    }
+    const model = getOrbDisplayModel();
+    const pillTextEl = dockShadow?.querySelector('[data-cf-orb-pill-text]');
+    if (pillTextEl && model.mode === 'running' && pillTextEl.textContent !== model.text) {
+      pillTextEl.textContent = model.text;
+    }
+    const wbOverlay = workbenchMgr?.getOverlayHost?.();
+    const dirElapsedEl = wbOverlay?.shadowRoot?.querySelector?.('[data-cf-dir-elapsed]');
+    if (dirElapsedEl && model.job) {
+      const sec = Math.max(0, Math.floor((Date.now() - (model.job.startedAt || Date.now())) / 1000));
+      const nextElapsed = `${sec}s`;
+      if (dirElapsedEl.textContent !== nextElapsed) {
+        dirElapsedEl.textContent = nextElapsed;
+      }
+    }
+  }, 1000);
+}
+
+function teardownFloatingDock() {
+  stopOrbTickTimer();
+  if (state.reconcileRaf) {
+    if (typeof cancelAnimationFrame === 'function') {
+      try { cancelAnimationFrame(state.reconcileRaf); } catch { /* ignore */ }
+    }
+    try { clearTimeout(state.reconcileRaf); } catch { /* ignore */ }
+    state.reconcileRaf = 0;
+  }
+  dockAbortCtrl?.abort();
+  dockAbortCtrl = null;
+  dockHost?.remove();
+  dockHost = null;
+  dockShadow = null;
+}
+
+function ensureFloatingDockMounted({ syncTheme = true, skipUiSync = false } = {}) {
   const prefs = getPrefs();
   ensureToastHostMounted({ syncTheme });
-  if (prefs.showFloatingDock === false) {
-    dockAbortCtrl?.abort();
-    dockAbortCtrl = null;
-    dockHost?.remove();
-    dockHost = null;
-    dockShadow = null;
+  const shouldShow = prefs.showFloatingDock !== false || hasFloatingDockActivity();
+  if (!shouldShow) {
+    teardownFloatingDock();
     return;
   }
   if (dockShadow && dockHost?.isConnected) {
+    if (syncTheme) applyAtomicTheme(resolveEffectiveTheme(prefs.themeMode), [dockHost]);
     return;
   }
 
@@ -2277,27 +2502,61 @@ function ensureFloatingDockMounted({ syncTheme = true } = {}) {
 
   const wrap = document.createElement('div');
   wrap.className = 'cf-dock-wrap';
-  wrap.innerHTML = `
-    <button type="button" class="cf-orb" data-cf-orb aria-label="打开绘幕工作台（可拖拽移动）" title="绘幕工作台 · 点击打开，拖拽贴边">
-      <span class="cf-orb-ring" aria-hidden="true"></span>
-      ${svgIcon('brush', { size: 16 })}
-    </button>
-    <button type="button" class="cf-orb-pill cf-num" data-cf-orb-pill hidden aria-label="查看当前生成进度"></button>
-  `;
+
+  const orb = document.createElement('button');
+  orb.type = 'button';
+  orb.className = 'cf-orb';
+  orb.setAttribute('data-cf-orb', '');
+  orb.setAttribute('aria-label', '打开绘幕工作台（可拖拽移动）');
+  orb.title = '绘幕工作台 · 点击打开，拖拽贴边';
+  orb.innerHTML = svgIcon('brush', { size: 16 });
+  const orbRing = document.createElement('span');
+  orbRing.className = 'cf-orb-ring';
+  orbRing.setAttribute('aria-hidden', 'true');
+  orb.insertBefore(orbRing, orb.firstChild);
+
+  const pill = document.createElement('div');
+  pill.className = 'cf-orb-pill';
+  pill.setAttribute('data-cf-orb-pill', '');
+  pill.hidden = true;
+
+  const pillMain = document.createElement('button');
+  pillMain.type = 'button';
+  pillMain.className = 'cf-orb-pill-main cf-num';
+  pillMain.setAttribute('data-cf-orb-pill-main', '');
+  pillMain.setAttribute('aria-label', '查看当前生成进度');
+
+  const pillText = document.createElement('span');
+  pillText.className = 'cf-orb-pill-text';
+  pillText.setAttribute('data-cf-orb-pill-text', '');
+  pillMain.appendChild(pillText);
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'cf-orb-pill-close';
+  cancelBtn.setAttribute('data-cf-orb-cancel', '');
+  cancelBtn.hidden = true;
+  cancelBtn.setAttribute('aria-label', '取消当前配图');
+  cancelBtn.title = '取消';
+  cancelBtn.innerHTML = svgIcon('close', { size: 12 });
+
+  pill.appendChild(pillMain);
+  pill.appendChild(cancelBtn);
+  wrap.appendChild(orb);
+  wrap.appendChild(pill);
+
   dockShadow.appendChild(wrap);
   if (document.body) {
     document.body.appendChild(dockHost);
     applyDockPos(wrap);
   }
 
-  const orb = wrap.querySelector('[data-cf-orb]');
-  const pill = wrap.querySelector('[data-cf-orb-pill]');
   let dragState = null;
   let suppressClickUntil = 0;
 
   orb.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const rect = wrap.getBoundingClientRect();
+    const rect = wrap.getBoundingClientRect?.() || { left: 0, top: 0, width: 36, height: 36 };
     dragState = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -2310,7 +2569,7 @@ function ensureFloatingDockMounted({ syncTheme = true } = {}) {
     };
   }, { signal });
 
-  window.addEventListener('pointermove', (e) => {
+  window.addEventListener?.('pointermove', (e) => {
     if (!dragState || e.pointerId !== dragState.pointerId) return;
     const dx = e.clientX - dragState.startX;
     const dy = e.clientY - dragState.startY;
@@ -2326,8 +2585,10 @@ function ensureFloatingDockMounted({ syncTheme = true } = {}) {
     const maxTop = Math.max(8, vh - dragState.wrapH - 8);
     const nx = Math.max(8, Math.min(maxLeft, dragState.startLeft + dx));
     const ny = Math.max(8, Math.min(maxTop, dragState.startTop + dy));
-    wrap.style.left = `${nx}px`;
-    wrap.style.top = `${ny}px`;
+    if (wrap.style) {
+      wrap.style.left = `${nx}px`;
+      wrap.style.top = `${ny}px`;
+    }
   }, { signal });
 
   const endDrag = (e) => {
@@ -2339,7 +2600,7 @@ function ensureFloatingDockMounted({ syncTheme = true } = {}) {
     try { orb.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
     const vw = window.innerWidth || 1200;
     const vh = window.innerHeight || 800;
-    const orbRect = orb.getBoundingClientRect();
+    const orbRect = orb.getBoundingClientRect?.() || { left: 0, top: 0, width: 36 };
     const orbW = orbRect.width || 36;
     const isRight = orbRect.left + orbW / 2 >= vw / 2;
     const snappedOrbLeft = isRight ? Math.max(8, vw - orbW - 12) : 12;
@@ -2348,8 +2609,8 @@ function ensureFloatingDockMounted({ syncTheme = true } = {}) {
     applyDockPos(wrap);
     suppressClickUntil = Date.now() + 320;
   };
-  window.addEventListener('pointerup', endDrag, { signal });
-  window.addEventListener('pointercancel', endDrag, { signal });
+  window.addEventListener?.('pointerup', endDrag, { signal });
+  window.addEventListener?.('pointercancel', endDrag, { signal });
 
   const handleDockClick = (e) => {
     e.preventDefault();
@@ -2361,13 +2622,28 @@ function ensureFloatingDockMounted({ syncTheme = true } = {}) {
     workbenchMgr?.open('director');
   };
   orb.addEventListener('click', handleDockClick, { signal });
-  pill.addEventListener('click', handleDockClick, { signal });
+  pillMain?.addEventListener('click', handleDockClick, { signal });
+  cancelBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const model = getOrbDisplayModel();
+    if (model.mode === 'running' && model.job) {
+      cancelJobById(model.job.jobId);
+      showToast('已取消配图', 'info');
+    } else if (model.mode === 'err' && model.errItem) {
+      state.inlineErrors.delete(model.errItem.key);
+      updateFloatingDockUI();
+      workbenchMgr?.renderIfOpen?.();
+    }
+  }, { signal });
 
-  window.addEventListener('resize', () => {
+  window.addEventListener?.('resize', () => {
     if (wrap.isConnected) applyDockPos(wrap);
   }, { signal });
 
-  updateFloatingDockUI();
+  if (!skipUiSync) {
+    updateFloatingDockUI();
+  }
 }
 
 function pruneExpiredPausedJobs() {
@@ -2397,42 +2673,60 @@ function pruneExpiredPausedJobs() {
 function updateFloatingDockUI() {
   pruneExpiredPausedJobs();
   syncExtPanelUI();
+  const prefs = getPrefs();
+  const shouldShow = prefs.showFloatingDock !== false || hasFloatingDockActivity();
+  if (!shouldShow) {
+    teardownFloatingDock();
+    return;
+  }
+  if (!dockShadow || !dockHost?.isConnected) {
+    ensureFloatingDockMounted({ syncTheme: true, skipUiSync: true });
+  }
   if (!dockShadow) return;
   const wrap = dockShadow.querySelector('.cf-dock-wrap');
   const orb = dockShadow.querySelector('[data-cf-orb]');
   const pill = dockShadow.querySelector('[data-cf-orb-pill]');
+  const pillMain = dockShadow.querySelector('[data-cf-orb-pill-main]');
+  const pillText = dockShadow.querySelector('[data-cf-orb-pill-text]');
+  const cancelBtn = dockShadow.querySelector('[data-cf-orb-cancel]');
   if (!wrap || !orb || !pill) return;
 
-  const jobs = Array.from(state.activeJobs.values());
-  const runningJobs = jobs.filter((j) => j.status === 'running');
-  const pausedJobs = jobs.filter((j) => j.status?.startsWith('paused'));
-  const cur = runningJobs[0] || pausedJobs[0] || null;
-  if (cur) {
-    const step = Math.min(4, Math.max(1, Number(cur.step) || 1));
-    const stepLabels = { 1: '挂书', 2: '分镜', 3: '扩词', 4: '出图' };
-    const isPaused = Boolean(cur.status?.startsWith('paused'));
-    const label = isPaused ? `${step}/4 待审` : `${step}/4 ${stepLabels[step]}`;
-    orb.classList.add('is-busy');
-    orb.classList.toggle('is-paused', isPaused);
-    orb.style.setProperty('--cf-step-pct', String(step * 25));
-    orb.setAttribute('aria-label', isPaused ? `绘幕待审：${label}（点击打开工作台）` : `绘幕运行中：${label}（点击打开工作台）`);
-    orb.title = `绘幕 · ${label} · 点击打开工作台`;
-    pill.hidden = false;
-    pill.classList.toggle('is-paused', isPaused);
-    pill.textContent = label;
-  } else {
-    orb.classList.remove('is-busy', 'is-paused');
-    orb.style.setProperty('--cf-step-pct', '0');
-    orb.setAttribute('aria-label', '打开绘幕工作台（可拖拽移动）');
-    orb.title = '绘幕工作台 · 点击打开，拖拽贴边';
+  const model = getOrbDisplayModel();
+  orb.classList.toggle('is-busy', model.mode === 'running');
+  orb.classList.toggle('is-paused', model.mode === 'paused');
+  orb.classList.toggle('is-err', model.mode === 'err');
+  orb.style.setProperty('--cf-step-pct', String(model.pct));
+  orb.setAttribute('aria-label', model.ariaLabel);
+  orb.title = model.title;
+
+  if (model.mode === 'idle') {
     pill.hidden = true;
-    pill.classList.remove('is-paused');
-    pill.textContent = '';
+    pill.classList.remove('is-busy', 'is-paused', 'is-err');
+    if (pillText) pillText.textContent = '';
+    if (cancelBtn) cancelBtn.hidden = true;
+  } else {
+    pill.hidden = false;
+    pill.classList.toggle('is-busy', model.mode === 'running');
+    pill.classList.toggle('is-paused', model.mode === 'paused');
+    pill.classList.toggle('is-err', model.mode === 'err');
+    if (pillText) pillText.textContent = model.text;
+    if (pillMain) pillMain.setAttribute('aria-label', model.ariaLabel);
+    if (cancelBtn) {
+      cancelBtn.hidden = !model.showCancel;
+      if (model.showCancel) {
+        cancelBtn.setAttribute('aria-label', model.cancelAriaLabel);
+        cancelBtn.title = model.cancelTitle;
+      }
+    }
   }
+
+  syncOrbTickTimer();
   applyDockPos(wrap);
-  requestAnimationFrame(() => {
-    if (wrap.isConnected) applyDockPos(wrap);
-  });
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (wrap.isConnected) applyDockPos(wrap);
+    });
+  }
 }
 
 function mountSettingsPanel() {
@@ -2577,13 +2871,18 @@ function maybeAutoIllustrate(mesId) {
 
   const swipeId = getMessageSwipeId(mes);
   const chatId = getCurrentChatId();
-  const uid = ensureMessageUid(mes);
+  const existingUid = String(mes?.extra?.cineframe?.__uid || '');
+  const uid = existingUid || (isHostMvuExtraAnalysisRunning() ? '' : ensureMessageUid(mes));
   const dedupKey = `${chatId}:${uid || mesId}:${swipeId}`;
   if (state.autoDrawnKeys.has(dedupKey)) return;
 
   const existing = collectDisplaySlotsForSwipe(mes, swipeId);
   if (existing.length > 0) return;
-  if (Array.from(state.activeJobs.values()).some((j) => j.status === 'running' && Number(j.mesId) === mesId && Number(j.swipeId) === swipeId)) {
+  if (Array.from(state.activeJobs.values()).some((j) => (
+    (j.status === 'running' || j.status?.startsWith('paused'))
+    && Number(j.mesId) === mesId
+    && Number(j.swipeId) === swipeId
+  ))) {
     return;
   }
 
@@ -2594,7 +2893,7 @@ function maybeAutoIllustrate(mesId) {
 function wireEvents() {
   if (!state.pagehideWired) {
     state.pagehideWired = true;
-    window.addEventListener('pagehide', () => {
+    window.addEventListener?.('pagehide', () => {
       if (hasPendingChatSave) {
         try {
           getCtx()?.saveChat?.();
@@ -2632,8 +2931,10 @@ function wireEvents() {
     eventSource.on(evtName, handler);
   };
 
-  // 监听 MESSAGE_RECEIVED，0 延迟触发自动配图（不等待 MVU 落盘）
+  // 监听 MESSAGE_RECEIVED，0 延迟触发自动配图（不等待 MVU 落盘，且解析期只读零占坑）
+  ensureMvuEventHooked();
   bindEvent('MESSAGE_RECEIVED', (mesId) => {
+    ensureMvuEventHooked();
     const id = parseExplicitFloorIndex(mesId);
     if (id !== null && !Number.isNaN(id) && id >= 0) {
       maybeAutoIllustrate(id);
@@ -2642,6 +2943,7 @@ function wireEvents() {
   });
 
   bindEvent('CHARACTER_MESSAGE_RENDERED', (mesId, type) => {
+    ensureMvuEventHooked();
     scheduleReconcile();
     const id = parseExplicitFloorIndex(mesId);
     if (type !== 'first_message' && id !== null && !Number.isNaN(id) && id >= 0) {
@@ -2691,7 +2993,7 @@ function wireEvents() {
 
 function initChatObserver() {
   const chatEl = document.getElementById('chat');
-  if (!chatEl || state.chatObserver) return;
+  if (!chatEl || state.chatObserver || typeof MutationObserver !== 'function') return;
   const isOurs = (n) => n && n.nodeType === 1 && (n.classList?.contains('cf-illust-host') || n.classList?.contains('cf-mes-btn'));
 
   state.chatObserver = new MutationObserver((mutations) => {
@@ -2826,13 +3128,13 @@ async function bootstrap() {
     return;
   }
   state.initialized = true;
+  prefsCache = null;
 
   floorCardMgr = createFloorCardManager({
     getState: () => state,
     getPrefs,
     getActiveEngine: () => getPrefs().engineOverride || state.serverConfig.activeEngine || 'nai',
     onTriggerDraw: ({ mesId }) => triggerDraw({ mesId }),
-    onCancelJob: cancelJobById,
     onRerollFromStep3: ({ mesId, swipeId, slotGroupId, jobId, storyboard }) => {
       if (jobId) cancelJobById(jobId);
       executePipeline({ mesId, swipeId, slotGroupId, startStep: 3, stopAfterStep: 4, storyboard, forceNew: true });
@@ -2905,13 +3207,8 @@ async function bootstrap() {
       await persistChatSafely();
       scheduleReconcile();
     },
-    onRetryError: (errItem) => {
-      state.inlineErrors.delete(errItem.key);
-      executePipeline({ ...(errItem.retryParams || {}), startStep: 1, stopAfterStep: 4, forceNew: true });
-    },
-    onDismissError: (key) => {
-      state.inlineErrors.delete(key);
-      scheduleReconcile();
+    onMvuSkippedReconcile: () => {
+      ensureMvuSettledReconcileWatcher();
     },
     showToast,
   });
@@ -2923,6 +3220,72 @@ async function bootstrap() {
     getServerConfig: () => state.serverConfig,
     saveServerConfig,
     onTriggerDraw: ({ mesId }) => triggerDraw({ mesId }),
+    onCancelJob: (jobId) => cancelJobById(jobId),
+    onContinueFromStep2: ({ jobId, mesId, swipeId, slotGroupId, storyboard }) => {
+      if (jobId) cancelJobById(jobId);
+      executePipeline({
+        mesId,
+        swipeId,
+        slotGroupId,
+        startStep: 3,
+        stopAfterStep: 4,
+        storyboard,
+        forceNew: true,
+        pauseModeOverride: 'none',
+      });
+    },
+    onRerunStep2: ({ jobId, mesId, swipeId, slotGroupId, userDemand }) => {
+      if (jobId) cancelJobById(jobId);
+      executePipeline({
+        mesId,
+        swipeId,
+        slotGroupId,
+        userDemand: userDemand || '',
+        startStep: 2,
+        stopAfterStep: 4,
+        forceNew: true,
+        pauseModeOverride: 'after_step2',
+      });
+    },
+    onContinueFromStep3: ({ jobId, mesId, swipeId, slotGroupId, storyboard, expandedFrames }) => {
+      if (jobId) cancelJobById(jobId);
+      executePipeline({
+        mesId,
+        swipeId,
+        slotGroupId,
+        startStep: 4,
+        stopAfterStep: 4,
+        storyboard,
+        expandedFrames,
+        forceNew: true,
+        pauseModeOverride: 'none',
+      });
+    },
+    onRerunStep3: ({ jobId, mesId, swipeId, slotGroupId, storyboard }) => {
+      if (jobId) cancelJobById(jobId);
+      executePipeline({
+        mesId,
+        swipeId,
+        slotGroupId,
+        startStep: 3,
+        stopAfterStep: 4,
+        storyboard,
+        forceNew: true,
+        pauseModeOverride: 'after_step3',
+      });
+    },
+    onRetryError: (errItem) => {
+      if (!errItem) return;
+      state.inlineErrors.delete(errItem.key);
+      updateFloatingDockUI();
+      workbenchMgr?.renderIfOpen?.();
+      executePipeline({ ...(errItem.retryParams || {}), startStep: 1, stopAfterStep: 4, forceNew: true });
+    },
+    onDismissError: (key) => {
+      state.inlineErrors.delete(key);
+      updateFloatingDockUI();
+      workbenchMgr?.renderIfOpen?.();
+    },
     onRunSandbox: async ({ text, userDemand }) => {
       const bridgeReady = await ensureUniversalBridgeReady();
       if (!bridgeReady || typeof window.CineFrame?.collectCardBundle !== 'function') {
@@ -3320,12 +3683,24 @@ export {
   hasAckedJobId,
   recordAckedJobId,
   isHostMvuExtraAnalysisRunning,
+  waitForHostMvuExtraAnalysisSettled,
   persistChatSafely,
   upsertResultsIntoMessage,
   upsertResultIntoMessage,
   waitForServerJobCompletion,
   recoverCompletedJobsForChat,
   connectSse,
+  maybeAutoIllustrate,
+  executePipeline,
+  triggerDraw,
+  cancelJobById,
+  updateFloatingDockUI,
+  ensureFloatingDockMounted,
+  teardownFloatingDock,
+  scheduleReconcile,
+  getOrbDisplayModel,
+  resetRuntimeModeForTests,
+  bootstrap,
 };
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && !window.__CINEFRAME_SKIP_AUTO_BOOTSTRAP__) {

@@ -1,4 +1,4 @@
-# 绘幕 (CineFrame) v2.1.2
+# 绘幕 (CineFrame) v2.1.3
 
 > SillyTavern 免后端直装四步视觉导演 & NovelAI / ComfyUI 同源生图扩展（纯前端直装 + 可选服务端加速双模合一）
 

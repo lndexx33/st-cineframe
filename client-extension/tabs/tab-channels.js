@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) v2.0 页签 4：生图引擎通道与大模型三槽位路由
  * 专业开发工具级连接面板 · 密码/密钥池显隐切换 · ComfyUI 节点映射 · 行内二次确认 · 零 Emoji · 零内联 style
  */
-import { svgIcon } from '../icons.js?v=2.1.2';
+import { svgIcon } from '../icons.js?v=2.1.3';
 import {
   LLM_PROVIDER_PRESETS,
   REASONING_EFFORT_OPTIONS,
@@ -11,7 +11,7 @@ import {
   formatReasoningEffortBadge,
   inspectComfyWorkflowNodes,
   normalizeReasoningEffort,
-} from '../shared.js?v=2.1.2';
+} from '../shared.js?v=2.1.3';
 
 const COMFY_NODE_MAP_FIELDS = [
   ['positiveNodeId', '正面提示词节点'],

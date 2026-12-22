@@ -4411,7 +4411,7 @@ test('NAI V5 全链路枚举、载荷契约、T5 精修与原子主题切换回�
   assert.equal(defCfg.nai.model, 'nai-diffusion-5-full');
 
   const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.2');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.3');
   assert.equal(sharedMod.NAI_MODELS[0].value, 'nai-diffusion-5-full');
   assert.equal(sharedMod.NAI_MODELS[1].value, 'nai-diffusion-5-curated');
 
@@ -5632,7 +5632,7 @@ test('v2.0.9 回归：思考等级配置归一化、三层优先级解析、全�
   assert.equal(resolveEffectiveReasoningEffort(mergedCfg, 'step2', profAuto), 'auto', '均未指定时保底 auto');
 
   // 前端 shared.js 同步一致
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.2');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.3');
   assert.equal(sharedMod.normalizeReasoningEffort('MEDIUM'), 'medium');
   assert.equal(sharedMod.formatReasoningEffortBadge('high'), '思考: 高');
   assert.equal(sharedMod.formatReasoningEffortBadge('auto'), '');
@@ -6897,9 +6897,11 @@ test('v2.1.2 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
   const rootManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../manifest.json'), 'utf8'));
   const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
   const srvPkg = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../server-plugin/package.json'), 'utf8'));
-  assert.equal(rootManifest.version, '2.1.2');
-  assert.equal(extManifest.version, '2.1.2');
-  assert.equal(srvPkg.version, '2.1.2');
+  assert.equal(rootManifest.version, '2.1.3');
+  assert.equal(extManifest.version, '2.1.3');
+  assert.equal(srvPkg.version, '2.1.3');
+  assert.equal(rootManifest.loading_order, 150);
+  assert.equal(extManifest.loading_order, 150);
   assert.equal(rootManifest.js, 'index.js');
   assert.equal(rootManifest.css, 'style.css');
   assert.ok(fs.existsSync(path.resolve(__dirname, '../index.js')));
@@ -7733,25 +7735,36 @@ test('v2.1.2 回归：悬浮球全步进进度胶囊自动显隐、总控在线�
   eventSource.emit('MESSAGE_RECEIVED', 1);
   await new Promise((r) => prevSetTimeout(r, 35));
 
-  // 即使关闭常驻悬浮球，运行中任务也必须自动拉起悬浮球进度胶囊
+  // 即使关闭常驻悬浮球，运行中任务也必须自动拉起悬浮球进度胶囊；MVU 解析期间先礼让等待变量解析
   const dockHostRunning = doc.getElementById('cf-floating-dock-host');
   assert.ok(dockHostRunning, '运行中即使关闭常驻悬浮球也应自动临时显示悬浮球进度胶囊');
-  const orbTextRunning = dockHostRunning.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent || '';
-  assert.match(orbTextRunning, /① 认卡挂书 · \d+s/);
-  assert.equal(dockHostRunning.shadowRoot.querySelector('[data-cf-orb]')?.style.getPropertyValue('--cf-step-pct'), '25');
+  const orbTextWaitingMvuPre = dockHostRunning.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent || '';
+  assert.match(orbTextWaitingMvuPre, /⏳ 等待变量解析 · \d+s/);
+  assert.equal(dockHostRunning.shadowRoot.querySelector('[data-cf-orb]')?.style.getPropertyValue('--cf-step-pct'), '10');
 
-  // 此时 mes.extra 严禁被写入 __uid，.mes_text 与 .mes_buttons 零注入
+  // 此时 mes.extra 严禁被写入 __uid，.mes_text 与 .mes_buttons 零注入，且未抢跑发起 Step 1~4
   assert.equal(chatMessages[1].extra, undefined, 'MVU 额外解析期间绝不能写入 mes.extra');
   assert.equal(mesTextEl.querySelectorAll('.cf-illust-host').length, 0, 'MVU 额外解析与生图期间 .mes_text 零 DOM 占坑');
   assert.equal(mesBtns.querySelectorAll('.cf-mes-btn').length, 0, 'MVU 解析期间不得往最新 AI 楼层 .mes_buttons 注入按钮');
   assert.equal(saveChatCalls, 0, 'MVU 解析期间严禁调用 saveChat');
+  assert.equal(finishPipelineNow, null, 'MVU 额外解析期间不得抢跑发起管线请求');
 
-  // 放行服务端 Step 4 返回结果，但 mvuBusy 仍为 true -> 必须挂起等待 MVU 落盘
+  // MVU 首次完成结算 -> 自动无缝切入 Step 1~4 流水线
+  mvuBusy = false;
+  eventSource.emit('mvu_var_ended');
+  await new Promise((r) => prevSetTimeout(r, 95));
+
+  const orbTextRunning = dockHostRunning.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent || '';
+  assert.match(orbTextRunning, /① 认卡挂书 · \d+s/);
+  assert.equal(dockHostRunning.shadowRoot.querySelector('[data-cf-orb]')?.style.getPropertyValue('--cf-step-pct'), '25');
   assert.equal(typeof finishPipelineNow, 'function');
+
+  // 模拟出图期间宿主再次进入 MVU 解析窗口，放行服务端 Step 4 返回结果 -> 必须挂起等待 MVU 落盘
+  mvuBusy = true;
   finishPipelineNow();
   await new Promise((r) => prevSetTimeout(r, 30));
 
-  assert.equal(chatMessages[1].extra, undefined, 'Step 4 出图完成但 MVU 仍在解析时，仍不得写入 mes.extra');
+  assert.equal(chatMessages[1].extra?.cineframe?.swipes?.['0'], undefined, 'Step 4 出图完成但 MVU 仍在解析时，仍不得写入图片槽位');
   assert.equal(saveChatCalls, 0, 'Step 4 出图完成但 MVU 仍在解析时，仍不得调用 saveChat');
   assert.equal(mesTextEl.querySelectorAll('.cf-illust-host').length, 0, 'MVU 未落盘前 .mes_text 仍为零占坑');
   assert.equal(
@@ -7881,5 +7894,311 @@ test('v2.1.2 回归：悬浮球全步进进度胶囊自动显隐、总控在线�
   for (const fn of dismissErrBtn._listeners.get('click') || []) fn(clickEv);
   assert.equal(idxMod.state.inlineErrors.size, 0);
   assert.equal(doc.getElementById('cf-floating-dock-host'), null);
+});
+
+test('v2.1.3 回归：loading_order 150、礼让 MVU 先结算（异步起跑观察窗）、cf-universal-bridge 优先读取本楼新变量与双事件去重', async (t) => {
+  const rootManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../manifest.json'), 'utf8'));
+  const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
+  assert.equal(rootManifest.loading_order, 150);
+  assert.equal(extManifest.loading_order, 150);
+  assert.equal(rootManifest.version, '2.1.3');
+  assert.equal(extManifest.version, '2.1.3');
+
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevElProto = globalThis.Element;
+  const prevFetch = globalThis.fetch;
+  const prevRAF = globalThis.requestAnimationFrame;
+
+  const eventHandlers = new Map();
+  const eventSource = {
+    on(evt, fn) {
+      const arr = eventHandlers.get(evt) || [];
+      arr.push(fn);
+      eventHandlers.set(evt, arr);
+    },
+    removeListener(evt, fn) {
+      const arr = eventHandlers.get(evt) || [];
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    emit(evt, ...args) {
+      for (const fn of [...(eventHandlers.get(evt) || [])]) fn(...args);
+    },
+  };
+
+  let mvuRunning = false;
+  let saveChatCalls = 0;
+  const jobRunPayloads = [];
+  const curChatId = 'chat_v213_mvu_pre_settle';
+  const chatMessages = [
+    { is_user: true, mes: '今晚你换了什么新礼服，又去了哪里？', swipe_id: 0 },
+    {
+      is_user: false,
+      is_system: false,
+      mes: '林晚还穿着旧的居家睡衣，留在卧室内整理信封。',
+      swipe_id: 0,
+      variables: [{ stat_data: { 林晚: { 衣着: '旧居家睡衣', 地点: '室内卧室' } } }],
+    },
+  ];
+
+  const extensionSettings = {
+    'st-cineframe': {
+      autoIllustrate: true,
+      showFloatingDock: false,
+      insertPosition: 'anchor',
+      engineOverride: 'comfyui',
+      pauseMode: 'none',
+    },
+    mvu_settings: {
+      更新方式: '额外模型解析',
+      额外模型解析配置: { 启用自动请求: true },
+    },
+    disabledExtensions: [],
+  };
+
+  const stObj = {
+    getContext: () => ({
+      chat: chatMessages,
+      chatId: curChatId,
+      name1: '玩家',
+      name2: '林晚',
+      characters: [{ name: '林晚', description: '银发琥珀眸少女' }],
+      characterId: 0,
+      getCurrentChatId: () => curChatId,
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'v213-csrf' }),
+      saveChat: async () => { saveChatCalls += 1; },
+      extensionSettings,
+      eventSource,
+      eventTypes: {
+        MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+        CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+        USER_MESSAGE_RENDERED: 'USER_MESSAGE_RENDERED',
+        MESSAGE_UPDATED: 'MESSAGE_UPDATED',
+        MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+        MESSAGE_DELETED: 'MESSAGE_DELETED',
+        CHAT_CHANGED: 'CHAT_CHANGED',
+      },
+    }),
+  };
+
+  const chatEl = doc.createElement('div');
+  chatEl.id = 'chat';
+  doc.body.appendChild(chatEl);
+  const extPanelContainer = doc.createElement('div');
+  extPanelContainer.id = 'extensions_settings2';
+  doc.body.appendChild(extPanelContainer);
+
+  const mockFetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    if (urlStr === '/api/plugins/cineframe/bootstrap') {
+      return new Response(JSON.stringify({
+        ok: true,
+        config: {
+          activeEngine: 'comfyui',
+          comfyui: { baseUrl: 'http://127.0.0.1:8188' },
+          llm: { slots: { writer: 'mock', step1: 'mock', step2: 'mock', step3: 'mock' } },
+        },
+        chains: [{ id: '2.5d串', name: '2.5d串' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/jobs/run') {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      jobRunPayloads.push(body);
+      return new Response(JSON.stringify({
+        ok: true,
+        completed: true,
+        jobId: `srv_job_v213_${jobRunPayloads.length}`,
+        storyboard: {
+          frames: [{
+            frame_id: 'f1',
+            title: '雨夜露台',
+            anchor_quote: '林晚换上了一袭暗红色丝绒晚礼服',
+          }],
+        },
+        expandedFrames: [{
+          frame_id: 'f1',
+          base_caption: '1girl, solo, red velvet evening dress, terrace, night rain',
+          char_captions: [{ char_caption: 'silver hair, amber eyes', centers: [{ x: 0.5, y: 0.5 }] }],
+          negative_prompt: 'lowres',
+        }],
+        images: [{
+          id: `cf_v213_img${jobRunPayloads.length}`,
+          imageId: `cf_v213_img${jobRunPayloads.length}`,
+          cardSlug: 'linwan_card',
+          imageUrl: `/user/images/cineframe/linwan_card/cf_v213_img${jobRunPayloads.length}.png`,
+          engine: 'comfyui',
+          seed: 213001,
+        }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr.includes('/ack')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.fetch = mockFetch;
+  globalThis.SillyTavern = stObj;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 1);
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: true }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: stObj,
+    Mvu: {
+      isDuringExtraAnalysis: () => mvuRunning,
+      events: {
+        VARIABLE_UPDATE_STARTED: 'mvu_var_started',
+        VARIABLE_UPDATE_ENDED: 'mvu_var_ended',
+      },
+    },
+  };
+
+  // 加载真实的 universal-script/cf-universal-bridge.js 验证 collectTurnContext 与 collectPriorMvuState
+  const bridgeCode = await fsp.readFile(path.resolve(__dirname, '../universal-script/cf-universal-bridge.js'), 'utf8');
+  new Function(bridgeCode)();
+  assert.equal(typeof globalThis.window.CineFrame?.collectTurnContext, 'function');
+
+  t.after(async () => {
+    for (const jid of Array.from(idxMod.state.activeJobs.keys())) {
+      await idxMod.cancelJobById(jid);
+    }
+    idxMod.teardownFloatingDock();
+    idxMod.state.activeJobs.clear();
+    idxMod.state.inlineErrors.clear();
+    idxMod.state.autoDrawnKeys.clear();
+    idxMod.state.eventsWired = false;
+    idxMod.state.initialized = false;
+    await new Promise((r) => setTimeout(r, 50));
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.Element = prevElProto;
+    globalThis.fetch = prevFetch;
+    globalThis.requestAnimationFrame = prevRAF;
+  });
+
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  sharedMod.resetRuntimeModeForTests();
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  idxMod.resetRuntimeModeForTests();
+
+  idxMod.state.activeJobs.clear();
+  idxMod.state.inlineErrors.clear();
+  idxMod.state.autoDrawnKeys.clear();
+  idxMod.state.eventsWired = false;
+  idxMod.state.initialized = false;
+  await idxMod.bootstrap();
+
+  // 验证 isHostMvuExtraAnalysisConfigured 判据
+  assert.equal(sharedMod.isHostMvuExtraAnalysisConfigured(), true);
+  extensionSettings.disabledExtensions = ['third-party/JS-Slash-Runner'];
+  assert.equal(sharedMod.isHostMvuExtraAnalysisConfigured(), false, '禁用 JS-Slash-Runner 时不得判定为启用 MVU');
+  extensionSettings.disabledExtensions = [];
+  extensionSettings.mvu_settings.更新方式 = '随 AI 输出';
+  assert.equal(sharedMod.isHostMvuExtraAnalysisConfigured(), false, '更新方式为随 AI 输出且未运行中时不得判定为额外模型解析');
+  extensionSettings.mvu_settings.更新方式 = '额外模型解析';
+  extensionSettings.mvu_settings.额外模型解析配置.启用自动请求 = false;
+  assert.equal(sharedMod.isHostMvuExtraAnalysisConfigured(), false, '关闭启用自动请求且未运行中时不进入起跑观察窗');
+  extensionSettings.mvu_settings.额外模型解析配置.启用自动请求 = true;
+  assert.equal(sharedMod.isHostMvuExtraAnalysisConfigured(), true);
+
+  // 推入第 2 楼新 AI 回复（初始 swipe_id 为 undefined，模拟非流式 saveReply）
+  chatMessages.push({
+    is_user: false,
+    is_system: false,
+    mes: '林晚换上了一袭暗红色丝绒晚礼服，推门走入雨夜露台。',
+  });
+  const mesEl2 = doc.createElement('div');
+  mesEl2.className = 'mes';
+  mesEl2.setAttribute('mesid', '2');
+  const mesBtns2 = doc.createElement('div');
+  mesBtns2.className = 'mes_buttons';
+  mesEl2.appendChild(mesBtns2);
+  const mesTextEl2 = doc.createElement('div');
+  mesTextEl2.className = 'mes_text';
+  const pAnchor2 = doc.createElement('p');
+  pAnchor2.textContent = '林晚换上了一袭暗红色丝绒晚礼服，推门走入雨夜露台。';
+  mesTextEl2.appendChild(pAnchor2);
+  mesEl2.appendChild(mesTextEl2);
+  chatEl.appendChild(mesEl2);
+
+  // T=0ms: MVU 因 await hn() 尚未将 isDuringExtraAnalysis() 置为 true
+  assert.equal(mvuRunning, false);
+  eventSource.emit('MESSAGE_RECEIVED', 2);
+  await new Promise((r) => setTimeout(r, 35));
+
+  // 必须处于起跑观察窗等待态：零写 mes.extra、零发起 Step 2/4 请求、悬浮球显示等待变量解析
+  assert.equal(chatMessages[2].extra, undefined, 'T=35ms 观察窗内严禁写入 mes.extra');
+  assert.equal(jobRunPayloads.length, 0, 'T=35ms 观察窗内严禁抢跑发起 Step 2/4 请求');
+  assert.equal(idxMod.state.activeJobs.size, 1);
+  const dockHost = doc.getElementById('cf-floating-dock-host');
+  assert.ok(dockHost);
+  assert.match(dockHost.shadowRoot.querySelector('[data-cf-orb-pill-text]')?.textContent || '', /^⏳ 等待变量解析 · \d+s$/);
+
+  // T=120ms: MVU 才开始正式解析（置位 isDuringExtraAnalysis() = true）
+  await new Promise((r) => setTimeout(r, 85));
+  mvuRunning = true;
+  eventSource.emit('mvu_var_started');
+  // 紧随其后宿主渲染楼层并将 swipe_id 规范为 0，触发 CHARACTER_MESSAGE_RENDERED -> 严禁重复触发第二任务
+  chatMessages[2].swipe_id = 0;
+  eventSource.emit('CHARACTER_MESSAGE_RENDERED', 2);
+  await new Promise((r) => setTimeout(r, 100));
+
+  assert.equal(chatMessages[2].extra, undefined, 'T=220ms MVU 仍在解析中，严禁写入 mes.extra');
+  assert.equal(jobRunPayloads.length, 0, 'T=220ms MVU 仍在解析中，严禁发起 Step 2/4 请求');
+  assert.equal(idxMod.state.activeJobs.size, 1, 'MESSAGE_RECEIVED 与 CHARACTER_MESSAGE_RENDERED 不得重复触发');
+
+  // T=300ms: MVU 向本楼写入全新变量、重置标志位并触发 VARIABLE_UPDATE_ENDED
+  await new Promise((r) => setTimeout(r, 80));
+  chatMessages[2].variables = [{
+    stat_data: {
+      林晚: { 衣着: '暗红色丝绒晚礼服', 地点: '雨夜露台' },
+    },
+  }];
+  mvuRunning = false;
+  eventSource.emit('mvu_var_ended');
+
+  // 等待 60ms 落稳微延迟 + 管线完成
+  await new Promise((r) => setTimeout(r, 140));
+
+  assert.equal(jobRunPayloads.length, 1, 'MVU 结算后应自动启动并完成一次配图管线');
+  assert.equal(jobRunPayloads[0]?.stateVars?.林晚?.衣着, '暗红色丝绒晚礼服', 'collectTurnContext 必须采信本楼刚结算的最新 MVU 衣着变量');
+  assert.equal(jobRunPayloads[0]?.stateVars?.林晚?.地点, '雨夜露台', 'collectTurnContext 必须采信本楼刚结算的最新 MVU 地点变量');
+  assert.ok(chatMessages[2].extra?.cineframe?.__uid, '完成后应正常回写 __uid');
+  assert.equal(chatMessages[2].extra.cineframe.swipes['0'].slots.length, 1, '完成后应挂载 1 张槽位图');
+  assert.equal(saveChatCalls, 1);
+
+  // 补写 __uid 之后再收到 CHARACTER_MESSAGE_RENDERED 也不得触发第二次配图
+  eventSource.emit('CHARACTER_MESSAGE_RENDERED', 2);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(jobRunPayloads.length, 1, '补写 __uid 后再次触发 CHARACTER_MESSAGE_RENDERED 仍不得重复触发');
+
+  // 验证前置等待 MVU 期间点击取消（×）可立即中断，且 MVU 结束后不再继续发请求
+  chatMessages.push({
+    is_user: false,
+    is_system: false,
+    mes: '林晚在露台栏杆旁仰望夜空，手中端着半杯温热的红茶。',
+  });
+  mvuRunning = true;
+  eventSource.emit('MESSAGE_RECEIVED', 3);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(idxMod.state.activeJobs.size, 1);
+  const cancelBtnPre = doc.getElementById('cf-floating-dock-host')?.shadowRoot?.querySelector('[data-cf-orb-cancel]');
+  assert.ok(cancelBtnPre && cancelBtnPre.hidden === false, '前置等待 MVU 期间应显示取消按钮');
+  for (const fn of cancelBtnPre._listeners.get('click') || []) fn({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(idxMod.state.activeJobs.size, 0, '点击取消应立刻中止前置等待任务');
+  mvuRunning = false;
+  eventSource.emit('mvu_var_ended');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(jobRunPayloads.length, 1, '取消前置等待后，即使 MVU 后续结束也不得再执行生图');
 });
 

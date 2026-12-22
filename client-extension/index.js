@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) SillyTavern 前端扩展主入口
  */
-import { svgIcon } from './icons.js?v=2.1.2';
-import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.2';
+import { svgIcon } from './icons.js?v=2.1.3';
+import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.3';
 import {
   DEFAULT_LOCAL_PREFS,
   DOCK_POS_STORAGE_KEY,
@@ -15,19 +15,21 @@ import {
   getHostMvuObj,
   getRuntimeMode,
   installUniversalScriptToTavernHelper,
+  isHostMvuExtraAnalysisConfigured,
   isHostMvuExtraAnalysisRunning,
   resetRuntimeModeForTests,
   resolveEffectiveTheme,
   subscribeRuntimeLocalEvents,
+  waitForHostMvuBeforeAutoDraw,
   waitForHostMvuExtraAnalysisSettled,
-} from './shared.js?v=2.1.2';
+} from './shared.js?v=2.1.3';
 import {
   collectDisplaySlotsForSwipe,
   createFloorCardManager,
   getCineframeSwipeBucket,
   getMessageSwipeId,
-} from './floor-card-ui.js?v=2.1.2';
-import { createWorkbenchManager } from './workbench-ui.js?v=2.1.2';
+} from './floor-card-ui.js?v=2.1.3';
+import { createWorkbenchManager } from './workbench-ui.js?v=2.1.3';
 
 const CLIENT_OWNER_TOKEN = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
   ? crypto.randomUUID()
@@ -414,13 +416,13 @@ function scheduleReconcile() {
 }
 
 let pendingChatSaveCount = 0;
-const MVU_ANALYSIS_WAIT_MAX_MS = 15000;
+const MVU_ANALYSIS_WAIT_MAX_MS = 90000;
 let mvuReconcileWatchPromise = null;
 let hookedMvuEventName = '';
 
 function ensureMvuSettledReconcileWatcher() {
   if (mvuReconcileWatchPromise || !isHostMvuExtraAnalysisRunning()) return;
-  mvuReconcileWatchPromise = waitForHostMvuExtraAnalysisSettled({ maxWaitMs: 20000 })
+  mvuReconcileWatchPromise = waitForHostMvuExtraAnalysisSettled({ maxWaitMs: 95000 })
     .then(() => {
       scheduleReconcile();
     })
@@ -1075,13 +1077,17 @@ async function executePipeline({
   expandedFrames = null,
   seed = '',
   forceNew = false,
+  isAuto = false,
   autoDedupKey = '',
   pauseModeOverride = undefined,
   isSandbox = false,
   sandboxContext = null,
 }) {
+  const autoDedupKeys = new Set(autoDedupKey ? [autoDedupKey] : []);
   const rollbackAutoDedup = () => {
-    if (autoDedupKey) state.autoDrawnKeys.delete(autoDedupKey);
+    for (const key of autoDedupKeys) {
+      state.autoDrawnKeys.delete(key);
+    }
   };
 
   const prefs = getPrefs();
@@ -1142,9 +1148,15 @@ async function executePipeline({
   const initialSwipeId = Number.isInteger(swipeId)
     ? swipeId
     : (initialMes ? getMessageSwipeId(initialMes) : 0);
+  const mvuRunningAtStart = !isSandbox && isHostMvuExtraAnalysisRunning();
+  const shouldWaitMvuPre = !isSandbox && initialMesId >= 0 && (
+    Boolean(isAuto)
+      ? (mvuRunningAtStart || isHostMvuExtraAnalysisConfigured(ctx))
+      : mvuRunningAtStart
+  );
   const existingInitialUid = String(initialMes?.extra?.cineframe?.__uid || '');
   const initialUid = (!isSandbox && initialMes)
-    ? (existingInitialUid || (isHostMvuExtraAnalysisRunning() ? '' : ensureMessageUid(initialMes)))
+    ? (existingInitialUid || (shouldWaitMvuPre ? '' : ensureMessageUid(initialMes)))
     : '';
   const expectedChatId = isSandbox ? '' : getCurrentChatId();
 
@@ -1168,12 +1180,13 @@ async function executePipeline({
     chatId: expectedChatId,
     slotGroupId,
     userDemand: String(userDemand || ''),
-    step: startStep,
+    step: shouldWaitMvuPre ? 0 : startStep,
     status: 'running',
-    message: '正在准备流水线...',
+    message: shouldWaitMvuPre ? '⏳ 等待变量解析...' : '正在准备流水线...',
     startedAt: Date.now(),
     pausedAt: 0,
-    waitingMvu: false,
+    waitingMvu: Boolean(shouldWaitMvuPre),
+    mvuPhase: shouldWaitMvuPre ? 'pre' : '',
     storyboard,
     expandedFrames,
     cancelled: false,
@@ -1185,13 +1198,69 @@ async function executePipeline({
   if (!isSandbox && initialMesId >= 0) {
     state.activeJobs.set(localJobId, job);
     state.inlineErrors.delete(`${initialMesId}:${initialSwipeId}:${slotGroupId || 'main'}`);
-    showToast(startMessages[startStep] || startMessages[1], 'info');
+    if (!shouldWaitMvuPre) {
+      showToast(startMessages[startStep] || startMessages[1], 'info');
+    }
     floorCardMgr?.reconcileAllMessages();
     updateFloatingDockUI();
     workbenchMgr?.renderIfOpen?.();
   }
 
   try {
+    if (shouldWaitMvuPre) {
+      const shouldAbortPreWait = () => (
+        job.cancelled
+        || job.signal.aborted
+        || Boolean(expectedChatId && getCurrentChatId() && getCurrentChatId() !== expectedChatId)
+      );
+      if (isAuto) {
+        await waitForHostMvuBeforeAutoDraw({
+          maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
+          shouldAbort: shouldAbortPreWait,
+        });
+      } else {
+        await waitForHostMvuExtraAnalysisSettled({
+          maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
+          shouldAbort: shouldAbortPreWait,
+        });
+      }
+      if (shouldAbortPreWait()) {
+        throw new Error('已取消');
+      }
+
+      const postWaitChat = Array.isArray(getCtx()?.chat) ? getCtx().chat : [];
+      const postWaitMes = postWaitChat[initialMesId] || null;
+      if (!postWaitMes || postWaitMes.is_user || postWaitMes.is_system) {
+        throw new Error('已取消');
+      }
+      const postWaitSwipeId = getMessageSwipeId(postWaitMes);
+      if (postWaitSwipeId !== initialSwipeId) {
+        throw new Error('已取消');
+      }
+
+      job.waitingMvu = false;
+      job.mvuPhase = '';
+      job.step = startStep;
+      job.message = '正在准备流水线...';
+      targetSwipeId = postWaitSwipeId;
+      const postWaitUid = String(postWaitMes?.extra?.cineframe?.__uid || '')
+        || (isHostMvuExtraAnalysisRunning() ? '' : ensureMessageUid(postWaitMes));
+      targetUid = postWaitUid;
+      job.targetUid = postWaitUid;
+      if (autoDedupKey && postWaitUid) {
+        const uidDedupKey = `${expectedChatId}:${postWaitUid}:${postWaitSwipeId}`;
+        state.autoDrawnKeys.add(uidDedupKey);
+        autoDedupKeys.add(uidDedupKey);
+        if (autoDedupKey !== uidDedupKey) {
+          state.autoDrawnKeys.delete(autoDedupKey);
+        }
+      }
+      showToast(startMessages[startStep] || startMessages[1], 'info');
+      floorCardMgr?.reconcileAllMessages();
+      updateFloatingDockUI();
+      workbenchMgr?.renderIfOpen?.();
+    }
+
     let turnCtx = sandboxContext;
     if (!turnCtx) {
       const bridgeReady = await ensureUniversalBridgeReady();
@@ -1435,6 +1504,7 @@ async function executePipeline({
               step: 4,
               status: 'running',
               waitingMvu: true,
+              mvuPhase: 'post',
               message: '④ 等待状态栏结算…',
             });
             await waitForHostMvuExtraAnalysisSettled({
@@ -1452,6 +1522,7 @@ async function executePipeline({
               throw new Error('已取消');
             }
             job.waitingMvu = false;
+            job.mvuPhase = '';
           }
 
           const sbFrames = Array.isArray(curStoryboard?.frames)
@@ -1576,6 +1647,7 @@ async function triggerDraw({ mesId, userDemand = '', isAuto = false, forceNew = 
     startStep: 1,
     stopAfterStep: 4,
     forceNew: Boolean(forceNew),
+    isAuto: Boolean(isAuto),
     autoDedupKey,
   });
 }
@@ -1934,6 +2006,7 @@ async function resumeRecoveredRunningJob(sj, localJobId) {
           step: 4,
           status: 'running',
           waitingMvu: true,
+          mvuPhase: 'post',
           message: '④ 等待状态栏结算…',
         });
         await waitForHostMvuExtraAnalysisSettled({
@@ -1944,6 +2017,7 @@ async function resumeRecoveredRunningJob(sj, localJobId) {
           throw new Error('已取消');
         }
         local.waitingMvu = false;
+        local.mvuPhase = '';
       }
       const sbFrames = Array.isArray(doneResult?.storyboard?.frames)
         ? doneResult.storyboard.frames
@@ -2342,7 +2416,8 @@ function getOrbDisplayModel() {
   const pausedJobs = jobs.filter((j) => j.status?.startsWith('paused'));
   const cur = runningJobs[0] || pausedJobs[0] || null;
   if (cur) {
-    const step = Math.min(4, Math.max(1, Number(cur.step) || 1));
+    const isPreWaitingMvu = Boolean(cur.waitingMvu && (cur.mvuPhase === 'pre' || Number(cur.step) === 0));
+    const step = isPreWaitingMvu ? 0 : Math.min(4, Math.max(1, Number(cur.step) || 1));
     const isPaused = Boolean(cur.status?.startsWith('paused'));
     if (isPaused) {
       const text = cur.status === 'paused_step3' ? '③ 待审词 · 点击继续' : '② 待审片 · 点击继续';
@@ -2361,12 +2436,14 @@ function getOrbDisplayModel() {
       };
     }
 
-    const pctMap = { 1: 25, 2: 50, 3: 75, 4: 90 };
+    const pctMap = { 0: 10, 1: 25, 2: 50, 3: 75, 4: 90 };
     const pct = pctMap[step] ?? 25;
     const sec = Math.max(0, Math.floor((Date.now() - (cur.startedAt || Date.now())) / 1000));
     const msg = String(cur.message || '');
     let text = '';
-    if (step === 1) text = `① 认卡挂书 · ${sec}s`;
+    if (isPreWaitingMvu) {
+      text = `⏳ 等待变量解析 · ${sec}s`;
+    } else if (step === 1) text = `① 认卡挂书 · ${sec}s`;
     else if (step === 2) text = `② 撰写分镜 · ${sec}s`;
     else if (step === 3) text = `③ 扩充词条 · ${sec}s`;
     else if (cur.waitingMvu || /等待状态栏结算|待状态栏落盘/.test(msg)) {
@@ -2871,8 +2948,9 @@ function maybeAutoIllustrate(mesId) {
 
   const swipeId = getMessageSwipeId(mes);
   const chatId = getCurrentChatId();
+  const shouldDeferUid = isHostMvuExtraAnalysisRunning() || isHostMvuExtraAnalysisConfigured(ctx);
   const existingUid = String(mes?.extra?.cineframe?.__uid || '');
-  const uid = existingUid || (isHostMvuExtraAnalysisRunning() ? '' : ensureMessageUid(mes));
+  const uid = existingUid || (shouldDeferUid ? '' : ensureMessageUid(mes));
   const dedupKey = `${chatId}:${uid || mesId}:${swipeId}`;
   if (state.autoDrawnKeys.has(dedupKey)) return;
 
@@ -2931,7 +3009,7 @@ function wireEvents() {
     eventSource.on(evtName, handler);
   };
 
-  // 监听 MESSAGE_RECEIVED，0 延迟触发自动配图（不等待 MVU 落盘，且解析期只读零占坑）
+  // 监听 MESSAGE_RECEIVED，若宿主启用 MVU 额外模型解析则礼让其先结算再启动管线
   ensureMvuEventHooked();
   bindEvent('MESSAGE_RECEIVED', (mesId) => {
     ensureMvuEventHooked();
@@ -3682,7 +3760,9 @@ export {
   hasImageInSwipeBucket,
   hasAckedJobId,
   recordAckedJobId,
+  isHostMvuExtraAnalysisConfigured,
   isHostMvuExtraAnalysisRunning,
+  waitForHostMvuBeforeAutoDraw,
   waitForHostMvuExtraAnalysisSettled,
   persistChatSafely,
   upsertResultsIntoMessage,

@@ -2,8 +2,8 @@
  * 绘幕 (CineFrame) v2.0 持久化 <dialog> 工作台外壳与五页签协调器
  * 架构：单次建壳 + 五独立 [role="tabpanel"] + AbortController 零重复绑定 + Top-Layer 内联轻提示
  */
-import { svgIcon } from './icons.js?v=2.1.2';
-import { OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.2';
+import { svgIcon } from './icons.js?v=2.1.3';
+import { OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.3';
 import {
   NAI_SIZE_PRESETS,
   applyAtomicTheme,
@@ -13,12 +13,12 @@ import {
   showModalWithGuard,
   wireLightDismissFallback,
   wireRovingTabs,
-} from './shared.js?v=2.1.2';
-import { createDirectorTab } from './tabs/tab-director.js?v=2.1.2';
-import { createWorldbookTab } from './tabs/tab-worldbook.js?v=2.1.2';
-import { createStylesTab } from './tabs/tab-styles.js?v=2.1.2';
-import { createChannelsTab } from './tabs/tab-channels.js?v=2.1.2';
-import { createGalleryTab } from './tabs/tab-gallery.js?v=2.1.2';
+} from './shared.js?v=2.1.3';
+import { createDirectorTab } from './tabs/tab-director.js?v=2.1.3';
+import { createWorldbookTab } from './tabs/tab-worldbook.js?v=2.1.3';
+import { createStylesTab } from './tabs/tab-styles.js?v=2.1.3';
+import { createChannelsTab } from './tabs/tab-channels.js?v=2.1.3';
+import { createGalleryTab } from './tabs/tab-gallery.js?v=2.1.3';
 
 const NONE_CHAIN = Object.freeze({
   id: 'none', name: '不使用画师串', positive_prefix: '', positive_suffix: '', negative: '',

@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) 前端共享常量、API 封装、预设解析器与无障碍原语
  */
 
-export const CLIENT_VERSION = '2.1.2';
+export const CLIENT_VERSION = '2.1.3';
 export const MODULE_NAME = 'st-cineframe';
 export const API_BASE = '/api/plugins/cineframe';
 export const PREF_STORAGE_KEY = 'cf_client_prefs_v1';
@@ -432,7 +432,97 @@ export function isHostMvuExtraAnalysisRunning() {
   }
 }
 
-export async function waitForHostMvuExtraAnalysisSettled({ maxWaitMs = 15000, shouldAbort = null } = {}) {
+export function isHostMvuExtraAnalysisConfigured(ctx = getCtx()) {
+  try {
+    if (isHostMvuExtraAnalysisRunning()) return true;
+    const disabled = Array.isArray(ctx?.extensionSettings?.disabledExtensions)
+      ? ctx.extensionSettings.disabledExtensions
+      : [];
+    const jsSlashDisabled = disabled.some((ext) => /js[-_]?slash[-_]?runner/i.test(String(ext || '')));
+    if (jsSlashDisabled) return false;
+
+    const mvuSettings = ctx?.extensionSettings?.mvu_settings;
+    if (mvuSettings && typeof mvuSettings === 'object') {
+      if (mvuSettings['更新方式'] !== undefined) {
+        return mvuSettings['更新方式'] === '额外模型解析'
+          && mvuSettings['额外模型解析配置']?.['启用自动请求'] !== false;
+      }
+      if (mvuSettings['额外模型解析配置']?.['启用自动请求'] === false) {
+        return false;
+      }
+    }
+    return Boolean(getHostMvuObj());
+  } catch {
+    return false;
+  }
+}
+
+function subscribeHostMvuEvent(evtName, handler) {
+  if (!evtName || typeof handler !== 'function') return () => {};
+  const cleanups = [];
+  const ctx = getCtx();
+  if (ctx?.eventSource && typeof ctx.eventSource.on === 'function') {
+    ctx.eventSource.on(evtName, handler);
+    cleanups.push(() => {
+      if (typeof ctx.eventSource.removeListener === 'function') {
+        ctx.eventSource.removeListener(evtName, handler);
+      } else if (typeof ctx.eventSource.off === 'function') {
+        ctx.eventSource.off(evtName, handler);
+      }
+    });
+  }
+  const th = getHostTavernHelperObj();
+  if (th && typeof th.eventOn === 'function') {
+    try {
+      const ret = th.eventOn(evtName, handler);
+      cleanups.push(() => {
+        if (ret && typeof ret.stop === 'function') ret.stop();
+        else if (typeof th.eventRemoveListener === 'function') th.eventRemoveListener(evtName, handler);
+        else if (typeof th.eventOff === 'function') th.eventOff(evtName, handler);
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+  return () => {
+    for (const fn of cleanups) {
+      try { fn(); } catch { /* ignore */ }
+    }
+  };
+}
+
+async function sleepWithAbort(ms, shouldAbort = null) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay <= 0) {
+    return !(typeof shouldAbort === 'function' && shouldAbort());
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    let abortPoll = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      if (abortPoll) clearInterval(abortPoll);
+      resolve(ok);
+    };
+    if (typeof shouldAbort === 'function') {
+      if (shouldAbort()) {
+        finish(false);
+        return;
+      }
+      abortPoll = setInterval(() => {
+        if (shouldAbort()) finish(false);
+      }, 25);
+    }
+    timer = setTimeout(() => {
+      finish(!(typeof shouldAbort === 'function' && shouldAbort()));
+    }, delay);
+  });
+}
+
+export async function waitForHostMvuExtraAnalysisSettled({ maxWaitMs = 90000, shouldAbort = null } = {}) {
   if (typeof shouldAbort === 'function' && shouldAbort()) {
     return { settled: false, aborted: true, reason: 'aborted' };
   }
@@ -487,31 +577,7 @@ export async function waitForHostMvuExtraAnalysisSettled({ maxWaitMs = 15000, sh
         }
       };
 
-      const ctx = getCtx();
-      if (ctx?.eventSource && typeof ctx.eventSource.on === 'function') {
-        ctx.eventSource.on(evtName, onEnded);
-        cleanups.push(() => {
-          if (typeof ctx.eventSource.removeListener === 'function') {
-            ctx.eventSource.removeListener(evtName, onEnded);
-          } else if (typeof ctx.eventSource.off === 'function') {
-            ctx.eventSource.off(evtName, onEnded);
-          }
-        });
-      }
-
-      const th = getHostTavernHelperObj();
-      if (th && typeof th.eventOn === 'function') {
-        try {
-          const ret = th.eventOn(evtName, onEnded);
-          cleanups.push(() => {
-            if (ret && typeof ret.stop === 'function') ret.stop();
-            else if (typeof th.eventRemoveListener === 'function') th.eventRemoveListener(evtName, onEnded);
-            else if (typeof th.eventOff === 'function') th.eventOff(evtName, onEnded);
-          });
-        } catch {
-          /* ignore */
-        }
-      }
+      cleanups.push(subscribeHostMvuEvent(evtName, onEnded));
     }
 
     pollTimer = setInterval(() => checkNow(false), 200);
@@ -522,8 +588,172 @@ export async function waitForHostMvuExtraAnalysisSettled({ maxWaitMs = 15000, sh
       } else {
         finish({ settled: false, timedOut: true, reason: 'max_wait_timeout' });
       }
-    }, Math.max(200, Number(maxWaitMs) || 15000));
+    }, Math.max(200, Number(maxWaitMs) || 90000));
   });
+}
+
+export async function waitForHostMvuBeforeAutoDraw({
+  startupGraceMs = undefined,
+  pollIntervalMs = 70,
+  settleDelayMs = 60,
+  maxWaitMs = 90000,
+  shouldAbort = null,
+} = {}) {
+  const checkAbort = () => Boolean(typeof shouldAbort === 'function' && shouldAbort());
+  if (checkAbort()) {
+    return { settled: false, aborted: true, reason: 'aborted' };
+  }
+
+  const ctx = getCtx();
+  if (!isHostMvuExtraAnalysisConfigured(ctx)) {
+    return { settled: true, reason: 'mvu_not_configured' };
+  }
+
+  const totalBudgetMs = Math.max(200, Number(maxWaitMs) || 90000);
+  const startedAt = Date.now();
+  const settleWait = Math.max(0, Number(settleDelayMs) || 0);
+
+  if (isHostMvuExtraAnalysisRunning()) {
+    const res = await waitForHostMvuExtraAnalysisSettled({
+      maxWaitMs: totalBudgetMs,
+      shouldAbort,
+    });
+    if (!res.settled) return res;
+    if (settleWait > 0) {
+      const ok = await sleepWithAbort(settleWait, shouldAbort);
+      if (!ok) return { settled: false, aborted: true, reason: 'aborted' };
+    }
+    return { settled: true, reason: res.reason || 'settled' };
+  }
+
+  const mvu = getHostMvuObj();
+  const explicitExtraMode = ctx?.extensionSettings?.mvu_settings?.['更新方式'] === '额外模型解析';
+  const defaultGraceMs = explicitExtraMode
+    ? 900
+    : (mvu?.events?.VARIABLE_UPDATE_STARTED ? 500 : 120);
+  const graceMs = Math.max(0, Number(startupGraceMs ?? defaultGraceMs) || 0);
+  const intervalMs = Math.min(200, Math.max(25, Number(pollIntervalMs) || 70));
+
+  const graceResult = await new Promise((resolve) => {
+    let done = false;
+    let sawStarted = false;
+    let pollTimer = null;
+    let graceTimer = null;
+    let maxTimer = null;
+    const cleanups = [];
+
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+      if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+      for (const fn of cleanups) {
+        try { fn(); } catch { /* ignore */ }
+      }
+      cleanups.length = 0;
+      resolve(result);
+    };
+
+    const checkState = () => {
+      if (done) return;
+      if (checkAbort()) {
+        finish({ status: 'aborted' });
+        return;
+      }
+      if (isHostMvuExtraAnalysisRunning()) {
+        finish({ status: 'running' });
+      }
+    };
+
+    const startedEvt = mvu?.events?.VARIABLE_UPDATE_STARTED;
+    const endedEvt = mvu?.events?.VARIABLE_UPDATE_ENDED;
+
+    if (startedEvt) {
+      cleanups.push(subscribeHostMvuEvent(startedEvt, () => {
+        if (done) return;
+        if (checkAbort()) {
+          finish({ status: 'aborted' });
+          return;
+        }
+        sawStarted = true;
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (isHostMvuExtraAnalysisRunning()) {
+          finish({ status: 'running' });
+        }
+      }));
+    }
+
+    if (endedEvt) {
+      cleanups.push(subscribeHostMvuEvent(endedEvt, () => {
+        if (done) return;
+        if (checkAbort()) {
+          finish({ status: 'aborted' });
+          return;
+        }
+        if (!isHostMvuExtraAnalysisRunning()) {
+          finish({ status: 'ended' });
+        } else {
+          finish({ status: 'running' });
+        }
+      }));
+    }
+
+    pollTimer = setInterval(checkState, intervalMs);
+    graceTimer = setTimeout(() => {
+      if (done) return;
+      if (checkAbort()) {
+        finish({ status: 'aborted' });
+      } else if (isHostMvuExtraAnalysisRunning()) {
+        finish({ status: 'running' });
+      } else if (!sawStarted) {
+        finish({ status: 'grace_idle' });
+      }
+    }, graceMs);
+    maxTimer = setTimeout(() => {
+      if (done) return;
+      if (checkAbort()) {
+        finish({ status: 'aborted' });
+      } else if (isHostMvuExtraAnalysisRunning()) {
+        finish({ status: 'running' });
+      } else {
+        finish({ status: 'max_timeout' });
+      }
+    }, totalBudgetMs);
+  });
+
+  if (graceResult.status === 'aborted') {
+    return { settled: false, aborted: true, reason: 'aborted' };
+  }
+  if (graceResult.status === 'grace_idle') {
+    return { settled: true, reason: 'grace_window_idle' };
+  }
+  if (graceResult.status === 'ended') {
+    if (settleWait > 0) {
+      const ok = await sleepWithAbort(settleWait, shouldAbort);
+      if (!ok) return { settled: false, aborted: true, reason: 'aborted' };
+    }
+    return { settled: true, reason: 'variable_update_ended' };
+  }
+  if (graceResult.status === 'max_timeout') {
+    return { settled: false, timedOut: true, reason: 'max_wait_timeout' };
+  }
+
+  const elapsed = Date.now() - startedAt;
+  const remainingMs = Math.max(200, totalBudgetMs - elapsed);
+  const res = await waitForHostMvuExtraAnalysisSettled({
+    maxWaitMs: remainingMs,
+    shouldAbort,
+  });
+  if (!res.settled) return res;
+  if (settleWait > 0) {
+    const ok = await sleepWithAbort(settleWait, shouldAbort);
+    if (!ok) return { settled: false, aborted: true, reason: 'aborted' };
+  }
+  return { settled: true, reason: res.reason || 'settled' };
 }
 
 export function escapeHtml(str) {
@@ -699,7 +929,7 @@ export function resetRuntimeModeForTests() {
 
 async function loadLocalBackendModule() {
   if (!localBackendModPromise) {
-    localBackendModPromise = import('./local-backend.js?v=2.1.2').then(async (mod) => {
+    localBackendModPromise = import('./local-backend.js?v=2.1.3').then(async (mod) => {
       loadedLocalBackendMod = mod;
       await mod.initLocalBackend();
       return mod;

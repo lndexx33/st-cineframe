@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) 楼层画框、四步步进骨架屏、审片/单步重跑抽屉与全屏对比灯箱 (v2.0)
  */
-import { svgIcon } from './icons.js?v=2.1.2';
-import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.2';
+import { svgIcon } from './icons.js?v=2.1.3';
+import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.3';
 import {
   QUICK_PATCH_CHIPS,
   SHOT_PRESETS,
@@ -16,7 +16,7 @@ import {
   safeImageUrl,
   showModalWithGuard,
   wireLightDismissFallback,
-} from './shared.js?v=2.1.2';
+} from './shared.js?v=2.1.3';
 
 export const ANCHOR_EXCLUDE_SELECTOR = [
   '.cf-illust-host',
@@ -1371,14 +1371,14 @@ export function createFloorCardManager(deps) {
         const mes = ctx.chat?.[mesId];
         if (!mes) continue;
 
-        if (mvuBusy && mesId === latestMesIdx && !mes.is_user && !mes.is_system) {
-          skippedLatestForMvu = true;
-          continue;
-        }
-
         const swipeId = getMessageSwipeId(mes);
         const bucketKey = `${mesId}:${swipeId}`;
         const jobs = jobsByMsgSwipe.get(bucketKey) || [];
+        const waitingMvuPre = jobs.some((j) => j.status === 'running' && j.waitingMvu && j.mvuPhase === 'pre');
+        if ((mvuBusy && mesId === latestMesIdx && !mes.is_user && !mes.is_system) || waitingMvuPre) {
+          skippedLatestForMvu = true;
+          continue;
+        }
         ensureMessageActionButton(mesEl, jobs.some((j) => j.status === 'running'));
 
         const mesTextEl = mesEl.querySelector('.mes_text');

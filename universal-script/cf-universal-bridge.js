@@ -426,63 +426,75 @@
   }
 
   /**
-   * 零延迟读取前序楼层已落盘的 MVU 状态（不等待当楼异步解析）
+   * 读取当前回合 MVU 状态：优先采信本楼已结算的最新变量，缺失时回退前序楼层或 chat 级变量
    */
   function collectPriorMvuState(ctx, th, chat, mesId, targetSwipeId) {
-    let priorRaw = null;
-    let sourceFloor = -1;
-
-    // 1) 从 mesId - 1 逆序向前找最近一个含有 stat_data 或有效变量的楼层
-    for (let i = mesId - 1; i >= 0; i -= 1) {
-      const m = chat[i];
-      if (!m) continue;
-      let vars = extractMesVariables(m, m.swipe_id ?? 0);
+    const readFloorVars = (floorIdx, swipeIdx) => {
+      const m = chat[floorIdx];
+      if (!m) return null;
+      let vars = extractMesVariables(m, swipeIdx);
       if (!hasValidVarPayload(vars) && th && typeof th.getVariables === 'function') {
         try {
-          vars = th.getVariables({ type: 'message', message_id: i });
+          vars = th.getVariables({ type: 'message', message_id: floorIdx });
         } catch {
           vars = null;
         }
       }
-      if (hasValidVarPayload(vars)) {
-        priorRaw = vars;
-        sourceFloor = i;
-        break;
-      }
-    }
+      return hasValidVarPayload(vars) ? vars : null;
+    };
 
-    // 2) 检查当楼是否已有同步落盘的变量（绝不等待，有就合并）
-    let currentRaw = extractMesVariables(chat[mesId], targetSwipeId);
-    if (!hasValidVarPayload(currentRaw) && th && typeof th.getVariables === 'function' && mesId === chat.length - 1) {
-      try {
-        const latestVars = th.getVariables({ type: 'message', message_id: mesId });
-        if (hasValidVarPayload(latestVars)) currentRaw = latestVars;
-      } catch {
-        /* 忽略 */
-      }
-    }
-
-    // 3) 若前序楼均无，兜底读取 chat 级变量
-    if (!priorRaw && !currentRaw) {
-      let chatVars = ctx?.chatMetadata?.variables || null;
-      if (!hasValidVarPayload(chatVars) && th && typeof th.getVariables === 'function') {
-        try {
-          chatVars = th.getVariables({ type: 'chat' });
-        } catch {
-          chatVars = null;
+    // 1) 优先读取本楼已结算的最新 MVU 变量
+    if (mesId >= 0 && chat[mesId]) {
+      const currentRaw = readFloorVars(mesId, targetSwipeId);
+      if (currentRaw) {
+        const purifiedCur = purifyVisualState(currentRaw);
+        if (purifiedCur && Object.keys(purifiedCur).length > 0) {
+          return {
+            stateVars: purifiedCur,
+            sourceFloor: mesId,
+          };
         }
       }
-      if (hasValidVarPayload(chatVars)) {
-        priorRaw = chatVars;
+    }
+
+    // 2) 本楼尚无有效视觉变量时，从 mesId - 1 逆序向前找最近一个有效楼层
+    for (let i = mesId - 1; i >= 0; i -= 1) {
+      const m = chat[i];
+      if (!m) continue;
+      const priorRaw = readFloorVars(i, m.swipe_id ?? 0);
+      if (priorRaw) {
+        const purifiedPrior = purifyVisualState(priorRaw);
+        if (purifiedPrior && Object.keys(purifiedPrior).length > 0) {
+          return {
+            stateVars: purifiedPrior,
+            sourceFloor: i,
+          };
+        }
       }
     }
 
-    const purifiedPrior = priorRaw ? purifyVisualState(priorRaw) || {} : {};
-    const purifiedCur = currentRaw ? purifyVisualState(currentRaw) || {} : {};
-    const merged = { ...purifiedPrior, ...purifiedCur };
+    // 3) 若均无有效楼层变量，兜底读取 chat 级变量
+    let chatVars = ctx?.chatMetadata?.variables || null;
+    if (!hasValidVarPayload(chatVars) && th && typeof th.getVariables === 'function') {
+      try {
+        chatVars = th.getVariables({ type: 'chat' });
+      } catch {
+        chatVars = null;
+      }
+    }
+    if (hasValidVarPayload(chatVars)) {
+      const purifiedChat = purifyVisualState(chatVars);
+      if (purifiedChat && Object.keys(purifiedChat).length > 0) {
+        return {
+          stateVars: purifiedChat,
+          sourceFloor: -1,
+        };
+      }
+    }
+
     return {
-      stateVars: merged,
-      sourceFloor: hasValidVarPayload(currentRaw) ? mesId : sourceFloor,
+      stateVars: {},
+      sourceFloor: -1,
     };
   }
 

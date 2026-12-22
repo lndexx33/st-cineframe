@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) SillyTavern 前端扩展主入口
  */
-import { svgIcon } from './icons.js?v=2.1.3';
-import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.3';
+import { svgIcon } from './icons.js?v=2.1.4';
+import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.4';
 import {
   DEFAULT_LOCAL_PREFS,
   DOCK_POS_STORAGE_KEY,
@@ -22,14 +22,14 @@ import {
   subscribeRuntimeLocalEvents,
   waitForHostMvuBeforeAutoDraw,
   waitForHostMvuExtraAnalysisSettled,
-} from './shared.js?v=2.1.3';
+} from './shared.js?v=2.1.4';
 import {
   collectDisplaySlotsForSwipe,
   createFloorCardManager,
   getCineframeSwipeBucket,
   getMessageSwipeId,
-} from './floor-card-ui.js?v=2.1.3';
-import { createWorkbenchManager } from './workbench-ui.js?v=2.1.3';
+} from './floor-card-ui.js?v=2.1.4';
+import { createWorkbenchManager } from './workbench-ui.js?v=2.1.4';
 
 const CLIENT_OWNER_TOKEN = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
   ? crypto.randomUUID()

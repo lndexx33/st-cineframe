@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) 前端共享常量、API 封装、预设解析器与无障碍原语
  */
 
-export const CLIENT_VERSION = '2.1.3';
+export const CLIENT_VERSION = '2.1.4';
 export const MODULE_NAME = 'st-cineframe';
 export const API_BASE = '/api/plugins/cineframe';
 export const PREF_STORAGE_KEY = 'cf_client_prefs_v1';
@@ -929,7 +929,7 @@ export function resetRuntimeModeForTests() {
 
 async function loadLocalBackendModule() {
   if (!localBackendModPromise) {
-    localBackendModPromise = import('./local-backend.js?v=2.1.3').then(async (mod) => {
+    localBackendModPromise = import('./local-backend.js?v=2.1.4').then(async (mod) => {
       loadedLocalBackendMod = mod;
       await mod.initLocalBackend();
       return mod;

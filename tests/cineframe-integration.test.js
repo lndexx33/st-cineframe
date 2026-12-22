@@ -4411,7 +4411,7 @@ test('NAI V5 全链路枚举、载荷契约、T5 精修与原子主题切换回�
   assert.equal(defCfg.nai.model, 'nai-diffusion-5-full');
 
   const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.3');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.4');
   assert.equal(sharedMod.NAI_MODELS[0].value, 'nai-diffusion-5-full');
   assert.equal(sharedMod.NAI_MODELS[1].value, 'nai-diffusion-5-curated');
 
@@ -5632,7 +5632,7 @@ test('v2.0.9 回归：思考等级配置归一化、三层优先级解析、全�
   assert.equal(resolveEffectiveReasoningEffort(mergedCfg, 'step2', profAuto), 'auto', '均未指定时保底 auto');
 
   // 前端 shared.js 同步一致
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.3');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.4');
   assert.equal(sharedMod.normalizeReasoningEffort('MEDIUM'), 'medium');
   assert.equal(sharedMod.formatReasoningEffortBadge('high'), '思考: 高');
   assert.equal(sharedMod.formatReasoningEffortBadge('auto'), '');
@@ -6897,9 +6897,9 @@ test('v2.1.2 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
   const rootManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../manifest.json'), 'utf8'));
   const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
   const srvPkg = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../server-plugin/package.json'), 'utf8'));
-  assert.equal(rootManifest.version, '2.1.3');
-  assert.equal(extManifest.version, '2.1.3');
-  assert.equal(srvPkg.version, '2.1.3');
+  assert.equal(rootManifest.version, '2.1.4');
+  assert.equal(extManifest.version, '2.1.4');
+  assert.equal(srvPkg.version, '2.1.4');
   assert.equal(rootManifest.loading_order, 150);
   assert.equal(extManifest.loading_order, 150);
   assert.equal(rootManifest.js, 'index.js');
@@ -7901,8 +7901,8 @@ test('v2.1.3 回归：loading_order 150、礼让 MVU 先结算（异步起跑观
   const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
   assert.equal(rootManifest.loading_order, 150);
   assert.equal(extManifest.loading_order, 150);
-  assert.equal(rootManifest.version, '2.1.3');
-  assert.equal(extManifest.version, '2.1.3');
+  assert.equal(rootManifest.version, '2.1.4');
+  assert.equal(extManifest.version, '2.1.4');
 
   const { doc } = createMiniDomHarness();
   const prevDoc = globalThis.document;
@@ -8201,4 +8201,134 @@ test('v2.1.3 回归：loading_order 150、礼让 MVU 先结算（异步起跑观
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(jobRunPayloads.length, 1, '取消前置等待后，即使 MVU 后续结束也不得再执行生图');
 });
+
+test('v2.1.4 回归：local-backend 已知无 CORS 外部 LLM 域名记忆缓存跳过多余直连探测与 ST 代理 404 自愈', async (t) => {
+  const prevWindow = globalThis.window;
+  const stFiles = new Map();
+  let directExternalCalls = 0;
+  let stProxyCalls = 0;
+  let directThrowsCors = true;
+  let stProxy404 = false;
+
+  globalThis.window = {
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: {
+      getContext: () => ({
+        getRequestHeaders: () => ({
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': 'csrf-v214-cors-cache',
+        }),
+      }),
+    },
+  };
+
+  t.after(() => {
+    globalThis.window = prevWindow;
+  });
+
+  const mockFetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    const method = String(init?.method || 'GET').toUpperCase();
+
+    if (urlStr.startsWith('file://')) {
+      const buf = await fsp.readFile(new URL(urlStr));
+      return new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    }
+    if (urlStr === '/api/files/upload' && method === 'POST') {
+      const body = JSON.parse(init.body);
+      stFiles.set(body.name, Buffer.from(body.data, 'base64').toString('utf8'));
+      return new Response(JSON.stringify({ path: `user/files/${body.name}` }), { status: 200 });
+    }
+    if (urlStr.startsWith('/user/files/') && method === 'GET') {
+      const name = urlStr.slice('/user/files/'.length).split('?')[0];
+      if (!stFiles.has(name)) return new Response('Not Found', { status: 404 });
+      return new Response(stFiles.get(name), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr.startsWith('https://opencode.ai/')) {
+      directExternalCalls += 1;
+      if (directThrowsCors) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: 'OK' } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr === '/api/backends/chat-completions/generate' && method === 'POST') {
+      stProxyCalls += 1;
+      if (stProxy404) {
+        return new Response('Not Found', { status: 404, statusText: 'Not Found' });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: 'OK' } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected mockFetch in v2.1.4 test: ${method} ${urlStr}`);
+  };
+
+  const { createLocalBackend } = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/local-backend.js')).href);
+  const backendA = createLocalBackend({ fetchImpl: mockFetch });
+  const backendB = createLocalBackend({ fetchImpl: mockFetch });
+  await backendA.initLocalBackend();
+  await backendB.initLocalBackend();
+
+  const opencodeProfile = {
+    id: 'oc_dsf_test',
+    name: 'OpenCode Go',
+    providerId: 'opencode',
+    protocol: 'openai',
+    baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+    apiKey: 'sk-v214-test',
+    model: 'deepseek-v4.1-flash',
+    reasoningEffort: 'none',
+  };
+
+  // 1. 首次请求无 CORS 的外部 LLM 域名：先直连触发 TypeError，回退 ST 代理成功并记住 https://opencode.ai
+  const res1 = await backendA.dispatchApiRequest('/llm/test', {
+    method: 'POST',
+    body: { profile: opencodeProfile },
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.reply, 'OK');
+  assert.equal(directExternalCalls, 1, '首次请求应先尝试一次浏览器直连');
+  assert.equal(stProxyCalls, 1, '首次 CORS TypeError 后应回退走 ST 原生代理');
+  assert.deepEqual(backendA.getLlmCorsProxyOrigins(), ['https://opencode.ai']);
+  assert.deepEqual(backendB.getLlmCorsProxyOrigins(), [], '不同 backend 实例的 CORS 缓存必须互相隔离');
+
+  // 2. 第二、三次请求同一外部域名：0ms 跳过浏览器直连 fetch，直接走 ST 原生代理
+  const res2 = await backendA.dispatchApiRequest('/llm/test', {
+    method: 'POST',
+    body: { profile: opencodeProfile },
+  });
+  const res3 = await backendA.dispatchApiRequest('/llm/test', {
+    method: 'POST',
+    body: { profile: opencodeProfile },
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res3.ok, true);
+  assert.equal(directExternalCalls, 1, '第二次及后续请求同一无 CORS 域名时，严禁再发起浏览器直连 fetch');
+  assert.equal(stProxyCalls, 3, '后续请求应直接走 /api/backends/chat-completions/generate');
+
+  // 3. 兜底自愈：若 ST 代理本身返回 404（非酒馆环境），自动清除该 origin 缓存避免误锁
+  stProxy404 = true;
+  const res4 = await backendA.dispatchApiRequest('/llm/test', {
+    method: 'POST',
+    body: { profile: opencodeProfile },
+  });
+  assert.equal(res4.ok, false, 'ST 代理返回 404 时测试连接应返回 ok: false');
+  assert.equal(directExternalCalls, 1, '命中缓存期间仍不走直连');
+  assert.equal(stProxyCalls, 4);
+  assert.deepEqual(backendA.getLlmCorsProxyOrigins(), [], 'ST 代理返回 404 时应自动清除对应 origin 缓存');
+
+  // 4. 清除缓存后，若外部直连恢复可用，下一次请求会重新探测直连并成功
+  stProxy404 = false;
+  directThrowsCors = false;
+  const res5 = await backendA.dispatchApiRequest('/llm/test', {
+    method: 'POST',
+    body: { profile: opencodeProfile },
+  });
+  assert.equal(res5.ok, true);
+  assert.equal(directExternalCalls, 2, '缓存自愈清除后，下次请求应重新尝试浏览器直连');
+  assert.equal(stProxyCalls, 4, '直连恢复可用后不应再走 ST 代理');
+});
+
 

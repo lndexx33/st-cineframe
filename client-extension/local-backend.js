@@ -1,5 +1,5 @@
 /**
- * 绘幕 (CineFrame) v2.1.3 纯前端本地运行时网关
+ * 绘幕 (CineFrame) v2.1.4 纯前端本地运行时网关
  *
  * 职责：
  * - 无服务端插件时在浏览器侧提供与 server-plugin/index.js 100% 对齐的 26+ API 路由与内存事件总线
@@ -8,7 +8,7 @@
  * - NAI / ComfyUI / LLM 首选浏览器直连，遇 CORS TypeError 自动降级走 ST 原生代理端点
  */
 
-import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.3';
+import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.4';
 
 const IDB_NAME = 'cineframe_standalone_v1';
 const IDB_STORE = 'files';
@@ -288,6 +288,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
   const idb = createIndexedDbMirror();
   const eventListeners = new Set();
   const comfyStProxyCache = new Map();
+  const llmCorsProxyOrigins = new Set(); // 会话级已知无 CORS 外部 LLM 源缓存（跳过多余直连探测）
   const wbIndexMap = new Map(); // bookId -> safeAsciiFileName
   const writeQueues = new Map(); // remoteFileName -> Promise<void>
 
@@ -720,55 +721,95 @@ export function createLocalBackend({ fetchImpl } = {}) {
       if (v != null) cleanHeaders[k] = String(v);
     }
 
+    const currentPageOrigin = (typeof window !== 'undefined' && window.location?.origin)
+      ? window.location.origin
+      : ((typeof globalThis !== 'undefined' && globalThis.location?.origin) ? globalThis.location.origin : '');
+    const urlOrigin = parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+    const isExternalOrigin = Boolean(urlOrigin && urlOrigin !== currentPageOrigin);
+    const isLlmChatEndpoint = method === 'POST' && (
+      /\/chat\/completions(?:\?|$)/i.test(url)
+      || /\/messages(?:\?|$)/i.test(url)
+      || /\/models\/[^/:]+:(?:stream)?generateContent/i.test(url)
+    );
+    const isLlmModelsEndpoint = method === 'GET'
+      && /\/models(?:\?|$)/i.test(url)
+      && !/generativelanguage\.googleapis\.com\/v1beta\/models/i.test(url);
+    const isLlmProxyEligible = isExternalOrigin && (isLlmChatEndpoint || isLlmModelsEndpoint);
+
     const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 120000;
     const sigHandle = combineSignals(options.signal, timeoutMs);
 
     try {
-      const fetchOpts = {
-        method,
-        headers: cleanHeaders,
-        signal: sigHandle.signal,
-      };
-      if (options.body !== undefined && options.body !== null && method !== 'GET' && method !== 'HEAD') {
-        fetchOpts.body = (typeof options.body === 'string' || options.body instanceof Uint8Array)
-          ? options.body
-          : JSON.stringify(options.body);
+      // 命中已知无 CORS 外部源缓存时，0ms 跳过浏览器直连探测，直走 SillyTavern 原生免跨域代理
+      if (isLlmProxyEligible && llmCorsProxyOrigins.has(urlOrigin)) {
+        try {
+          const proxyRes = isLlmChatEndpoint
+            ? await callStChatCompletionsFallback(url, options, sigHandle.signal)
+            : await callStModelsFallback(url, options, sigHandle.signal);
+          if (proxyRes && (proxyRes.status === 404 || proxyRes.status === 405)) {
+            llmCorsProxyOrigins.delete(urlOrigin);
+          }
+          return proxyRes;
+        } catch (proxyErr) {
+          if (options.signal?.aborted) {
+            throw Object.assign(new Error('任务已取消'), { code: 'ABORT_ERR', name: 'AbortError' });
+          }
+          if (sigHandle.timeoutCtrl?.signal?.aborted) {
+            throw Object.assign(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'ETIMEDOUT', name: 'TimeoutError' });
+          }
+          llmCorsProxyOrigins.delete(urlOrigin);
+          throw proxyErr;
+        }
       }
-      const res = await doFetch(url, fetchOpts);
-      const ab = await res.arrayBuffer();
-      return wrapBufferResponse(res.status, res.headers, new Uint8Array(ab));
-    } catch (err) {
-      if (options.signal?.aborted) {
-        throw Object.assign(new Error('任务已取消'), { code: 'ABORT_ERR', name: 'AbortError' });
-      }
-      if (sigHandle.timeoutCtrl?.signal?.aborted) {
-        throw Object.assign(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'ETIMEDOUT', name: 'TimeoutError' });
-      }
-      if (!isCorsOrNetworkTypeError(err)) {
+
+      try {
+        const fetchOpts = {
+          method,
+          headers: cleanHeaders,
+          signal: sigHandle.signal,
+        };
+        if (options.body !== undefined && options.body !== null && method !== 'GET' && method !== 'HEAD') {
+          fetchOpts.body = (typeof options.body === 'string' || options.body instanceof Uint8Array)
+            ? options.body
+            : JSON.stringify(options.body);
+        }
+        const res = await doFetch(url, fetchOpts);
+        const ab = await res.arrayBuffer();
+        return wrapBufferResponse(res.status, res.headers, new Uint8Array(ab));
+      } catch (err) {
+        if (options.signal?.aborted) {
+          throw Object.assign(new Error('任务已取消'), { code: 'ABORT_ERR', name: 'AbortError' });
+        }
+        if (sigHandle.timeoutCtrl?.signal?.aborted) {
+          throw Object.assign(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'ETIMEDOUT', name: 'TimeoutError' });
+        }
+        if (!isCorsOrNetworkTypeError(err)) {
+          throw err;
+        }
+
+        // CORS TypeError 自动降级至 SillyTavern 原生免跨域代理接口，并记忆已知无 CORS 外部源
+        if (isLlmChatEndpoint) {
+          const proxyRes = await callStChatCompletionsFallback(url, options, sigHandle.signal);
+          if (isExternalOrigin && proxyRes && proxyRes.status !== 404 && proxyRes.status !== 405) {
+            llmCorsProxyOrigins.add(urlOrigin);
+          }
+          return proxyRes;
+        }
+
+        if (isLlmModelsEndpoint) {
+          const proxyRes = await callStModelsFallback(url, options, sigHandle.signal);
+          if (isExternalOrigin && proxyRes && proxyRes.status !== 404 && proxyRes.status !== 405) {
+            llmCorsProxyOrigins.add(urlOrigin);
+          }
+          return proxyRes;
+        }
+
+        if (/\/(?:system_stats|object_info\/(?:CheckpointLoaderSimple|KSampler)|prompt)(?:\?|$)/i.test(parsed.pathname)) {
+          return callStComfyFallback(url, options, sigHandle.signal);
+        }
+
         throw err;
       }
-
-      // CORS TypeError 自动降级至 SillyTavern 原生免跨域代理接口
-      if (
-        method === 'POST'
-        && (
-          /\/chat\/completions(?:\?|$)/i.test(url)
-          || /\/messages(?:\?|$)/i.test(url)
-          || /\/models\/[^/:]+:(?:stream)?generateContent/i.test(url)
-        )
-      ) {
-        return callStChatCompletionsFallback(url, options, sigHandle.signal);
-      }
-
-      if (method === 'GET' && /\/models(?:\?|$)/i.test(url) && !/generativelanguage\.googleapis\.com\/v1beta\/models/i.test(url)) {
-        return callStModelsFallback(url, options, sigHandle.signal);
-      }
-
-      if (/\/(?:system_stats|object_info\/(?:CheckpointLoaderSimple|KSampler)|prompt)(?:\?|$)/i.test(parsed.pathname)) {
-        return callStComfyFallback(url, options, sigHandle.signal);
-      }
-
-      throw err;
     } finally {
       sigHandle.dispose();
     }
@@ -1800,6 +1841,8 @@ export function createLocalBackend({ fetchImpl } = {}) {
     subscribeLocalEvents,
     flushPersistence,
     getServerFilesWritable: () => serverFilesWritable,
+    clearLlmCorsProxyCache: () => llmCorsProxyOrigins.clear(),
+    getLlmCorsProxyOrigins: () => Array.from(llmCorsProxyOrigins),
   };
 }
 
@@ -1826,4 +1869,8 @@ export function subscribeLocalEvents(listener) {
 
 export function resetLocalBackendForTests() {
   defaultBackend = null;
+}
+
+export function resetLlmCorsProxyCacheForTests() {
+  defaultBackend?.clearLlmCorsProxyCache?.();
 }

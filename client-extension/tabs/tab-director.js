@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) v2.0 总控页签 (tabs/tab-director.js)
  * 四步流水线态势 + 快捷开拍 + 核心画风画幅检视 + 引擎高阶参数 + 导演调度 + 试拍沙盒
  */
-import { svgIcon } from '../icons.js?v=2.1.3';
+import { svgIcon } from '../icons.js?v=2.1.4';
 import {
   COMFY_SAMPLERS,
   COMFY_SCHEDULERS,
@@ -13,7 +13,7 @@ import {
   NAI_UC_PRESETS,
   SHOT_PRESETS,
   escapeHtml,
-} from '../shared.js?v=2.1.3';
+} from '../shared.js?v=2.1.4';
 
 const CHARACTER_SCOPE_OPTIONS = [
   { value: 'all', label: '不限（人物与空境皆可）' },

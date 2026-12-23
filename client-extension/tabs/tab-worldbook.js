@@ -3,14 +3,18 @@
  * 书架切换与绑卡 · AI 书写紧凑条 · 浅层级条目检视流 · 玩家入画与本书选项
  * 零 Emoji · 零内联 style · 100% 功能保真
  */
-import { svgIcon } from '../icons.js?v=2.1.4';
+import { svgIcon } from '../icons.js?v=2.1.6';
 import {
   SLOT_REASONING_EFFORT_OPTIONS,
   USER_APPEARANCE_PREFS,
   escapeHtml,
+  isWbCharacterScope,
+  normalizeCharacterScope,
+  normalizeGeneralCharacterScope,
   normalizePlayerFramePref,
   normalizeReasoningEffort,
-} from '../shared.js?v=2.1.4';
+  normalizeWbCharacterScope,
+} from '../shared.js?v=2.1.6';
 
 const LORE_CATEGORIES = [
   { value: 'world', label: '世界背景' },
@@ -44,10 +48,75 @@ const EXPLICIT_MATCH_REASONS = new Set([
   'explicit',
 ]);
 
+const CARD_VERSION_SUFFIX_RE = /(?:[_\-\s]*\(|[_\-\s]+)v?\d+(?:\.\d+)+(?:[-_][a-z0-9]+)?\)?$/i;
+
+function stripCardVersionSuffix(rawName) {
+  const raw = String(rawName == null ? '' : rawName).trim();
+  if (!raw) return '';
+  const withoutExt = raw.replace(/\.(png|json|webp|jpe?g)$/i, '').trim();
+  const stripped = withoutExt.replace(CARD_VERSION_SUFFIX_RE, '').replace(/[_\-\s]+$/g, '').trim();
+  return stripped || withoutExt;
+}
+
+function buildBaseCardKeys(cardSlug, cardName) {
+  const keys = new Set();
+  const slugBase = stripCardVersionSuffix(cardSlug);
+  const nameBase = stripCardVersionSuffix(cardName);
+  for (const val of [slugBase, nameBase]) {
+    if (!val) continue;
+    keys.add(val);
+    const slugified = val
+      .replace(/[\\/:*?"<>|\s\x00-\x1f]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^[_.]+|[_.]+$/g, '');
+    if (slugified) keys.add(slugified);
+  }
+  return keys;
+}
+
+function resolveCardBoundBookRawId(cardWorldbookMap, cardSlug, cardName = '') {
+  const map = cardWorldbookMap && typeof cardWorldbookMap === 'object' ? cardWorldbookMap : {};
+  const cleanSlug = String(cardSlug || '').trim();
+  if (cleanSlug && Object.prototype.hasOwnProperty.call(map, cleanSlug)) {
+    return map[cleanSlug] || '';
+  }
+  const baseKeys = buildBaseCardKeys(cleanSlug, cardName);
+  for (const bk of baseKeys) {
+    if (Object.prototype.hasOwnProperty.call(map, bk)) {
+      return map[bk] || '';
+    }
+  }
+  for (const [k, v] of Object.entries(map)) {
+    const kBase = stripCardVersionSuffix(k);
+    if (kBase && baseKeys.has(kBase)) {
+      return v || '';
+    }
+  }
+  return '';
+}
+
+function isWorldbookBoundToCard(book, cardSlug, cardName, boundBookId, rawBoundId = '') {
+  if (!book || !cardSlug) return false;
+  if (rawBoundId === '__none__') return false;
+  if (boundBookId && boundBookId === book.id) return true;
+  const list = Array.isArray(book.boundCards) ? book.boundCards : [];
+  if (list.includes(cardSlug)) return true;
+  const baseKeys = buildBaseCardKeys(cardSlug, cardName);
+  return list.some((c) => {
+    const cs = String(c || '').trim();
+    if (!cs) return false;
+    if (baseKeys.has(cs)) return true;
+    const csBase = stripCardVersionSuffix(cs);
+    return Boolean(csBase && baseKeys.has(csBase));
+  });
+}
+
 export function createWorldbookTab(uiCtx) {
   const {
     deps = {},
     getState,
+    getPrefs,
+    savePrefs,
     getServerConfig,
     saveServerConfig,
     showToast,
@@ -112,7 +181,9 @@ export function createWorldbookTab(uiCtx) {
   let wbImportBindCurrent = true;
   let wbImportJsonText = '';
   const wbCardExtractSelected = new Set();
-  let wbDirty = false;
+  let wbDraftVersion = 0;
+  let wbSaving = false;
+  let wbSaveMutex = Promise.resolve();
   let wbKnowledgeOpen = false;
   const kbPreviewIds = new Set();
   let kbDraftCustomNotes = null;
@@ -123,6 +194,23 @@ export function createWorldbookTab(uiCtx) {
   let wbWriterLastError = null; // { bookId, message, mode }
   let lastRootEl = null;
   let lastRenderedBookId = '__init__';
+
+  function isWbDirty() {
+    return Boolean(getState()?.wbDirty);
+  }
+
+  function setWbDirty(flag) {
+    const st = getState();
+    if (st && typeof st === 'object') {
+      st.wbDirty = Boolean(flag);
+    }
+  }
+
+  function clearStashedWorldbookDraft(bookId) {
+    const id = String(bookId || '').trim();
+    if (!id) return;
+    getState()?.unsavedWorldbookDrafts?.delete?.(id);
+  }
 
   /* ==========================================================================
    * 数据模板与工具函数
@@ -276,17 +364,91 @@ export function createWorldbookTab(uiCtx) {
     return getDialog?.() || null;
   }
 
+  function computeScopeCharacterStats(curBook, st) {
+    const primaryEntries = Array.isArray(curBook?.entries) ? curBook.entries : [];
+    const primaryTotal = primaryEntries.filter((e) => e?.kind === 'character').length;
+    const primaryEnabled = primaryEntries.filter((e) => e?.kind === 'character' && e.enabled !== false).length;
+    const primaryDisabled = primaryTotal - primaryEnabled;
+    const curId = curBook?.id || '';
+    const globalBooks = Array.isArray(st?.globalWorldbooks) ? st.globalWorldbooks : [];
+    let globalTotal = 0;
+    let globalEnabled = 0;
+    for (const gb of globalBooks) {
+      if (!gb || (curId && gb.id === curId)) continue;
+      const gEntries = Array.isArray(gb.entries) ? gb.entries : [];
+      for (const e of gEntries) {
+        if (e?.kind !== 'character') continue;
+        globalTotal += 1;
+        if (e.enabled !== false) globalEnabled += 1;
+      }
+    }
+    const globalDisabled = globalTotal - globalEnabled;
+    return {
+      primaryTotal,
+      primaryEnabled,
+      primaryDisabled,
+      globalTotal,
+      globalEnabled,
+      globalDisabled,
+      totalChars: primaryTotal + globalTotal,
+      enabledChars: primaryEnabled + globalEnabled,
+      disabledChars: primaryDisabled + globalDisabled,
+    };
+  }
+
+  function buildScopeHintText(scopeVal, statsOrEnabledCnt, totalCntOrDirty, maybeIsDirtyFlag) {
+    const stats = (statsOrEnabledCnt && typeof statsOrEnabledCnt === 'object')
+      ? statsOrEnabledCnt
+      : {
+          enabledChars: Number(statsOrEnabledCnt) || 0,
+          totalChars: Number(totalCntOrDirty) || 0,
+          disabledChars: Math.max(0, (Number(totalCntOrDirty) || 0) - (Number(statsOrEnabledCnt) || 0)),
+          globalEnabled: 0,
+        };
+    const isDirtyFlag = (statsOrEnabledCnt && typeof statsOrEnabledCnt === 'object')
+      ? Boolean(totalCntOrDirty)
+      : Boolean(maybeIsDirtyFlag);
+    const isOn = isWbCharacterScope(scopeVal);
+    let baseText;
+    if (!isOn) {
+      baseText = '未开启时按总控范围出图；取消勾选的角色仍默认禁画';
+    } else if (stats.enabledChars === 0) {
+      if (stats.disabledChars > 0) {
+        baseText = '当前无已勾选角色，出图时将自动回退为仅有人物登场时（注：未勾选角色仍默认禁画，可能跳过对应镜头）';
+      } else {
+        baseText = '当前无已勾选角色，出图时将自动回退为仅有人物登场时';
+      }
+    } else {
+      const globalSuffix = stats.globalEnabled > 0 ? `（含全局附加 ${stats.globalEnabled} 名）` : '';
+      if (scopeVal === 'wb_enabled_focus') {
+        baseText = `当前已勾选 ${stats.enabledChars}/${stats.totalChars} 名主角${globalSuffix}，允许同框配角，未勾选角色禁画`;
+      } else {
+        baseText = `当前仅绘制已勾选的 ${stats.enabledChars}/${stats.totalChars} 名角色${globalSuffix}（纯净立绘）`;
+      }
+    }
+    return isDirtyFlag ? `${baseText}（勾选改动请保存世界书后生效）` : baseText;
+  }
+
   function syncDirtyIndicators(scopeEl) {
     const root = getScopeRoot(scopeEl);
     if (!root) return;
+    const stNow = getState();
+    const isDirtyNow = isWbDirty();
     const badge = root.querySelector('[data-cf-wb-dirty-badge]');
-    if (badge) badge.hidden = !wbDirty;
+    if (badge) badge.hidden = !isDirtyNow;
     const dot = root.querySelector('[data-cf-wb-save-dot]');
-    if (dot) dot.hidden = !wbDirty;
+    if (dot) dot.hidden = !isDirtyNow;
+    const hintEl = root.querySelector('[data-cf-wb-scope-hint]');
+    if (hintEl) {
+      const stats = computeScopeCharacterStats(stNow?.editingWorldbook || null, stNow);
+      const scopeNow = normalizeCharacterScope((getPrefs?.() || {}).characterScope, 'all');
+      hintEl.textContent = buildScopeHintText(scopeNow, stats, isDirtyNow);
+    }
   }
 
   function markDirty(scopeEl) {
-    wbDirty = true;
+    wbDraftVersion += 1;
+    setWbDirty(true);
     syncDirtyIndicators(scopeEl);
   }
 
@@ -316,10 +478,10 @@ export function createWorldbookTab(uiCtx) {
       return { text: '②+③', cls: 'cf-badge--accent' };
     }
     if (ent.injectStep2) {
-      return { text: '②', cls: 'is-ok' };
+      return { text: '②', cls: 'cf-badge--ok' };
     }
     if (ent.injectStep3) {
-      return { text: '③', cls: 'is-ok' };
+      return { text: '③', cls: 'cf-badge--ok' };
     }
     return { text: '未注入', cls: '' };
   }
@@ -386,8 +548,14 @@ export function createWorldbookTab(uiCtx) {
       if (ent.kind === 'character') {
         const nameEl = bodyEl.querySelector('[data-cf-wb-ef="name"]');
         if (nameEl) {
-          ent.name = nameEl.value.trim();
-          ent.title = ent.name || ent.title;
+          const nextName = nameEl.value.trim();
+          if (nextName) {
+            ent.name = nextName;
+            ent.title = nextName;
+            delete ent._pendingEmptyName;
+          } else {
+            ent._pendingEmptyName = true;
+          }
         }
         const aliasEl = bodyEl.querySelector('[data-cf-wb-ef="aliases"]');
         if (aliasEl) ent.aliases = splitCommaList(aliasEl.value);
@@ -447,14 +615,131 @@ export function createWorldbookTab(uiCtx) {
     return book;
   }
 
+  function stripInternalDraftFlags(book) {
+    if (!book || typeof book !== 'object') return book;
+    const copy = JSON.parse(JSON.stringify(book));
+    if (Array.isArray(copy.entries)) {
+      for (const e of copy.entries) {
+        if (e && typeof e === 'object') delete e._pendingEmptyName;
+      }
+    }
+    return copy;
+  }
+
+  function validateWorldbookForSilentSave(book, scopeEl) {
+    if (!book || typeof book !== 'object') return { ok: false, reason: '缺少世界书对象' };
+    const entries = Array.isArray(book.entries) ? book.entries : [];
+    for (const ent of entries) {
+      if (ent && ent.kind === 'character' && (ent._pendingEmptyName || !String(ent.name || '').trim())) {
+        return { ok: false, reason: '存在未填写角色名的角色条目' };
+      }
+    }
+    if (scopeEl && typeof scopeEl.querySelectorAll === 'function') {
+      const nameInputs = scopeEl.querySelectorAll('[data-cf-wb-ef="name"]');
+      for (const inp of nameInputs) {
+        if (!String(inp?.value || '').trim()) {
+          return { ok: false, reason: '存在未填写角色名的角色条目' };
+        }
+      }
+      const rootNode = typeof scopeEl.getRootNode === 'function' ? scopeEl.getRootNode() : null;
+      const activeEl = rootNode?.activeElement || (typeof document !== 'undefined' ? document.activeElement : null);
+      if (activeEl && typeof activeEl.matches === 'function') {
+        const isWbListField = activeEl.matches(
+          '[data-cf-wb-ef="keys"], [data-cf-wb-ef="secondaryKeys"], [data-cf-wb-ef="excludeKeys"], [data-cf-wb-ef="aliases"], [data-cf-wb-ef="targetCharacters"], [data-cf-wb-opt="cardAliases"]',
+        );
+        if (isWbListField && /[,，]\s*$/.test(String(activeEl.value || ''))) {
+          return { ok: false, reason: '触发词或别名正在输入中' };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  function saveWorldbookSerialized(bookToSave, { rootEl = null } = {}) {
+    let myMutex = null;
+    const run = async () => {
+      const st = getState();
+      if (!bookToSave?.id) {
+        if (st && typeof st === 'object' && st.pendingWbSavePromise === myMutex) {
+          st.pendingWbSavePromise = null;
+        }
+        return null;
+      }
+      if (st && typeof st === 'object') {
+        st.wbSaveActiveDepth = (Number(st.wbSaveActiveDepth) || 0) + 1;
+      }
+      wbSaving = true;
+      const startGen = wbDraftVersion;
+      const snapshot = stripInternalDraftFlags(bookToSave);
+      try {
+        const res = await onSaveWorldbook?.(snapshot);
+        if (wbDraftVersion === startGen) {
+          setWbDirty(false);
+          clearStashedWorldbookDraft(bookToSave.id);
+          clearStashedWorldbookDraft(res?.worldbook?.id);
+        }
+        return res;
+      } finally {
+        wbSaving = false;
+        if (st && typeof st === 'object') {
+          st.wbSaveActiveDepth = Math.max(0, (Number(st.wbSaveActiveDepth) || 0) - 1);
+          if (st.pendingWbSavePromise === myMutex) {
+            st.pendingWbSavePromise = null;
+          }
+        }
+        syncDirtyIndicators(rootEl);
+      }
+    };
+    const next = wbSaveMutex.then(run, run);
+    myMutex = next.catch(() => {});
+    wbSaveMutex = myMutex;
+    const st = getState();
+    if (st && typeof st === 'object') {
+      st.pendingWbSavePromise = myMutex;
+    }
+    return next;
+  }
+
+  async function flushWorldbookDraftIfNeeded({ silent = true, scopeEl = null } = {}) {
+    const st = getState();
+    if (st?.writerBusy || wbSaving) {
+      return { ok: true, skipped: true };
+    }
+    const curBook = st?.editingWorldbook;
+    if (!curBook) return { ok: true, skipped: true };
+    readWorldbookEditsFromDom(scopeEl);
+    if (!isWbDirty() || !curBook.id) return { ok: true, skipped: true };
+    if (silent) {
+      const check = validateWorldbookForSilentSave(curBook, scopeEl);
+      if (!check.ok) {
+        return {
+          ok: false,
+          skipped: true,
+          validationFailed: true,
+          error: new Error(check.reason),
+        };
+      }
+    }
+    try {
+      await saveWorldbookSerialized(curBook, { rootEl: scopeEl });
+      uiCtx.syncHeader?.();
+      uiCtx.render?.('director');
+      return { ok: true, saved: true };
+    } catch (err) {
+      const msg = `自动保存世界书失败：${err?.message || err}`;
+      if (!silent) showToast?.(msg, 'err');
+      return { ok: false, error: err };
+    }
+  }
+
+  const initSt = getState();
+  if (initSt && typeof initSt === 'object') {
+    initSt.flushDirtyWorldbook = flushWorldbookDraftIfNeeded;
+  }
+
   async function saveDirtyWorldbookIfNeeded(rootEl) {
-    const curBook = getState().editingWorldbook;
-    if (!curBook) return true;
-    readWorldbookEditsFromDom(rootEl);
-    if (!wbDirty || !curBook.id) return true;
-    await onSaveWorldbook?.(curBook);
-    wbDirty = false;
-    syncDirtyIndicators(rootEl);
+    const res = await flushWorldbookDraftIfNeeded({ silent: false, scopeEl: rootEl });
+    if (res && res.ok === false && res.error) throw res.error;
     return true;
   }
 
@@ -1058,7 +1343,7 @@ export function createWorldbookTab(uiCtx) {
             <span>启用写书视觉转译知识书</span>
           </label>
           <div class="cf-cluster">
-            <span class="cf-badge is-warn" data-cf-wb-kb-dirty-badge ${kbDirty ? '' : 'hidden'}>
+            <span class="cf-badge cf-badge--warn" data-cf-wb-kb-dirty-badge ${kbDirty ? '' : 'hidden'}>
               <span class="cf-dot is-warn" aria-hidden="true"></span><span>未保存</span>
             </span>
             <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-wb-act="kb-reset" ${disAttr}>
@@ -1187,7 +1472,7 @@ export function createWorldbookTab(uiCtx) {
     const cardName = bundle?.cardName || '未打开角色卡';
     const worldbooks = Array.isArray(st.worldbooks) ? st.worldbooks : [];
     const cardWorldbookMap = st.cardWorldbookMap || srv.cardWorldbookMap || {};
-    const rawBoundId = cardSlug ? (cardWorldbookMap[cardSlug] || '') : '';
+    const rawBoundId = cardSlug ? resolveCardBoundBookRawId(cardWorldbookMap, cardSlug, bundle?.cardName || '') : '';
     const boundBookId = rawBoundId && rawBoundId !== '__none__' ? rawBoundId : '';
     const primaryBook = st.activeWorldbook;
     const matchReason = st.activeWorldbookMatchReason || 'none';
@@ -1197,7 +1482,7 @@ export function createWorldbookTab(uiCtx) {
     const curBook = st.editingWorldbook ? ensureWorldbookObjectFields(st.editingWorldbook) : null;
     const curBookId = curBook?.id || '__none__';
     if (lastRenderedBookId !== '__init__' && lastRenderedBookId !== curBookId) {
-      wbDirty = false;
+      setWbDirty(false);
       wbInlineMode = null;
       wbCategoryFilter = 'all';
       confirmDeleteEntryIds.clear();
@@ -1210,10 +1495,7 @@ export function createWorldbookTab(uiCtx) {
       wbWriterFocusHint = '';
     }
     lastRenderedBookId = curBookId;
-    const isViewingBoundToCurrent = Boolean(curBook && cardSlug && (
-      boundBookId === curBook.id
-      || (Array.isArray(curBook.boundCards) && curBook.boundCards.includes(cardSlug))
-    ));
+    const isViewingBoundToCurrent = isWorldbookBoundToCard(curBook, cardSlug, bundle?.cardName || '', boundBookId, rawBoundId);
 
     let bindStatusBadge = '';
     if (boundBookId || EXPLICIT_MATCH_REASONS.has(matchReason)) {
@@ -1232,6 +1514,29 @@ export function createWorldbookTab(uiCtx) {
     const countChar = entries.filter((e) => e?.kind === 'character').length;
     const countConst = entries.filter((e) => e?.triggerMode === 'constant').length;
     const countKw = entries.filter((e) => e?.kind === 'lore' && e?.triggerMode === 'keyword').length;
+    const prefs = getPrefs?.() || {};
+    const curScope = normalizeCharacterScope(prefs.characterScope, 'all');
+    const isWbScopeOn = isWbCharacterScope(curScope);
+    const scopeStats = computeScopeCharacterStats(curBook, st);
+    const dirtyNow = isWbDirty();
+    const scopeHintText = buildScopeHintText(curScope, scopeStats, dirtyNow);
+    const renderWbScopeBarHtml = () => `
+      <div class="cf-wb-scope-bar ${isWbScopeOn ? 'is-active' : ''}" role="region" aria-label="已勾选角色出图联动控制">
+        <div class="cf-wb-scope-ctrl">
+          <label class="cf-switch" for="cf-wb-scope-switch">
+            <input id="cf-wb-scope-switch" type="checkbox" role="switch" aria-checked="${isWbScopeOn}" data-cf-wb-scope-toggle ${isWbScopeOn ? 'checked' : ''} />
+            <span>仅绘制已勾选角色</span>
+          </label>
+          ${isWbScopeOn ? `
+            <div class="cf-seg" role="group" aria-label="已勾选角色同框模式">
+              <button type="button" class="cf-seg-btn" data-cf-wb-scope-mode="wb_enabled_solo" aria-pressed="${curScope === 'wb_enabled_solo'}">纯净立绘</button>
+              <button type="button" class="cf-seg-btn" data-cf-wb-scope-mode="wb_enabled_focus" aria-pressed="${curScope === 'wb_enabled_focus'}">允许同框</button>
+            </div>
+          ` : ''}
+        </div>
+        <span class="cf-wb-scope-hint" data-cf-wb-scope-hint>${escapeHtml(scopeHintText)}</span>
+      </div>
+    `;
     const loreInTriggerScope = entries.filter((e) => {
       if (!e || e.kind !== 'lore') return false;
       if (wbFilterMode === 'constant') return e.triggerMode === 'constant';
@@ -1262,7 +1567,7 @@ export function createWorldbookTab(uiCtx) {
     const normPlayerPref = normalizePlayerFramePref(playerEntry.framePreference);
     const playerActive = playerEntry.enabled !== false && normPlayerPref !== 'hidden';
     const writerBusy = Boolean(st.writerBusy);
-    const busyDisAttr = writerBusy ? 'disabled' : '';
+    const busyDisAttr = (writerBusy || wbSaving) ? 'disabled' : '';
     const kbState = getKnowledgeBookState();
     const kbBadgeText = !kbState.enabled
       ? '已关'
@@ -1285,11 +1590,11 @@ export function createWorldbookTab(uiCtx) {
             <div class="cf-cluster">
               <h2 class="cf-panel-title">${svgIcon('bookOpen', { size: 14 })}<span>${escapeHtml(cardName)}</span></h2>
               ${bindStatusBadge}
-              ${globalCount > 0 ? `<span class="cf-badge is-ok">${svgIcon('globe', { size: 11 })}<span>全局附加 <span class="cf-num">${globalCount}</span></span></span>` : ''}
+              ${globalCount > 0 ? `<span class="cf-badge cf-badge--ok">${svgIcon('globe', { size: 11 })}<span>全局附加 <span class="cf-num">${globalCount}</span></span></span>` : ''}
             </div>
             <div class="cf-panel-actions">
               ${curBook ? `
-                <span class="cf-badge is-warn" data-cf-wb-dirty-badge ${wbDirty ? '' : 'hidden'}>
+                <span class="cf-badge cf-badge--warn" data-cf-wb-dirty-badge ${dirtyNow ? '' : 'hidden'}>
                   <span class="cf-dot is-warn" aria-hidden="true"></span><span>未保存</span>
                 </span>
               ` : ''}
@@ -1303,7 +1608,7 @@ export function createWorldbookTab(uiCtx) {
                 <select id="cf-wb-shelf-select" class="cf-select" data-cf-wb-select ${busyDisAttr}>
                   <option value="__none__" ${curBookId === '__none__' ? 'selected' : ''}>不使用世界书（原卡直出）</option>
                   ${worldbooks.map((b) => {
-                    const isB = cardSlug && (boundBookId === b.id || (Array.isArray(b.boundCards) && b.boundCards.includes(cardSlug)));
+                    const isB = isWorldbookBoundToCard(b, cardSlug, bundle?.cardName || '', boundBookId, rawBoundId);
                     const tags = `${isB ? ' · 当前卡' : ''}${b.isGlobal ? ' · 全局' : ''} (${b.entryCount ?? 0}条)`;
                     return `<option value="${escapeHtml(b.id)}" ${curBookId === b.id ? 'selected' : ''}>${escapeHtml(`${b.name || '未命名'}${tags}`)}</option>`;
                   }).join('')}
@@ -1319,7 +1624,7 @@ export function createWorldbookTab(uiCtx) {
                     ${svgIcon('globe', { size: 12 })}<span>全局附加</span><span class="cf-dot ${curBook.isGlobal ? 'is-ok' : 'is-muted'}" aria-hidden="true"></span>
                   </button>
                   <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-wb-act="save-book" ${busyDisAttr}>
-                    ${svgIcon('save', { size: 12 })}<span>保存世界书</span><span class="cf-dot is-warn" data-cf-wb-save-dot ${wbDirty ? '' : 'hidden'} aria-hidden="true"></span>
+                    ${svgIcon('save', { size: 12 })}<span>保存世界书</span><span class="cf-dot is-warn" data-cf-wb-save-dot ${dirtyNow ? '' : 'hidden'} aria-hidden="true"></span>
                   </button>
                 ` : `
                   <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-wb-act="toggle-new" ${busyDisAttr}>
@@ -1429,9 +1734,12 @@ export function createWorldbookTab(uiCtx) {
             <hr class="cf-divider" />
 
             ${!curBook ? `
+              ${scopeStats.globalTotal > 0 ? renderWbScopeBarHtml() : ''}
               <div class="cf-empty">
                 ${svgIcon('bookOpen', { size: 20 })}
-                <span>当前未挂载绘图世界书，出图时将直接参考角色卡原文。</span>
+                <span>${scopeStats.globalTotal > 0
+                  ? '当前未挂载主绘图世界书，但已开启全局附加世界书（出图将合并全局世界书与角色卡原文）。'
+                  : '当前未挂载绘图世界书，出图时将直接参考角色卡原文。'}</span>
                 <div class="cf-cluster">
                   <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-wb-act="toggle-new" ${busyDisAttr}>
                     ${svgIcon('plus', { size: 12 })}<span>新建空白书</span>
@@ -1486,6 +1794,9 @@ export function createWorldbookTab(uiCtx) {
                 }).join('')}
               </div>
 
+              <!-- 角色出图范围快捷联动控制条（与总控页签实时双向同步） -->
+              ${renderWbScopeBarHtml()}
+
               <!-- 浅层级条目列表 -->
               <div data-cf-wb-entries-wrap>
                 ${renderEntriesListHtml(curBook)}
@@ -1501,7 +1812,7 @@ export function createWorldbookTab(uiCtx) {
               <summary class="cf-collapse-sum">
                 <span class="cf-panel-title">${svgIcon('user', { size: 14 })}<span>玩家入画设定与本书全局选项</span></span>
                 <span class="cf-cluster">
-                  <span class="cf-badge ${playerActive ? 'is-ok' : ''}" data-cf-wb-player-badge>${playerActive ? '入画启用' : '不入画'}</span>
+                  <span class="cf-badge ${playerActive ? 'cf-badge--ok' : ''}" data-cf-wb-player-badge>${playerActive ? '入画启用' : '不入画'}</span>
                   <span class="cf-collapse-chev" aria-hidden="true">${svgIcon('chevronRight', { size: 13 })}</span>
                 </span>
               </summary>
@@ -1593,27 +1904,37 @@ export function createWorldbookTab(uiCtx) {
 
   function wireEntriesContainer(wrapEl, rootEl, listenerOpts) {
     if (!wrapEl) return;
-    const st = getState();
     const srv = getServerConfig();
-    const curBook = st.editingWorldbook;
-    if (!curBook) return;
-    ensureWorldbookObjectFields(curBook);
-    const entryMap = new Map(curBook.entries.map((e) => [String(e.id), e]));
+    const findLiveBookAndEntry = (eid) => {
+      const bookNow = getState().editingWorldbook;
+      if (!bookNow) return { book: null, ent: null };
+      ensureWorldbookObjectFields(bookNow);
+      const ent = bookNow.entries.find((e) => String(e.id) === String(eid)) || null;
+      return { book: bookNow, ent };
+    };
+    if (!getState().editingWorldbook) return;
 
     // 启用/禁用条目勾选
     wrapEl.querySelectorAll('[data-cf-wb-entry-enable]').forEach((chk) => {
       chk.addEventListener('change', () => {
-        if (getState().writerBusy) {
+        if (getState().writerBusy || wbSaving) {
           chk.checked = !chk.checked;
           return;
         }
         const eid = chk.dataset.cfWbEntryEnable;
-        const ent = entryMap.get(eid);
-        if (!ent) return;
+        const { book: curBookNow, ent } = findLiveBookAndEntry(eid);
+        if (!ent || !curBookNow) return;
         ent.enabled = Boolean(chk.checked);
         markDirty(rootEl);
         const cardEl = chk.closest('[data-cf-wb-entry-id]');
         cardEl?.classList.toggle('is-disabled', !ent.enabled);
+        const hintEl = rootEl.querySelector('[data-cf-wb-scope-hint]');
+        if (hintEl && ent.kind === 'character') {
+          const prefsNow = getPrefs?.() || {};
+          const scopeNow = normalizeCharacterScope(prefsNow.characterScope, 'all');
+          const stats = computeScopeCharacterStats(curBookNow, getState());
+          hintEl.textContent = buildScopeHintText(scopeNow, stats, isWbDirty());
+        }
       }, listenerOpts);
     });
 
@@ -1632,17 +1953,18 @@ export function createWorldbookTab(uiCtx) {
     // 分段按钮字段（gender / triggerMode / ratingGate）
     wrapEl.querySelectorAll('[data-cf-wb-ef-seg]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (getState().writerBusy) return;
+        if (getState().writerBusy || wbSaving) return;
         const cardEl = btn.closest('[data-cf-wb-entry-id]');
         const eid = cardEl?.dataset.cfWbEntryId;
-        const ent = entryMap.get(eid);
+        const { ent } = findLiveBookAndEntry(eid);
         if (!ent) return;
         const field = btn.dataset.cfWbEfSeg;
         const val = btn.dataset.val;
         if (ent[field] === val) return;
         readWorldbookEditsFromDom(rootEl);
         ent[field] = val;
-        wbDirty = true;
+        wbDraftVersion += 1;
+        setWbDirty(true);
         requestRender();
       }, listenerOpts);
     });
@@ -1651,11 +1973,11 @@ export function createWorldbookTab(uiCtx) {
     wrapEl.querySelectorAll('[data-cf-wb-ef]').forEach((el) => {
       const cardEl = el.closest('[data-cf-wb-entry-id]');
       const eid = cardEl?.dataset.cfWbEntryId;
-      const ent = entryMap.get(eid);
-      if (!ent) return;
 
       const syncField = () => {
-        if (getState().writerBusy) return;
+        if (getState().writerBusy || wbSaving) return;
+        const { ent } = findLiveBookAndEntry(eid);
+        if (!ent) return;
         markDirty(rootEl);
         const k = el.dataset.cfWbEf;
         if (k === 'aliases' || k === 'keys' || k === 'secondaryKeys' || k === 'excludeKeys' || k === 'targetCharacters') {
@@ -1670,7 +1992,12 @@ export function createWorldbookTab(uiCtx) {
           ent.order = Number.isFinite(n) ? Math.round(n) : 100;
         } else if (k === 'name') {
           ent.name = el.value.trim();
-          ent.title = ent.name || ent.title;
+          if (ent.name) {
+            ent.title = ent.name;
+            delete ent._pendingEmptyName;
+          } else {
+            ent._pendingEmptyName = true;
+          }
           const titleSpan = cardEl?.querySelector('[data-cf-wb-entry-title]');
           if (titleSpan) titleSpan.textContent = ent.name || '未命名角色';
         } else if (k === 'title') {
@@ -1695,15 +2022,16 @@ export function createWorldbookTab(uiCtx) {
     // 词条注入目标复选框
     wrapEl.querySelectorAll('[data-cf-wb-ef-check]').forEach((chk) => {
       chk.addEventListener('change', () => {
-        if (getState().writerBusy) {
+        if (getState().writerBusy || wbSaving) {
           chk.checked = !chk.checked;
           return;
         }
         readWorldbookEditsFromDom(rootEl);
         const eid = chk.closest('[data-cf-wb-entry-id]')?.dataset.cfWbEntryId;
-        const ent = entryMap.get(eid);
+        const { ent } = findLiveBookAndEntry(eid);
         if (!ent) return;
-        wbDirty = true;
+        wbDraftVersion += 1;
+        setWbDirty(true);
         const k = chk.dataset.cfWbEfCheck;
         ent[k] = Boolean(chk.checked);
         requestRender();
@@ -1713,11 +2041,11 @@ export function createWorldbookTab(uiCtx) {
     // 角色衣着行字段
     wrapEl.querySelectorAll('[data-cf-wb-of]').forEach((el) => {
       const syncOutfit = () => {
-        if (getState().writerBusy) return;
+        if (getState().writerBusy || wbSaving) return;
         markDirty(rootEl);
         const cardEl = el.closest('[data-cf-wb-entry-id]');
         const rowEl = el.closest('[data-cf-wb-outfit-row]');
-        const ent = entryMap.get(cardEl?.dataset.cfWbEntryId);
+        const { ent } = findLiveBookAndEntry(cardEl?.dataset.cfWbEntryId);
         const oIdx = Number(rowEl?.dataset.cfWbOutfitRow);
         if (!ent || !Array.isArray(ent.baseOutfits) || !ent.baseOutfits[oIdx]) return;
         ent.baseOutfits[oIdx][el.dataset.cfWbOf] = el.value;
@@ -1729,27 +2057,33 @@ export function createWorldbookTab(uiCtx) {
     // 条目动作按钮（锁定 / 刷新单角色 / 增删衣着 / 复制 / 行内确认删除）
     wrapEl.querySelectorAll('[data-cf-wb-entry-act]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        if (getState().writerBusy) return;
+        if (getState().writerBusy || wbSaving) return;
         readWorldbookEditsFromDom(rootEl);
         const eid = btn.dataset.eid;
         const act = btn.dataset.cfWbEntryAct;
-        const idx = curBook.entries.findIndex((e) => String(e.id) === eid);
+        const curBook = getState().editingWorldbook;
+        if (!curBook) return;
+        ensureWorldbookObjectFields(curBook);
+        const idx = curBook.entries.findIndex((e) => String(e.id) === String(eid));
         const ent = idx >= 0 ? curBook.entries[idx] : null;
         if (!ent) return;
 
         if (act === 'toggle-lock') {
           ent.locked = !ent.locked;
-          wbDirty = true;
+          wbDraftVersion += 1;
+          setWbDirty(true);
           requestRender();
         } else if (act === 'add-outfit') {
           if (!Array.isArray(ent.baseOutfits)) ent.baseOutfits = [];
           ent.baseOutfits.push({ label: '新场合', sceneHint: '新场合', tagsEn: '', rating: 'S' });
-          wbDirty = true;
+          wbDraftVersion += 1;
+          setWbDirty(true);
           requestRender();
         } else if (act === 'del-outfit') {
           const oIdx = Number(btn.dataset.oidx);
           ent.baseOutfits?.splice(oIdx, 1);
-          wbDirty = true;
+          wbDraftVersion += 1;
+          setWbDirty(true);
           requestRender();
         } else if (act === 'ask-del-entry') {
           confirmDeleteEntryIds.add(eid);
@@ -1761,7 +2095,8 @@ export function createWorldbookTab(uiCtx) {
           curBook.entries.splice(idx, 1);
           expandedEntryIds.delete(eid);
           confirmDeleteEntryIds.delete(eid);
-          wbDirty = true;
+          wbDraftVersion += 1;
+          setWbDirty(true);
           requestRender();
         } else if (act === 'duplicate-entry') {
           const copy = JSON.parse(JSON.stringify(ent));
@@ -1770,7 +2105,8 @@ export function createWorldbookTab(uiCtx) {
           if (copy.kind === 'character') copy.name = copy.title;
           curBook.entries.splice(idx + 1, 0, copy);
           expandedEntryIds.add(copy.id);
-          wbDirty = true;
+          wbDraftVersion += 1;
+          setWbDirty(true);
           requestRender();
         } else if (act === 'refresh-char') {
           if (ent.locked) {
@@ -1783,9 +2119,8 @@ export function createWorldbookTab(uiCtx) {
           wbWriterLastError = null;
           requestRender();
           try {
-            if (wbDirty && curBook.id) {
-              await onSaveWorldbook?.(curBook);
-              wbDirty = false;
+            if (isWbDirty() && curBook.id) {
+              await saveWorldbookSerialized(curBook, { rootEl });
             }
             if (kbDirty) {
               await persistKnowledgeConfig(buildKnowledgeSavePayload());
@@ -1806,7 +2141,9 @@ export function createWorldbookTab(uiCtx) {
               ...(writerEffortVal ? { reasoningEffort: writerEffortVal } : {}),
               signal: wbWriterAbortCtrl.signal,
             });
-            wbDirty = false;
+            setWbDirty(false);
+            clearStashedWorldbookDraft(curBook.id);
+            clearStashedWorldbookDraft(res?.worldbook?.id);
             showToast?.(`已刷新角色「${ent.name || ent.title || ''}」（更新 ${res?.updatedCount ?? 1} 条）`, 'ok');
           } catch (err) {
             if (err.name !== 'AbortError') {
@@ -1846,10 +2183,9 @@ export function createWorldbookTab(uiCtx) {
     requestRender();
 
     try {
-      if (wbDirty && curBook?.id) {
+      if (isWbDirty() && curBook?.id) {
         readWorldbookEditsFromDom(rootEl);
-        await onSaveWorldbook?.(curBook);
-        wbDirty = false;
+        await saveWorldbookSerialized(curBook, { rootEl });
       }
       if (kbDirty) {
         const notesInp = rootEl?.querySelector('[data-cf-wb-kb-notes]');
@@ -1871,7 +2207,9 @@ export function createWorldbookTab(uiCtx) {
         ...(writerEffortVal ? { reasoningEffort: writerEffortVal } : {}),
         signal: wbWriterAbortCtrl.signal,
       });
-      wbDirty = false;
+      setWbDirty(false);
+      clearStashedWorldbookDraft(curBook?.id);
+      clearStashedWorldbookDraft(res?.worldbook?.id);
       wbWriterLastError = null;
       const addedCount = Number(res?.addedCount ?? 0);
       const updatedCount = Number(res?.updatedCount ?? 0);
@@ -1934,22 +2272,24 @@ export function createWorldbookTab(uiCtx) {
     rootEl.querySelector('[data-cf-wb-select]')?.addEventListener('change', async (e) => {
       const st = getState();
       const prevBookId = st.editingWorldbook?.id || '__none__';
-      if (st.writerBusy) {
+      if (st.writerBusy || wbSaving) {
         e.target.value = prevBookId;
-        showToast?.('AI 正在书写世界书期间不可切换书本', 'warn');
+        showToast?.(st.writerBusy ? 'AI 正在书写世界书期间不可切换书本' : '正在保存世界书，请稍候', 'warn');
         return;
       }
       const val = e.target.value;
       const bundle = st.currentCardBundle;
       const cardSlug = bundle?.cardSlug || '';
       const cardName = bundle?.cardName || '';
-      const rawBoundId = cardSlug ? (st.cardWorldbookMap?.[cardSlug] || srv.cardWorldbookMap?.[cardSlug] || '') : '';
+      const map = st.cardWorldbookMap || srv.cardWorldbookMap || {};
+      const rawBoundId = cardSlug ? resolveCardBoundBookRawId(map, cardSlug, cardName) : '';
       const boundBookId = rawBoundId && rawBoundId !== '__none__' ? rawBoundId : '';
       try {
         await saveDirtyWorldbookIfNeeded(rootEl);
         if (val === '__none__') {
-          if (boundBookId && cardSlug) {
-            await onBindWorldbook?.({ cardSlug, cardName, bookId: boundBookId, action: 'unbind' });
+          const activeIdToUnbind = boundBookId || st.activeWorldbook?.id || '';
+          if (cardSlug && (activeIdToUnbind || rawBoundId !== '__none__')) {
+            await onBindWorldbook?.({ cardSlug, cardName, bookId: activeIdToUnbind, action: 'unbind' });
             showToast?.('已解除绑定，切换为原卡直出', 'ok');
           }
           await onSelectWorldbook?.('__none__');
@@ -1958,7 +2298,8 @@ export function createWorldbookTab(uiCtx) {
         }
         wbInlineMode = null;
         wbNewBookDup = null;
-        wbDirty = false;
+        setWbDirty(false);
+        if (val && val !== '__none__') clearStashedWorldbookDraft(val);
         wbWriterLastReport = null;
         wbWriterFocusHint = '';
         confirmDeleteEntryIds.clear();
@@ -2028,6 +2369,57 @@ export function createWorldbookTab(uiCtx) {
         }
         wbCategoryFilter = cat;
         requestRender();
+      }, listenerOpts);
+    });
+
+    // 3b. 世界书页签「仅绘制已勾选角色」双端联动控制条
+    rootEl.querySelector('[data-cf-wb-scope-toggle]')?.addEventListener('change', async (e) => {
+      if (getState()?.writerBusy || wbSaving) {
+        e.target.checked = !e.target.checked;
+        return;
+      }
+      readWorldbookEditsFromDom(rootEl);
+      const prefs = getPrefs?.();
+      if (!prefs) return;
+      const checked = Boolean(e.target.checked);
+      const cur = normalizeCharacterScope(prefs.characterScope, 'all');
+      if (checked) {
+        if (!isWbCharacterScope(cur)) {
+          prefs.prevGeneralCharacterScope = normalizeGeneralCharacterScope(cur, 'all');
+        }
+        prefs.characterScope = normalizeWbCharacterScope(prefs.prevWbCharacterScope, 'wb_enabled_solo');
+      } else {
+        if (isWbCharacterScope(cur)) {
+          prefs.prevWbCharacterScope = normalizeWbCharacterScope(cur, 'wb_enabled_solo');
+        }
+        prefs.characterScope = normalizeGeneralCharacterScope(prefs.prevGeneralCharacterScope, 'all');
+      }
+      savePrefs?.();
+      if (isWbDirty() && getState()?.editingWorldbook?.id) {
+        await flushWorldbookDraftIfNeeded({ silent: true, scopeEl: rootEl });
+      }
+      requestRender();
+    }, listenerOpts);
+
+    rootEl.querySelectorAll('[data-cf-wb-scope-mode]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (getState()?.writerBusy || wbSaving) return;
+        readWorldbookEditsFromDom(rootEl);
+        const prefs = getPrefs?.();
+        if (!prefs) return;
+        const nextMode = btn.dataset.cfWbScopeMode === 'wb_enabled_focus' ? 'wb_enabled_focus' : 'wb_enabled_solo';
+        const cur = normalizeCharacterScope(prefs.characterScope, 'all');
+        if (!isWbCharacterScope(cur)) {
+          prefs.prevGeneralCharacterScope = normalizeGeneralCharacterScope(cur, 'all');
+        }
+        const changed = cur !== nextMode;
+        prefs.characterScope = nextMode;
+        prefs.prevWbCharacterScope = nextMode;
+        savePrefs?.();
+        if (isWbDirty() && getState()?.editingWorldbook?.id) {
+          await flushWorldbookDraftIfNeeded({ silent: true, scopeEl: rootEl });
+        }
+        if (changed || !isWbDirty()) requestRender();
       }, listenerOpts);
     });
 
@@ -2224,7 +2616,7 @@ export function createWorldbookTab(uiCtx) {
           const pref = normalizePlayerFramePref(book.playerEntry.framePreference);
           const active = book.playerEntry.enabled !== false && pref !== 'hidden';
           badgeEl.textContent = active ? '入画启用' : '不入画';
-          badgeEl.classList.toggle('is-ok', active);
+          badgeEl.classList.toggle('cf-badge--ok', active);
         }
       };
       if (el.tagName === 'INPUT' && el.type !== 'checkbox') {
@@ -2253,11 +2645,16 @@ export function createWorldbookTab(uiCtx) {
           showToast?.('AI 正在书写世界书，编辑已暂时锁定（可点击中止）', 'warn');
           return;
         }
+        if (wbSaving && !WRITER_BUSY_ALLOWED_ACTS.has(act)) {
+          showToast?.('正在保存世界书，请稍候', 'warn');
+          return;
+        }
         const curBook = st.editingWorldbook;
         const bundle = st.currentCardBundle;
         const cardSlug = bundle?.cardSlug || '';
         const cardName = bundle?.cardName || '';
-        const rawBoundId = cardSlug ? (st.cardWorldbookMap?.[cardSlug] || srv.cardWorldbookMap?.[cardSlug] || '') : '';
+        const map = st.cardWorldbookMap || srv.cardWorldbookMap || {};
+        const rawBoundId = cardSlug ? resolveCardBoundBookRawId(map, cardSlug, cardName) : '';
         const boundBookId = rawBoundId && rawBoundId !== '__none__' ? rawBoundId : '';
 
         if (act === 'toggle-knowledge') {
@@ -2339,7 +2736,8 @@ export function createWorldbookTab(uiCtx) {
             await onSelectWorldbook?.(targetBookId);
             wbInlineMode = null;
             wbNewBookDup = null;
-            wbDirty = false;
+            setWbDirty(false);
+            clearStashedWorldbookDraft(targetBookId);
             wbWriterLastReport = null;
             wbWriterFocusHint = '';
             confirmDeleteEntryIds.clear();
@@ -2368,15 +2766,17 @@ export function createWorldbookTab(uiCtx) {
           try {
             await saveDirtyWorldbookIfNeeded(rootEl);
             const tpl = createEmptyWorldbookTemplate(name, bundle, (wbNewBookBind && cardSlug) ? cardSlug : '');
-            await onCreateWorldbook?.({
+            const createdRes = await onCreateWorldbook?.({
               name,
               boundCards: (wbNewBookBind && cardSlug) ? [cardSlug] : [],
               isGlobal: false,
               worldbook: tpl,
             });
+            const newId = createdRes?.worldbook?.id || createdRes?.id || getState()?.editingWorldbook?.id || '';
             wbInlineMode = null;
             wbNewBookDup = null;
-            wbDirty = false;
+            setWbDirty(false);
+            if (newId) clearStashedWorldbookDraft(newId);
             wbWriterLastReport = null;
             wbWriterFocusHint = '';
             expandedEntryIds.clear();
@@ -2403,9 +2803,9 @@ export function createWorldbookTab(uiCtx) {
           try {
             readWorldbookEditsFromDom(rootEl);
             curBook.name = nextName;
-            await onSaveWorldbook?.(curBook);
+            await saveWorldbookSerialized(curBook, { rootEl });
             wbInlineMode = null;
-            wbDirty = false;
+            setWbDirty(false);
             showToast?.(`已重命名为「${nextName}」`, 'ok');
             syncHeader?.();
             requestRender();
@@ -2438,7 +2838,8 @@ export function createWorldbookTab(uiCtx) {
             });
             wbInlineMode = null;
             wbImportJsonText = '';
-            wbDirty = false;
+            setWbDirty(false);
+            clearStashedWorldbookDraft(res?.worldbook?.id);
             showToast?.(`已导入 ${res?.importedCount ?? 0} 条词条（识别格式：${res?.sourceType || res?.formatDetected || 'JSON'}）`, 'ok');
             syncHeader?.();
             requestRender();
@@ -2480,7 +2881,8 @@ export function createWorldbookTab(uiCtx) {
             });
             wbInlineMode = null;
             wbCardExtractSelected.clear();
-            wbDirty = false;
+            setWbDirty(false);
+            clearStashedWorldbookDraft(res?.worldbook?.id);
             showToast?.(`已提取并转入 ${res?.importedCount ?? picked.length} 条词条`, 'ok');
             syncHeader?.();
             requestRender();
@@ -2497,8 +2899,20 @@ export function createWorldbookTab(uiCtx) {
           if (!curBook) return;
           try {
             readWorldbookEditsFromDom(rootEl);
-            await onSaveWorldbook?.(curBook);
-            wbDirty = false;
+            const hasEmptyCharName = Array.isArray(curBook.entries) && curBook.entries.some(
+              (ent) => ent && ent.kind === 'character' && (ent._pendingEmptyName || !String(ent.name || '').trim()),
+            );
+            if (hasEmptyCharName) {
+              showToast?.('存在未填写角色名的角色条目，请补充后再保存', 'err');
+              return;
+            }
+            if (curBook.id) {
+              await saveWorldbookSerialized(curBook, { rootEl });
+            } else {
+              const res = await onSaveWorldbook?.(stripInternalDraftFlags(curBook));
+              setWbDirty(false);
+              clearStashedWorldbookDraft(res?.worldbook?.id);
+            }
             showToast?.(`已保存世界书「${curBook.name}」`, 'ok');
             announce?.('世界书已保存');
             syncHeader?.();
@@ -2514,9 +2928,11 @@ export function createWorldbookTab(uiCtx) {
           if (!curBook) return;
           try {
             const name = curBook.name;
-            await onDeleteWorldbook?.(curBook.id);
+            const delId = curBook.id;
+            await onDeleteWorldbook?.(delId);
             wbInlineMode = null;
-            wbDirty = false;
+            setWbDirty(false);
+            clearStashedWorldbookDraft(delId);
             wbWriterLastReport = null;
             wbWriterFocusHint = '';
             expandedEntryIds.clear();
@@ -2529,8 +2945,7 @@ export function createWorldbookTab(uiCtx) {
           }
         } else if (act === 'toggle-bind') {
           if (!curBook || !cardSlug) return;
-          const isBound = boundBookId === curBook.id
-            || (Array.isArray(curBook.boundCards) && curBook.boundCards.includes(cardSlug));
+          const isBound = isWorldbookBoundToCard(curBook, cardSlug, cardName, boundBookId, rawBoundId);
           try {
             await saveDirtyWorldbookIfNeeded(rootEl);
             await onBindWorldbook?.({
@@ -2570,7 +2985,8 @@ export function createWorldbookTab(uiCtx) {
           const entry = createBlankCharacterEntry(charCount);
           curBook.entries.unshift(entry);
           expandedEntryIds.add(entry.id);
-          wbDirty = true;
+          wbDraftVersion += 1;
+          setWbDirty(true);
           requestRender();
         } else if (act === 'add-lore-entry') {
           if (!curBook) return;
@@ -2580,7 +2996,8 @@ export function createWorldbookTab(uiCtx) {
           const entry = createBlankLoreEntry(loreCount);
           curBook.entries.push(entry);
           expandedEntryIds.add(entry.id);
-          wbDirty = true;
+          wbDraftVersion += 1;
+          setWbDirty(true);
           requestRender();
         } else if (act === 'writer-full' || act === 'writer-inc') {
           const mode = act === 'writer-full' ? 'full_skeleton' : 'incremental_chars';
@@ -2603,7 +3020,22 @@ export function createWorldbookTab(uiCtx) {
     const scopeEl = getScopeRoot();
     const notesInp = scopeEl?.querySelector('[data-cf-wb-kb-notes]');
     if (notesInp) kbDraftCustomNotes = notesInp.value;
-    readWorldbookEditsFromDom();
+    readWorldbookEditsFromDom(scopeEl);
+    const st = getState();
+    if (isWbDirty() && st?.editingWorldbook?.id) {
+      const flushPromise = flushWorldbookDraftIfNeeded({ silent: true, scopeEl });
+      if (st && typeof st === 'object') {
+        const wrappedPending = Promise.resolve(st.pendingWbSavePromise)
+          .then(() => flushPromise)
+          .catch(() => {});
+        st.pendingWbSavePromise = wrappedPending;
+        wrappedPending.finally(() => {
+          if (st.pendingWbSavePromise === wrappedPending) {
+            st.pendingWbSavePromise = null;
+          }
+        });
+      }
+    }
   }
 
   return {

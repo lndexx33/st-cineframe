@@ -1,5 +1,5 @@
 /**
- * 绘幕 (CineFrame) v2.1.4 纯前端本地运行时网关
+ * 绘幕 (CineFrame) v2.1.6 纯前端本地运行时网关
  *
  * 职责：
  * - 无服务端插件时在浏览器侧提供与 server-plugin/index.js 100% 对齐的 26+ API 路由与内存事件总线
@@ -8,7 +8,7 @@
  * - NAI / ComfyUI / LLM 首选浏览器直连，遇 CORS TypeError 自动降级走 ST 原生代理端点
  */
 
-import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.4';
+import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.6';
 
 const IDB_NAME = 'cineframe_standalone_v1';
 const IDB_STORE = 'files';
@@ -31,6 +31,7 @@ const STATIC_ASSETS = [
 const STANDALONE_PLUGIN_INFO = {
   id: 'cineframe',
   name: '绘幕 (CineFrame)',
+  version: '2.1.6',
   description: 'SillyTavern 免后端纯前端四步视觉导演与 NAI/ComfyUI 同源生图扩展',
   mode: 'standalone',
 };
@@ -103,10 +104,10 @@ function isCorsOrNetworkTypeError(err) {
   if (err.name === 'AbortError' || err.name === 'TimeoutError' || err.code === 'ABORT_ERR' || err.code === 'TIMEOUT') {
     return false;
   }
-  if (err instanceof TypeError || err.name === 'TypeError') {
+  const msg = String(err.message || '');
+  if ((err instanceof TypeError || err.name === 'TypeError') && (!msg || /failed to fetch|fetch failed|load failed|network|cors|cross-origin|connection/i.test(msg))) {
     return true;
   }
-  const msg = String(err.message || '');
   return /failed to fetch|load failed|networkerror|cors|cross-origin/i.test(msg);
 }
 
@@ -302,6 +303,50 @@ export function createLocalBackend({ fetchImpl } = {}) {
     return fn(url, options);
   }
 
+  async function fetchWithTimeout(url, fetchOpts = {}, timeoutMs = 8000, extSignal = null) {
+    const sigHandle = combineSignals(extSignal || fetchOpts.signal || null, timeoutMs);
+    try {
+      return await doFetch(url, { ...fetchOpts, signal: sigHandle.signal });
+    } finally {
+      sigHandle.dispose();
+    }
+  }
+
+  function parseStSseResponse(rawSse) {
+    const lines = String(rawSse || '').split(/\r?\n/);
+    const textChunks = [];
+    const reasoningChunks = [];
+    let rawFinish = '';
+    let usage = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      const obj = parseJsonSafe(payload);
+      if (!obj || typeof obj !== 'object') continue;
+      if (obj.usage || obj.usageMetadata) usage = obj.usage || obj.usageMetadata;
+      const delta = obj?.choices?.[0]?.delta;
+      if (typeof delta?.content === 'string') textChunks.push(delta.content);
+      else if (typeof obj?.choices?.[0]?.message?.content === 'string') textChunks.push(obj.choices[0].message.content);
+      else if (obj?.type === 'content_block_delta' && obj.delta?.text) textChunks.push(obj.delta.text);
+      else if (Array.isArray(obj?.candidates?.[0]?.content?.parts)) {
+        textChunks.push(obj.candidates[0].content.parts.map((p) => p?.text || '').join(''));
+      }
+      if (typeof delta?.reasoning_content === 'string') reasoningChunks.push(delta.reasoning_content);
+      else if (typeof delta?.reasoning === 'string') reasoningChunks.push(delta.reasoning);
+      else if (obj?.type === 'content_block_delta' && obj.delta?.thinking) reasoningChunks.push(obj.delta.thinking);
+      const fr = obj?.choices?.[0]?.finish_reason || obj?.stop_reason || obj?.delta?.stop_reason || obj?.candidates?.[0]?.finishReason || '';
+      if (fr) rawFinish = String(fr);
+    }
+    return {
+      text: textChunks.join(''),
+      reasoningContent: reasoningChunks.join(''),
+      rawFinish,
+      usage,
+    };
+  }
+
   function extractBearerOrKey(headers, name) {
     for (const [k, v] of Object.entries(headers || {})) {
       if (k.toLowerCase() === name.toLowerCase()) return String(v || '');
@@ -376,7 +421,11 @@ export function createLocalBackend({ fetchImpl } = {}) {
     let messages = Array.isArray(bodyObj.messages) ? bodyObj.messages : [];
     let temperature = bodyObj.temperature;
     let maxTokens = bodyObj.max_tokens;
-    const reasoningEffort = bodyObj.reasoning_effort;
+    let reasoningEffort = bodyObj.reasoning_effort;
+    const anthThinking = bodyObj.thinking && typeof bodyObj.thinking === 'object' ? bodyObj.thinking : null;
+    const gemThinkingCfg = bodyObj.generationConfig?.thinkingConfig && typeof bodyObj.generationConfig.thinkingConfig === 'object'
+      ? bodyObj.generationConfig.thinkingConfig
+      : null;
 
     if (/\/messages(?:\?|$)/i.test(url)) {
       protocol = 'anthropic';
@@ -403,6 +452,10 @@ export function createLocalBackend({ fetchImpl } = {}) {
         }
       }
       messages = reconstructed;
+      if (!reasoningEffort && anthThinking?.type === 'enabled') {
+        const bt = Number(anthThinking.budget_tokens) || 0;
+        reasoningEffort = bt > 4096 ? 'high' : (bt > 1024 ? 'medium' : 'low');
+      }
     } else if (/\/models\/([^/:]+):(?:stream)?generateContent/i.test(url)) {
       protocol = 'gemini_native';
       source = 'makersuite';
@@ -428,6 +481,15 @@ export function createLocalBackend({ fetchImpl } = {}) {
       messages = reconstructed;
       temperature = bodyObj.generationConfig?.temperature;
       maxTokens = bodyObj.generationConfig?.maxOutputTokens;
+      if (!reasoningEffort && gemThinkingCfg) {
+        if (gemThinkingCfg.thinkingLevel) {
+          const lv = String(gemThinkingCfg.thinkingLevel).toLowerCase();
+          reasoningEffort = (lv === 'minimal' || lv === 'none') ? 'none' : lv;
+        } else if (gemThinkingCfg.thinkingBudget !== undefined) {
+          const gb = Number(gemThinkingCfg.thinkingBudget) || 0;
+          reasoningEffort = gb <= 128 ? 'none' : (gb <= 1024 ? 'low' : (gb <= 4096 ? 'medium' : 'high'));
+        }
+      }
     } else {
       protocol = 'openai';
       source = 'custom';
@@ -436,6 +498,8 @@ export function createLocalBackend({ fetchImpl } = {}) {
       reverseProxy = url.replace(/\/chat\/completions(?:\?.*)?$/i, '').replace(/\/+$/, '');
     }
 
+    const wantStream = Boolean(bodyObj.stream);
+    const hasOwnSystemMsg = messages.some((m) => m && m.role === 'system');
     let stPayload;
     if (protocol === 'openai') {
       const forwardedHeaders = buildForwardedHeaders(reqHeaders, proxyPassword);
@@ -461,8 +525,8 @@ export function createLocalBackend({ fetchImpl } = {}) {
         ...(bodyObj.logit_bias !== undefined ? { logit_bias: bodyObj.logit_bias } : {}),
         ...(bodyObj.seed !== undefined ? { seed: bodyObj.seed } : {}),
         ...(bodyObj.n !== undefined ? { n: bodyObj.n } : {}),
-        stream: false,
-        use_sysprompt: true,
+        stream: wantStream,
+        use_sysprompt: !hasOwnSystemMsg,
         ...(Object.keys(forwardedHeaders).length > 0 ? { custom_include_headers: JSON.stringify(forwardedHeaders) } : {}),
         ...(Object.keys(extraBody).length > 0 ? { custom_include_body: JSON.stringify(extraBody) } : {}),
       };
@@ -475,9 +539,11 @@ export function createLocalBackend({ fetchImpl } = {}) {
         messages,
         ...(temperature !== undefined ? { temperature } : {}),
         ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
-        stream: false,
-        use_sysprompt: true,
+        stream: wantStream,
+        use_sysprompt: !hasOwnSystemMsg,
         ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        ...(anthThinking ? { thinking: anthThinking } : {}),
+        ...(gemThinkingCfg ? { thinkingConfig: gemThinkingCfg } : {}),
       };
     }
 
@@ -488,21 +554,33 @@ export function createLocalBackend({ fetchImpl } = {}) {
       body: JSON.stringify(stPayload),
       signal,
     });
-    const rawText = await stRes.text().catch(() => '');
-    const stData = parseJsonSafe(rawText);
+    const rawText = await stRes.text().catch((readErr) => {
+      if (signal?.aborted || readErr?.name === 'AbortError' || readErr?.code === 'ABORT_ERR') {
+        throw Object.assign(new Error('任务已取消'), { name: 'AbortError', code: 'ABORT_ERR' });
+      }
+      return '';
+    });
+    if (signal?.aborted) {
+      throw Object.assign(new Error('任务已取消'), { name: 'AbortError', code: 'ABORT_ERR' });
+    }
+    const stCt = String(stRes.headers?.get?.('content-type') || '').toLowerCase();
+    const isSsePayload = stRes.ok && (stCt.includes('text/event-stream') || rawText.trimStart().startsWith('data:'));
+    const stData = isSsePayload ? null : parseJsonSafe(rawText);
 
-    if (!stRes.ok || stData?.error) {
+    if (!stRes.ok || stData?.error || (!isSsePayload && (!stData || typeof stData !== 'object'))) {
       const errMsg = stData?.error?.message
         || (typeof stData?.error === 'string' ? stData.error : '')
         || stData?.message
-        || rawText
+        || (stRes.ok && !stData ? `SillyTavern 代理返回非 JSON 响应: ${rawText.slice(0, 200)}` : rawText)
         || stRes.statusText
         || 'SillyTavern 代理聊天请求失败';
       const errStatus = !stRes.ok
         ? stRes.status
-        : (Number(stData?.error?.status || stData?.error?.code) >= 400
-          ? Number(stData.error.status || stData.error.code)
-          : 400);
+        : (!stData
+          ? 502
+          : (Number(stData?.error?.status || stData?.error?.code) >= 400
+            ? Number(stData.error.status || stData.error.code)
+            : 400));
       return wrapBufferResponse(
         errStatus,
         { 'content-type': 'application/json' },
@@ -510,21 +588,61 @@ export function createLocalBackend({ fetchImpl } = {}) {
       );
     }
 
-    const text = stData?.choices?.[0]?.message?.content
-      ?? (Array.isArray(stData?.content) ? stData.content.map((b) => b?.text || '').join('') : (typeof stData?.content === 'string' ? stData.content : ''))
-      ?? stData?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('')
-      ?? stData?.reply
-      ?? '';
+    const sseParsed = isSsePayload ? parseStSseResponse(rawText) : null;
+    const rawChoiceContent = stData?.choices?.[0]?.message?.content;
+    const text = isSsePayload
+      ? sseParsed.text
+      : (typeof rawChoiceContent === 'string'
+        ? rawChoiceContent
+        : (Array.isArray(rawChoiceContent)
+          ? rawChoiceContent.map((p) => (typeof p === 'string' ? p : (p?.text || ''))).join('')
+          : (Array.isArray(stData?.content)
+            ? stData.content.map((b) => b?.text || '').join('')
+            : (typeof stData?.content === 'string'
+              ? stData.content
+              : (stData?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('') ?? stData?.reply ?? '')))));
+
+    const rawFinish = isSsePayload
+      ? sseParsed.rawFinish
+      : (stData?.choices?.[0]?.finish_reason || stData?.stop_reason || stData?.candidates?.[0]?.finishReason || '');
+    const isLenTrunc = rawFinish === 'length' || rawFinish === 'max_tokens' || rawFinish === 'MAX_TOKENS';
+    const anthStopReason = isLenTrunc ? 'max_tokens' : ((!rawFinish || rawFinish === 'stop') ? 'end_turn' : rawFinish);
+    const gemFinishReason = isLenTrunc ? 'MAX_TOKENS' : (rawFinish ? String(rawFinish).toUpperCase() : 'STOP');
+    const openaiFinishReason = isLenTrunc ? 'length' : (rawFinish || 'stop');
+    const reasoningContent = isSsePayload
+      ? sseParsed.reasoningContent
+      : (stData?.choices?.[0]?.message?.reasoning_content || stData?.choices?.[0]?.message?.reasoning || '');
+    const resolvedUsage = isSsePayload ? sseParsed.usage : (stData?.usage || null);
 
     let wrapped;
     if (protocol === 'anthropic') {
-      wrapped = { content: [{ type: 'text', text: String(text) }], stop_reason: 'end_turn', usage: stData?.usage || null };
+      const contentBlocks = [];
+      if (reasoningContent) contentBlocks.push({ type: 'thinking', thinking: String(reasoningContent) });
+      else if (Array.isArray(stData?.content)) {
+        for (const b of stData.content) {
+          if (b && b.type === 'thinking') contentBlocks.push(b);
+        }
+      }
+      if (String(text)) contentBlocks.push({ type: 'text', text: String(text) });
+      wrapped = { content: contentBlocks, stop_reason: anthStopReason, usage: resolvedUsage };
     } else if (protocol === 'gemini_native') {
-      wrapped = { candidates: [{ content: { parts: [{ text: String(text) }] } }], usageMetadata: stData?.usage || null };
+      wrapped = {
+        candidates: [{ content: { parts: [{ text: String(text) }] }, finishReason: gemFinishReason }],
+        usageMetadata: resolvedUsage || stData?.usageMetadata || null,
+      };
     } else {
-      wrapped = (stData && Array.isArray(stData.choices))
+      wrapped = (!isSsePayload && stData && Array.isArray(stData.choices))
         ? stData
-        : { choices: [{ message: { content: String(text) }, finish_reason: 'stop' }], usage: stData?.usage || null };
+        : {
+          choices: [{
+            message: {
+              content: String(text),
+              ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+            },
+            finish_reason: openaiFinishReason,
+          }],
+          usage: resolvedUsage,
+        };
     }
     return wrapBufferResponse(200, { 'content-type': 'application/json' }, JSON.stringify(wrapped));
   }
@@ -664,6 +782,11 @@ export function createLocalBackend({ fetchImpl } = {}) {
       const fmt = String(data?.format || 'png').replace(/^\./, '').toLowerCase() || 'png';
       const proxyPromptId = `st_comfy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
       comfyStProxyCache.set(proxyPromptId, { buffer: imgBuf, format: fmt });
+      while (comfyStProxyCache.size > 20) {
+        const oldestPid = comfyStProxyCache.keys().next().value;
+        if (oldestPid) comfyStProxyCache.delete(oldestPid);
+        else break;
+      }
       return wrapBufferResponse(
         200,
         { 'content-type': 'application/json' },
@@ -704,7 +827,6 @@ export function createLocalBackend({ fetchImpl } = {}) {
       const pid = fn.replace(/\.[a-z0-9]+$/i, '');
       if (comfyStProxyCache.has(pid)) {
         const cached = comfyStProxyCache.get(pid);
-        comfyStProxyCache.delete(pid);
         return wrapBufferResponse(
           200,
           { 'content-type': `image/${cached.format === 'jpg' ? 'jpeg' : (cached.format || 'png')}` },
@@ -736,7 +858,8 @@ export function createLocalBackend({ fetchImpl } = {}) {
       && !/generativelanguage\.googleapis\.com\/v1beta\/models/i.test(url);
     const isLlmProxyEligible = isExternalOrigin && (isLlmChatEndpoint || isLlmModelsEndpoint);
 
-    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 120000;
+    const noTimeout = options.timeoutMs === 0 || options.timeoutMs === false || options.timeoutMs === Infinity;
+    const timeoutMs = noTimeout ? 0 : (Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 120000);
     const sigHandle = combineSignals(options.signal, timeoutMs);
 
     try {
@@ -746,7 +869,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
           const proxyRes = isLlmChatEndpoint
             ? await callStChatCompletionsFallback(url, options, sigHandle.signal)
             : await callStModelsFallback(url, options, sigHandle.signal);
-          if (proxyRes && (proxyRes.status === 404 || proxyRes.status === 405)) {
+          if (proxyRes && (proxyRes.status === 404 || proxyRes.status === 405 || proxyRes.status >= 500)) {
             llmCorsProxyOrigins.delete(urlOrigin);
           }
           return proxyRes;
@@ -790,7 +913,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
         // CORS TypeError 自动降级至 SillyTavern 原生免跨域代理接口，并记忆已知无 CORS 外部源
         if (isLlmChatEndpoint) {
           const proxyRes = await callStChatCompletionsFallback(url, options, sigHandle.signal);
-          if (isExternalOrigin && proxyRes && proxyRes.status !== 404 && proxyRes.status !== 405) {
+          if (isExternalOrigin && proxyRes && proxyRes.status !== 404 && proxyRes.status !== 405 && proxyRes.status < 500) {
             llmCorsProxyOrigins.add(urlOrigin);
           }
           return proxyRes;
@@ -798,7 +921,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
 
         if (isLlmModelsEndpoint) {
           const proxyRes = await callStModelsFallback(url, options, sigHandle.signal);
-          if (isExternalOrigin && proxyRes && proxyRes.status !== 404 && proxyRes.status !== 405) {
+          if (isExternalOrigin && proxyRes && proxyRes.status !== 404 && proxyRes.status !== 405 && proxyRes.status < 500) {
             llmCorsProxyOrigins.add(urlOrigin);
           }
           return proxyRes;
@@ -860,7 +983,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
     const safeName = assertSafeAssetFileName(remoteName);
     await idb.put(safeName, text);
     try {
-      const res = await doFetch('/api/files/upload', {
+      const res = await fetchWithTimeout('/api/files/upload', {
         method: 'POST',
         headers: getStRequestHeaders(),
         credentials: 'same-origin',
@@ -868,7 +991,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
           name: safeName,
           data: utf8ToBase64(text),
         }),
-      });
+      }, 8000);
       if (!res.ok) {
         serverFilesWritable = false;
       } else {
@@ -883,25 +1006,29 @@ export function createLocalBackend({ fetchImpl } = {}) {
     const safeName = assertSafeAssetFileName(remoteName);
     await idb.del(safeName);
     try {
-      await doFetch('/api/files/delete', {
+      await fetchWithTimeout('/api/files/delete', {
         method: 'POST',
         headers: getStRequestHeaders(),
         credentials: 'same-origin',
         body: JSON.stringify({ path: `user/files/${safeName}` }),
-      });
+      }, 5000);
     } catch {
       // ignore server file delete failure
     }
   }
 
-  function persistWbIndexSnapshot() {
+  function buildWbIndexText() {
     const obj = {
       version: 1,
       books: Object.fromEntries(wbIndexMap.entries()),
       updatedAt: new Date().toISOString(),
     };
-    const text = JSON.stringify(obj, null, 2);
-    enqueueRemoteOp(REMOTE_WB_INDEX_FILE, () => uploadRemoteJsonFile(REMOTE_WB_INDEX_FILE, text));
+    return JSON.stringify(obj, null, 2);
+  }
+
+  function persistWbIndexSnapshot() {
+    const text = buildWbIndexText();
+    enqueueRemoteOp(REMOTE_WB_INDEX_FILE, () => uploadRemoteJsonFile(REMOTE_WB_INDEX_FILE, text)).catch(() => {});
   }
 
   function persistCardsSnapshot() {
@@ -913,24 +1040,24 @@ export function createLocalBackend({ fetchImpl } = {}) {
       if (parsed && typeof parsed === 'object') cards[slug] = parsed;
     }
     const text = JSON.stringify({ version: 1, cards, updatedAt: new Date().toISOString() }, null, 2);
-    enqueueRemoteOp(REMOTE_CARDS_FILE, () => uploadRemoteJsonFile(REMOTE_CARDS_FILE, text));
+    enqueueRemoteOp(REMOTE_CARDS_FILE, () => uploadRemoteJsonFile(REMOTE_CARDS_FILE, text)).catch(() => {});
   }
 
   core.vfs.onMutate(({ op, path: vfsPath, data }) => {
     const text = typeof data === 'string' ? data : (data ? MiniBuffer.from(data).toString('utf8') : '');
     if (vfsPath === '/user/cineframe/config.json') {
-      if (op === 'write') enqueueRemoteOp(REMOTE_CONFIG_FILE, () => uploadRemoteJsonFile(REMOTE_CONFIG_FILE, text));
-      else if (op === 'delete') enqueueRemoteOp(REMOTE_CONFIG_FILE, () => deleteRemoteJsonFile(REMOTE_CONFIG_FILE));
+      if (op === 'write') enqueueRemoteOp(REMOTE_CONFIG_FILE, () => uploadRemoteJsonFile(REMOTE_CONFIG_FILE, text)).catch(() => {});
+      else if (op === 'delete') enqueueRemoteOp(REMOTE_CONFIG_FILE, () => deleteRemoteJsonFile(REMOTE_CONFIG_FILE)).catch(() => {});
       return;
     }
     if (vfsPath === '/user/cineframe/history-index.json') {
-      if (op === 'write') enqueueRemoteOp(REMOTE_HISTORY_FILE, () => uploadRemoteJsonFile(REMOTE_HISTORY_FILE, text));
-      else if (op === 'delete') enqueueRemoteOp(REMOTE_HISTORY_FILE, () => deleteRemoteJsonFile(REMOTE_HISTORY_FILE));
+      if (op === 'write') enqueueRemoteOp(REMOTE_HISTORY_FILE, () => uploadRemoteJsonFile(REMOTE_HISTORY_FILE, text)).catch(() => {});
+      else if (op === 'delete') enqueueRemoteOp(REMOTE_HISTORY_FILE, () => deleteRemoteJsonFile(REMOTE_HISTORY_FILE)).catch(() => {});
       return;
     }
     if (vfsPath === '/user/cineframe/history-index.deleted.json') {
-      if (op === 'write') enqueueRemoteOp(REMOTE_HISTORY_DELETED_FILE, () => uploadRemoteJsonFile(REMOTE_HISTORY_DELETED_FILE, text));
-      else if (op === 'delete') enqueueRemoteOp(REMOTE_HISTORY_DELETED_FILE, () => deleteRemoteJsonFile(REMOTE_HISTORY_DELETED_FILE));
+      if (op === 'write') enqueueRemoteOp(REMOTE_HISTORY_DELETED_FILE, () => uploadRemoteJsonFile(REMOTE_HISTORY_DELETED_FILE, text)).catch(() => {});
+      else if (op === 'delete') enqueueRemoteOp(REMOTE_HISTORY_DELETED_FILE, () => deleteRemoteJsonFile(REMOTE_HISTORY_DELETED_FILE)).catch(() => {});
       return;
     }
     if (vfsPath.startsWith('/user/cineframe/worldbooks/') && vfsPath.endsWith('.json')) {
@@ -940,13 +1067,19 @@ export function createLocalBackend({ fetchImpl } = {}) {
       if (op === 'write') {
         const remoteName = wbIndexMap.get(bookId) || toSafeWorldbookFileName(bookId);
         wbIndexMap.set(bookId, remoteName);
-        enqueueRemoteOp(remoteName, () => uploadRemoteJsonFile(remoteName, text));
-        persistWbIndexSnapshot();
+        const idxText = buildWbIndexText();
+        enqueueRemoteOp(remoteName, async () => {
+          await uploadRemoteJsonFile(remoteName, text);
+          await enqueueRemoteOp(REMOTE_WB_INDEX_FILE, () => uploadRemoteJsonFile(REMOTE_WB_INDEX_FILE, idxText));
+        }).catch(() => {});
       } else if (op === 'delete') {
         const remoteName = wbIndexMap.get(bookId) || toSafeWorldbookFileName(bookId);
         wbIndexMap.delete(bookId);
-        enqueueRemoteOp(remoteName, () => deleteRemoteJsonFile(remoteName));
-        persistWbIndexSnapshot();
+        const idxText = buildWbIndexText();
+        enqueueRemoteOp(remoteName, async () => {
+          await deleteRemoteJsonFile(remoteName);
+          await enqueueRemoteOp(REMOTE_WB_INDEX_FILE, () => uploadRemoteJsonFile(REMOTE_WB_INDEX_FILE, idxText));
+        }).catch(() => {});
       }
       return;
     }
@@ -955,22 +1088,41 @@ export function createLocalBackend({ fetchImpl } = {}) {
     }
   });
 
-  async function flushPersistence() {
-    let guard = 0;
-    while (writeQueues.size > 0 && guard < 12) {
-      guard += 1;
-      await Promise.allSettled(Array.from(writeQueues.values()));
+  async function flushPersistence(maxWaitMs = 5000) {
+    const drain = async () => {
+      await worldbookEngine.waitForPendingConfigSave(standaloneUserDirs);
+      let guard = 0;
+      while (writeQueues.size > 0 && guard < 100) {
+        guard += 1;
+        await Promise.allSettled(Array.from(writeQueues.values()));
+      }
+    };
+    const timeoutMs = Number(maxWaitMs);
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      await drain();
+      return;
+    }
+    let timer = null;
+    try {
+      await Promise.race([
+        drain(),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
   async function readServerOrIdbFile(remoteName) {
     const safeName = assertSafeAssetFileName(remoteName);
     try {
-      const res = await doFetch(`/user/files/${safeName}`, {
+      const res = await fetchWithTimeout(`/user/files/${safeName}`, {
         method: 'GET',
         cache: 'no-store',
         credentials: 'same-origin',
-      });
+      }, 8000);
       if (res.ok) {
         const text = await res.text();
         await idb.put(safeName, text);
@@ -1058,7 +1210,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
       const format = String(ext || '.png').replace(/^\./, '').toLowerCase().replace('jpeg', 'jpg') || 'png';
       const chName = sanitizeSingleLayerChName(safeSlug);
       try {
-        const res = await doFetch('/api/images/upload', {
+        const res = await fetchWithTimeout('/api/images/upload', {
           method: 'POST',
           headers: getStRequestHeaders(),
           credentials: 'same-origin',
@@ -1068,7 +1220,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
             ch_name: chName,
             filename: imageId,
           }),
-        });
+        }, 15000);
         if (res.ok) {
           const data = await res.json().catch(() => null);
           if (data?.path) {
@@ -1094,19 +1246,20 @@ export function createLocalBackend({ fetchImpl } = {}) {
       if (!stPath && typeof item?.imageUrl === 'string' && item.imageUrl.startsWith('/user/images/')) {
         stPath = item.imageUrl.slice(1);
       }
-      if (!stPath && cardSlug && imageId) {
+      if (!stPath && cardSlug && (item?.fileName || imageId)) {
         const chName = sanitizeSingleLayerChName(cardSlug);
-        const ext = String(item?.fileName || '').match(/\.[a-z0-9]+$/i)?.[0] || '.png';
-        stPath = `user/images/${chName}/${imageId}${ext}`;
+        const rawFile = item?.fileName ? String(item.fileName).split('/').pop() : '';
+        const baseFile = rawFile || (/\.(?:png|jpe?g|webp|gif)$/i.test(String(imageId)) ? String(imageId) : `${imageId}.png`);
+        stPath = `user/images/${chName}/${baseFile}`;
       }
       if (!stPath) return;
       try {
-        await doFetch('/api/images/delete', {
+        await fetchWithTimeout('/api/images/delete', {
           method: 'POST',
           headers: getStRequestHeaders(),
           credentials: 'same-origin',
           body: JSON.stringify({ path: stPath }),
-        });
+        }, 5000);
       } catch {
         // ignore delete failure
       }
@@ -1137,9 +1290,32 @@ export function createLocalBackend({ fetchImpl } = {}) {
     };
   }
 
-  function parseBodyObj(rawBody) {
+  function parseBodyObj(rawBody, maxBytes = 2 * 1024 * 1024) {
     if (rawBody === undefined || rawBody === null || rawBody === '') return {};
-    if (typeof rawBody === 'string') return JSON.parse(rawBody);
+    if (typeof rawBody === 'string') {
+      const byteLen = MiniBuffer.from(rawBody, 'utf8').length;
+      if (byteLen > maxBytes) {
+        throw makeHttpErr(413, `请求体超过大小限制 (${Math.round(maxBytes / 1024 / 1024)}MB)`, 'ERR_PAYLOAD_TOO_LARGE');
+      }
+      try {
+        return JSON.parse(rawBody);
+      } catch {
+        throw makeHttpErr(400, '请求体 JSON 格式无效', 'ERR_INVALID_JSON');
+      }
+    }
+    if (typeof rawBody === 'object') {
+      let serialized = '';
+      try {
+        serialized = JSON.stringify(rawBody);
+      } catch {
+        throw makeHttpErr(400, '请求体 JSON 格式无效', 'ERR_INVALID_JSON');
+      }
+      const byteLen = MiniBuffer.from(serialized, 'utf8').length;
+      if (byteLen > maxBytes) {
+        throw makeHttpErr(413, `请求体超过大小限制 (${Math.round(maxBytes / 1024 / 1024)}MB)`, 'ERR_PAYLOAD_TOO_LARGE');
+      }
+      return rawBody;
+    }
     return rawBody;
   }
 
@@ -1147,24 +1323,56 @@ export function createLocalBackend({ fetchImpl } = {}) {
     return Object.assign(new Error(message), { statusCode: status, status, code, ...extra });
   }
 
+  function raceWithSignal(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      return Promise.reject(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ABORT_ERR', statusCode: 499 }));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ABORT_ERR', statusCode: 499 }));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(promise).then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async function dispatchApiRequest(subPath, opts = {}) {
-    await ensureInit();
+    if (opts.signal?.aborted) {
+      throw Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ABORT_ERR', statusCode: 499 });
+    }
+    await raceWithSignal(ensureInit(), opts.signal);
 
     const method = String(opts.method || 'GET').toUpperCase();
     const rawStr = String(subPath || '/');
     const qIdx = rawStr.indexOf('?');
     const pathname = (qIdx >= 0 ? rawStr.slice(0, qIdx) : rawStr) || '/';
     const searchParams = new URLSearchParams(qIdx >= 0 ? rawStr.slice(qIdx + 1) : '');
-    const body = parseBodyObj(opts.body);
 
     const userDirs = standaloneUserDirs;
 
     try {
+      const maxBodyBytes = pathname === '/worldbooks/import' ? 8 * 1024 * 1024 : 2 * 1024 * 1024;
+      const body = parseBodyObj(opts.body, maxBodyBytes);
+
       // 1. Bootstrap
       if (method === 'GET' && pathname === '/bootstrap') {
         const cfg = orchestrator.loadUserConfig(userDirs);
         const mig = orchestrator.ensureWorldbookMigration(userDirs, cfg);
-        const latestCfg = mig?.updatedConfig ? orchestrator.loadUserConfig(userDirs) : cfg;
+        await Promise.race([
+          worldbookEngine.waitForPendingConfigSave(standaloneUserDirs),
+          new Promise((resolve) => setTimeout(resolve, 1500)),
+        ]);
+        const latestCfg = (mig?.updatedConfig || mig?.migratedCount > 0) ? orchestrator.loadUserConfig(userDirs) : cfg;
         const factoryChains = dialectCompiler.listChains().map(formatChainForClient);
         const chains = Array.isArray(latestCfg.chains)
           ? latestCfg.chains.map(formatChainForClient)
@@ -1181,11 +1389,13 @@ export function createLocalBackend({ fetchImpl } = {}) {
         } catch (vaultErr) {
           vaultStats = { totalCount: 0, error: vaultErr.message };
         }
-        await flushPersistence();
+        // 首屏初始化不阻塞于可能挂死的远端 ST 文件上传，仅做限时快速收拢
+        await flushPersistence(1500);
         return {
           ok: true,
           mode: 'standalone',
           plugin: STANDALONE_PLUGIN_INFO,
+          serverVersion: STANDALONE_PLUGIN_INFO.version,
           promptVersion: prompts.PROMPT_TEMPLATE_VERSION,
           config: schemaGuard.maskConfigSecrets(latestCfg),
           builtinWriterPresets: schemaGuard.BUILTIN_WRITER_PRESETS,
@@ -1213,7 +1423,12 @@ export function createLocalBackend({ fetchImpl } = {}) {
       // 2. 画师串解析与配置读写
       if (method === 'POST' && (pathname === '/chains/parse' || pathname === '/presets/parse')) {
         const result = schemaGuard.parseExternalArtistChain(body, body?.fallbackName || '');
-        if (!result.ok) throw makeHttpErr(400, result.error || '画师串解析失败');
+        if (!result.ok) {
+          throw makeHttpErr(400, result.error || '画师串解析失败', 'ERR_CHAIN_PARSE', {
+            chains: result.chains || [],
+            details: result,
+          });
+        }
         return result;
       }
 
@@ -1240,9 +1455,14 @@ export function createLocalBackend({ fetchImpl } = {}) {
             rawProf = Object.assign({}, rawProf, { id: body.profileId });
           }
           const prof = schemaGuard.resolveIncomingProfileCredentials(rawProf, cfg, { allowOmittedSecretInherit: true });
-          return await llmGateway.fetchModels(prof, cfg.runtime);
+          return await raceWithSignal(llmGateway.fetchModels(prof, cfg.runtime), opts.signal);
         } catch (err) {
-          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code);
+          const extra = {};
+          if (err?.jobId) extra.jobId = err.jobId;
+          if (err?.job) extra.job = err.job;
+          if (Array.isArray(err?.images)) extra.images = err.images;
+          if (err?.details !== undefined) extra.details = err.details;
+          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code, extra);
         }
       }
 
@@ -1256,9 +1476,14 @@ export function createLocalBackend({ fetchImpl } = {}) {
             rawProf = Object.assign({}, rawProf, { id: body.profileId });
           }
           const prof = schemaGuard.resolveIncomingProfileCredentials(rawProf, cfg, { allowOmittedSecretInherit: true });
-          return await llmGateway.testLlmConnection(prof, cfg.runtime);
+          return await raceWithSignal(llmGateway.testLlmConnection(prof, cfg.runtime), opts.signal);
         } catch (err) {
-          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code);
+          const extra = {};
+          if (err?.jobId) extra.jobId = err.jobId;
+          if (err?.job) extra.job = err.job;
+          if (Array.isArray(err?.images)) extra.images = err.images;
+          if (err?.details !== undefined) extra.details = err.details;
+          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code, extra);
         }
       }
 
@@ -1276,9 +1501,14 @@ export function createLocalBackend({ fetchImpl } = {}) {
             : (cfg.nai?.proxyUrl || cfg.runtime?.proxyUrl || '');
           naiCfg.proxyUrl = resolvedProxy;
           const runtimeCfg = Object.assign({}, cfg.runtime, { proxyUrl: resolvedProxy });
-          return await engineNai.testNaiAndQuerySubscription(naiCfg, runtimeCfg);
+          return await raceWithSignal(engineNai.testNaiAndQuerySubscription(naiCfg, runtimeCfg), opts.signal);
         } catch (err) {
-          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code);
+          const extra = {};
+          if (err?.jobId) extra.jobId = err.jobId;
+          if (err?.job) extra.job = err.job;
+          if (Array.isArray(err?.images)) extra.images = err.images;
+          if (err?.details !== undefined) extra.details = err.details;
+          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code, extra);
         }
       }
 
@@ -1288,7 +1518,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
         const comfyCfg = cfg.comfyui || cfg.image?.comfyui || {};
         const baseUrl = body.baseUrl || comfyCfg.baseUrl;
         const customWorkflowJson = body.customWorkflowJson !== undefined ? body.customWorkflowJson : (comfyCfg.customWorkflowJson ?? '');
-        return await engineComfyui.inspectComfyServer(baseUrl, customWorkflowJson, cfg.runtime);
+        return await raceWithSignal(engineComfyui.inspectComfyServer(baseUrl, customWorkflowJson, cfg.runtime), opts.signal);
       }
 
       // 6. 世界书引擎与书写器路由组
@@ -1556,7 +1786,12 @@ export function createLocalBackend({ fetchImpl } = {}) {
             config: schemaGuard.maskConfigSecrets(orchestrator.loadUserConfig(userDirs)),
           };
         } catch (err) {
-          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code);
+          const extra = {};
+          if (err?.jobId) extra.jobId = err.jobId;
+          if (err?.job) extra.job = err.job;
+          if (Array.isArray(err?.images)) extra.images = err.images;
+          if (err?.details !== undefined) extra.details = err.details;
+          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code, extra);
         }
       }
 
@@ -1568,7 +1803,10 @@ export function createLocalBackend({ fetchImpl } = {}) {
         if (method === 'GET') {
           const inspected = worldbookEngine.inspectWorldbookFile(userDirs, bookId);
           if (inspected.corrupt) {
-            throw makeHttpErr(422, `绘图世界书文件已损坏（${inspected.error}），已自动备份`, 'ERR_WORLDBOOK_CORRUPT');
+            throw makeHttpErr(422, `绘图世界书文件已损坏（${inspected.error}），已自动备份`, 'ERR_WORLDBOOK_CORRUPT', {
+              backupPath: inspected.backupPath || '',
+              details: { backupPath: inspected.backupPath || '' },
+            });
           }
           if (!inspected.book) throw makeHttpErr(404, '绘图世界书不存在');
           return { ok: true, worldbook: inspected.book };
@@ -1672,18 +1910,30 @@ export function createLocalBackend({ fetchImpl } = {}) {
         try {
           const job = orchestrator.startJob(body, userDirs);
           // 无论同步/异步完成，在后台任务完结后刷新一次持久化
-          orchestrator.waitForJob(job.id).then(() => flushPersistence(), () => flushPersistence());
-          const shouldWait = (Number(body.startStep) === 1 && Number(body.stopAfterStep) === 1) || body.wait === true;
+          orchestrator.waitForJob(job.id).then(
+            () => flushPersistence().catch(() => {}),
+            () => flushPersistence().catch(() => {}),
+          );
+          const effStartStep = Math.max(1, Math.min(4, Number(body.startStep) || 1));
+          const shouldWait = (effStartStep === 1 && Number(body.stopAfterStep) === 1) || body.wait === true || body.wait === 'true';
           if (shouldWait) {
-            const doneJob = await orchestrator.waitForJob(job.id);
+            const doneJob = await raceWithSignal(orchestrator.waitForJob(job.id), opts.signal);
             await flushPersistence();
-            if (doneJob?.status === 'failed') {
-              throw makeHttpErr(400, doneJob.error || '任务执行失败', doneJob.errorCode, { details: { jobId: doneJob.id, job: doneJob } });
+            if (!doneJob) throw makeHttpErr(404, '任务已过期或不存在', 'ERR_JOB_NOT_FOUND');
+            const doneSummary = orchestrator.serializeJobSummary(doneJob);
+            if (doneJob.status === 'failed') {
+              const failImages = Array.isArray(doneJob.images) ? doneJob.images : [];
+              throw makeHttpErr(400, doneJob.error || '任务执行失败', doneJob.errorCode || 'JOB_ERROR', {
+                jobId: doneJob.id,
+                job: doneSummary,
+                images: failImages,
+                details: { jobId: doneJob.id, job: doneSummary, images: failImages },
+              });
             }
             return {
               ok: true,
               jobId: doneJob.id,
-              job: doneJob,
+              job: doneSummary,
               status: doneJob.status,
               completed: doneJob.status === 'completed',
               skipped: Boolean(doneJob.skipped),
@@ -1695,9 +1945,14 @@ export function createLocalBackend({ fetchImpl } = {}) {
               images: doneJob.images || [],
             };
           }
-          return { ok: true, jobId: job.id, job };
+          return { ok: true, jobId: job.id, job: orchestrator.serializeJobSummary(job) };
         } catch (err) {
-          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code);
+          const extra = {};
+          if (err?.jobId) extra.jobId = err.jobId;
+          if (err?.job) extra.job = err.job;
+          if (Array.isArray(err?.images)) extra.images = err.images;
+          if (err?.details !== undefined) extra.details = err.details;
+          throw makeHttpErr(err.statusCode || 400, schemaGuard.redactSecrets(err.message, secrets), err.code, extra);
         }
       }
 
@@ -1742,7 +1997,7 @@ export function createLocalBackend({ fetchImpl } = {}) {
         const jobId = decodeURIComponent(jobIdMatch[1]);
         const job = orchestrator.getJob(jobId, userDirs.userRoot);
         if (!job) throw makeHttpErr(404, '任务不存在或已过期');
-        return { ok: true, job };
+        return { ok: true, job: orchestrator.serializeJobSummary(job) };
       }
 
       // 9. tavern_host 分步协同
@@ -1779,6 +2034,92 @@ export function createLocalBackend({ fetchImpl } = {}) {
         const result = await orchestrator.pruneGallery(userDirs, body);
         await flushPersistence();
         return { ok: true, ...result };
+      }
+
+      const decodeDataUrlPayload = (dataUrl) => {
+        const m = /^data:([^;,]+)?(?:;base64)?,(.*)$/i.exec(String(dataUrl || ''));
+        if (!m) return null;
+        const mime = m[1] || 'image/png';
+        const b64 = m[2] || '';
+        const bin = MiniBuffer.from(b64, 'base64');
+        return { contentType: mime, buffer: new Uint8Array(bin) };
+      };
+
+      const fetchStandaloneMediaCandidates = async (slug, candidates, rec = null) => {
+        if (rec?.imageUrl) {
+          if (rec.imageUrl.startsWith('data:')) {
+            const decoded = decodeDataUrlPayload(rec.imageUrl);
+            if (decoded) {
+              return {
+                ok: true,
+                imageUrl: rec.imageUrl,
+                contentType: decoded.contentType,
+                buffer: decoded.buffer,
+                item: rec,
+              };
+            }
+          } else {
+            const imgRes = await doFetch(rec.imageUrl, { credentials: 'same-origin', signal: opts.signal });
+            if (imgRes.ok) {
+              const ab = await imgRes.arrayBuffer();
+              return {
+                ok: true,
+                imageUrl: rec.imageUrl,
+                contentType: imgRes.headers?.get?.('content-type') || 'image/png',
+                buffer: new Uint8Array(ab),
+                item: rec,
+              };
+            }
+          }
+        }
+        const chName = sanitizeSingleLayerChName(slug);
+        for (const fileCand of candidates) {
+          const directUrl = `/user/images/${encodeURIComponent(chName)}/${encodeURIComponent(fileCand)}`;
+          try {
+            const imgRes = await doFetch(directUrl, { credentials: 'same-origin', signal: opts.signal });
+            if (imgRes.ok) {
+              const ab = await imgRes.arrayBuffer();
+              return {
+                ok: true,
+                imageUrl: directUrl,
+                contentType: imgRes.headers?.get?.('content-type') || 'image/png',
+                buffer: new Uint8Array(ab),
+                item: rec,
+              };
+            }
+          } catch (fetchErr) {
+            if (opts.signal?.aborted || fetchErr?.name === 'AbortError' || fetchErr?.code === 'ABORT_ERR') {
+              throw fetchErr;
+            }
+          }
+        }
+        return null;
+      };
+
+      const galleryFileMatch = /^\/gallery\/file\/([^/]+)\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && galleryFileMatch) {
+        const slug = sanitizeSafeSegment(decodeURIComponent(galleryFileMatch[1]));
+        const rawImageId = sanitizeSafeSegment(decodeURIComponent(galleryFileMatch[2]));
+        if (!slug || !rawImageId) throw makeHttpErr(400, '非法参数');
+        const rec = orchestrator.findHistoryRecord(userDirs, { cardSlug: slug, imageId: rawImageId });
+        const hasImgExt = /\.(?:png|jpe?g|webp|gif)$/i.test(rawImageId);
+        const candidates = hasImgExt
+          ? [rawImageId]
+          : [`${rawImageId}.png`, `${rawImageId}.jpg`, `${rawImageId}.jpeg`, `${rawImageId}.webp`, `${rawImageId}.gif`];
+        const loaded = await fetchStandaloneMediaCandidates(slug, candidates, rec);
+        if (!loaded) throw makeHttpErr(404, '画廊图片不存在');
+        return loaded;
+      }
+
+      const mediaFileMatch = /^\/media\/([^/]+)\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && mediaFileMatch) {
+        const slug = sanitizeSafeSegment(decodeURIComponent(mediaFileMatch[1]));
+        const fileName = sanitizeSafeSegment(decodeURIComponent(mediaFileMatch[2]));
+        if (!slug || !fileName) throw makeHttpErr(400, '非法参数');
+        const rec = orchestrator.findHistoryRecord(userDirs, { cardSlug: slug, fileName });
+        const loaded = await fetchStandaloneMediaCandidates(slug, [fileName], rec);
+        if (!loaded) throw makeHttpErr(404, '媒体文件不存在');
+        return loaded;
       }
 
       const galleryDelMatch = /^\/gallery\/([^/]+)\/([^/]+)$/.exec(pathname);

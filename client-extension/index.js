@@ -1,40 +1,60 @@
 /**
  * 绘幕 (CineFrame) SillyTavern 前端扩展主入口
  */
-import { svgIcon } from './icons.js?v=2.1.4';
-import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.4';
+import { svgIcon } from './icons.js?v=2.1.6';
+import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.6';
 import {
+  AUTO_ANON_SLOT_PREFIX,
+  CLIENT_VERSION,
   DEFAULT_LOCAL_PREFS,
   DOCK_POS_STORAGE_KEY,
   MODULE_NAME,
   PREF_STORAGE_KEY,
   apiFetch,
   applyAtomicTheme,
+  compareSemver,
   escapeHtml,
   getCtx,
   getHostMvuObj,
+  getHostTavernHelperObj,
   getRuntimeMode,
+  getRuntimeVersionMismatch,
   installUniversalScriptToTavernHelper,
+  isFloorDefaultSlotGroupId,
   isHostMvuExtraAnalysisConfigured,
   isHostMvuExtraAnalysisRunning,
+  normalizeCharacterScope,
+  normalizeGeneralCharacterScope,
+  normalizeMaxFrames,
+  normalizeWbCharacterScope,
   resetRuntimeModeForTests,
   resolveEffectiveTheme,
+  safeImageUrl,
+  slotMatchesGroupId,
   subscribeRuntimeLocalEvents,
   waitForHostMvuBeforeAutoDraw,
   waitForHostMvuExtraAnalysisSettled,
-} from './shared.js?v=2.1.4';
+} from './shared.js?v=2.1.6';
 import {
   collectDisplaySlotsForSwipe,
   createFloorCardManager,
   getCineframeSwipeBucket,
   getMessageSwipeId,
-} from './floor-card-ui.js?v=2.1.4';
-import { createWorkbenchManager } from './workbench-ui.js?v=2.1.4';
+} from './floor-card-ui.js?v=2.1.6';
+import { createWorkbenchManager } from './workbench-ui.js?v=2.1.6';
+import {
+  UPDATE_FROM_VERSION_KEY,
+  UPDATE_NOTIFIED_SESSION_KEY,
+  checkCineFrameUpdate,
+  createUpdateModalController,
+  formatUpdateVersionLabel,
+  performCineFrameUpdate,
+} from './updater.js?v=2.1.6';
 
 const CLIENT_OWNER_TOKEN = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
   ? crypto.randomUUID()
   : `cfo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-const PAUSED_JOB_TTL_MS = 30 * 60 * 1000;
+const PAUSED_JOB_TTL_MS = 2 * 60 * 60 * 1000;
 
 const state = {
   initialized: false,
@@ -50,9 +70,12 @@ const state = {
   saveChatChain: Promise.resolve(),
   activeJobs: new Map(), // localJobId -> jobObj
   serverJobMap: new Map(), // serverJobId -> localJobId
+  recoveringJobIds: new Set(),
+  inFlightAckSaveMap: new Map(), // serverJobId -> in-flight save promise
   inlineErrors: new Map(),
   dirtyHosts: new Set(),
   autoDrawnKeys: new Set(),
+  unsavedWorldbookDrafts: new Map(),
   factoryChains: [],
   builtinWriterPresets: [],
   writerKnowledgeModules: [],
@@ -67,6 +90,10 @@ const state = {
   activeWorldbookMatchReason: 'none',
   globalWorldbooks: [],
   editingWorldbook: null,
+  wbDirty: false,
+  pendingWbSavePromise: null,
+  wbSaveActiveDepth: 0,
+  flushDirtyWorldbook: null,
   writerBusy: false,
   serverConfig: {
     activeEngine: 'nai',
@@ -166,6 +193,9 @@ const state = {
   scanningCard: false,
   galleryItems: [],
   galleryTotal: 0,
+  updateInfo: null,
+  updateBannerDismissed: false,
+  updateChecking: false,
 };
 
 let prefsCache = null;
@@ -177,6 +207,7 @@ let dockPos = null;
 let dockAbortCtrl = null;
 let floorCardMgr = null;
 let workbenchMgr = null;
+let updateModalCtrl = null;
 let hasPendingChatSave = false;
 let modalWbToastTimer = null;
 let modalLbToastTimer = null;
@@ -187,6 +218,7 @@ function collectAllThemeHosts() {
     dockHost,
     toastHost,
     workbenchMgr?.getOverlayHost?.(),
+    updateModalCtrl?.getOverlayHost?.(),
     ...(floorCardMgr?.getThemeHosts?.() || []),
   ];
 }
@@ -208,6 +240,10 @@ function getPrefs() {
   const ctx = getCtx();
   const extPrefs = ctx?.extensionSettings?.[MODULE_NAME] || {};
   prefsCache = { ...DEFAULT_LOCAL_PREFS, ...stored, ...extPrefs };
+  prefsCache.characterScope = normalizeCharacterScope(prefsCache.characterScope, 'all');
+  prefsCache.prevGeneralCharacterScope = normalizeGeneralCharacterScope(prefsCache.prevGeneralCharacterScope, 'all');
+  prefsCache.prevWbCharacterScope = normalizeWbCharacterScope(prefsCache.prevWbCharacterScope, 'wb_enabled_solo');
+  prefsCache.maxFrames = normalizeMaxFrames(prefsCache.maxFrames, 1);
   return prefsCache;
 }
 
@@ -446,11 +482,12 @@ function ensureMvuEventHooked() {
 
 function persistChatSafely(expectedChatId = getCurrentChatId()) {
   const ctx = getCtx();
-  if (!ctx?.saveChat) return Promise.resolve();
+  if (!ctx?.saveChat) return Promise.resolve(true);
   const targetChatId = String(expectedChatId || '').trim();
   pendingChatSaveCount += 1;
   hasPendingChatSave = true;
-  state.saveChatChain = state.saveChatChain
+  const nextSave = state.saveChatChain
+    .catch(() => {})
     .then(async () => {
       const checkChatMismatch = () => {
         const curChatId = getCurrentChatId();
@@ -460,24 +497,29 @@ function persistChatSafely(expectedChatId = getCurrentChatId()) {
         }
         return false;
       };
-      if (checkChatMismatch()) return;
+      if (checkChatMismatch()) return false;
       if (isHostMvuExtraAnalysisRunning()) {
         await waitForHostMvuExtraAnalysisSettled({
           maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
           shouldAbort: checkChatMismatch,
         });
       }
-      if (checkChatMismatch()) return;
+      if (checkChatMismatch()) return false;
       const curCtx = getCtx();
-      if (!curCtx?.saveChat) return;
+      if (!curCtx?.saveChat) return true;
       await curCtx.saveChat();
+      return true;
     })
-    .catch((err) => console.warn('[CineFrame] saveChat failed:', err))
+    .catch((err) => {
+      console.warn('[CineFrame] saveChat failed:', err);
+      return false;
+    })
     .finally(() => {
       pendingChatSaveCount = Math.max(0, pendingChatSaveCount - 1);
       hasPendingChatSave = pendingChatSaveCount > 0;
     });
-  return state.saveChatChain;
+  state.saveChatChain = nextSave.catch(() => false);
+  return nextSave;
 }
 
 /* ============================================================================
@@ -522,7 +564,45 @@ async function ensureUniversalBridgeReady() {
   return false;
 }
 
+function resolveTopWindowSafe() {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (window.parent && window.parent !== window && window.parent.SillyTavern) {
+      return window.parent;
+    }
+  } catch {
+    /* ignore cross-origin */
+  }
+  try {
+    if (window.top && window.top !== window && window.top.SillyTavern) {
+      return window.top;
+    }
+  } catch {
+    /* ignore cross-origin */
+  }
+  return window;
+}
+
+function attachPublicSlotApi() {
+  if (typeof window === 'undefined') return;
+  const publicApi = {
+    drawSlot,
+    hasSlotImage,
+    isSlotRunning,
+  };
+  window.CineFrame = Object.assign(window.CineFrame || {}, publicApi);
+  const topWin = resolveTopWindowSafe();
+  if (topWin && topWin !== window) {
+    try {
+      topWin.CineFrame = Object.assign(topWin.CineFrame || {}, publicApi);
+    } catch {
+      /* ignore cross-origin */
+    }
+  }
+}
+
 function wireBridgeHandlers() {
+  attachPublicSlotApi();
   if (!window.CineFrame || typeof window.CineFrame.collectTurnContext !== 'function') return;
   window.CineFrame.__handlers = {
     draw: ({ mesId, userDemand, wait, source } = {}) => triggerDraw({ mesId, userDemand, wait, source }),
@@ -539,29 +619,176 @@ function wireBridgeHandlers() {
   window.CineFrame.registerSlashCommandsOnce?.();
 }
 
-async function handleInstallUniversalScript() {
+async function handleInstallUniversalScript({ silentMissingTavernHelper = false, silentToast = false } = {}) {
   try {
     const data = await apiFetch('/universal-script');
     const scriptObj = data?.script || { content: data?.content || '' };
     const res = installUniversalScriptToTavernHelper(scriptObj);
     if (res?.ok === false) {
-      showToast(res.message || '未检测到已启用的酒馆助手扩展', 'err');
-      return;
+      if (!silentMissingTavernHelper && !silentToast) {
+        showToast(res.message || '未检测到已启用的酒馆助手扩展', 'err');
+      }
+      return res;
     }
-    showToast(`全向底座脚本已${res?.action === 'updated' ? '更新' : '安装'}到酒馆助手`, 'ok');
+    if (!silentToast) {
+      showToast(`全向底座脚本已${res?.action === 'updated' ? '更新' : '安装'}到酒馆助手`, 'ok');
+    }
     syncExtPanelUI();
+    return res;
   } catch (err) {
-    showToast(err.message || '安装全向底座脚本失败', 'err');
+    if (!silentToast) {
+      showToast(err.message || '安装全向底座脚本失败', 'err');
+    }
+    return { ok: false, error: err?.message || '安装全向底座脚本失败' };
   }
+}
+
+function ensureUpdateModalCtrl() {
+  if (!updateModalCtrl) {
+    updateModalCtrl = createUpdateModalController({
+      getPrefs,
+      savePrefs,
+      getUpdateInfo: () => state.updateInfo,
+      setUpdateInfo: (info) => {
+        state.updateInfo = info;
+      },
+      showToast,
+    });
+  }
+  return updateModalCtrl;
+}
+
+function openUpdateModal(info = null) {
+  if (info) {
+    state.updateInfo = info;
+  }
+  const ctrl = ensureUpdateModalCtrl();
+  ctrl.open(state.updateInfo);
+  return ctrl;
+}
+
+async function handleExtBridgeOrUpdateClick() {
+  if (state.updateInfo?.hasUpdate === true) {
+    openUpdateModal(state.updateInfo);
+    return { action: 'opened_modal', updateInfo: state.updateInfo };
+  }
+  if (state.updateChecking) return { action: 'busy' };
+  state.updateChecking = true;
+  showToast('正在检查绘幕更新...', 'info');
+  try {
+    const info = await checkCineFrameUpdate({ manual: true });
+    state.updateInfo = info;
+    syncExtPanelUI();
+    workbenchMgr?.syncUpdateStatus?.();
+    if (info?.hasUpdate === true) {
+      openUpdateModal(info);
+      return { action: 'opened_modal', updateInfo: info };
+    }
+    const bridgeRes = await handleInstallUniversalScript({
+      silentMissingTavernHelper: true,
+      silentToast: true,
+    });
+    if (bridgeRes?.ok === true) {
+      showToast(`绘幕已是最新版本 (v${CLIENT_VERSION})，全向底座已同步`, 'ok');
+      return { action: 'synced_bridge', updateInfo: info, bridgeRes };
+    }
+    showToast(`绘幕已是最新版本 (v${CLIENT_VERSION})`, 'ok');
+    return { action: 'up_to_date', updateInfo: info, bridgeRes };
+  } finally {
+    state.updateChecking = false;
+  }
+}
+
+async function handleWorkbenchCheckUpdate() {
+  if (state.updateInfo?.hasUpdate === true) {
+    openUpdateModal(state.updateInfo);
+    return { action: 'opened_modal', updateInfo: state.updateInfo };
+  }
+  if (state.updateChecking) return { action: 'busy' };
+  state.updateChecking = true;
+  showToast('正在检查绘幕更新...', 'info');
+  try {
+    const info = await checkCineFrameUpdate({ manual: true });
+    state.updateInfo = info;
+    syncExtPanelUI();
+    workbenchMgr?.syncUpdateStatus?.();
+    if (info?.hasUpdate === true) {
+      openUpdateModal(info);
+      return { action: 'opened_modal', updateInfo: info };
+    }
+    showToast(`绘幕已是最新版本 (v${CLIENT_VERSION})`, 'ok');
+    return { action: 'up_to_date', updateInfo: info };
+  } finally {
+    state.updateChecking = false;
+  }
+}
+
+async function runBackgroundUpdateCheck() {
+  const info = await checkCineFrameUpdate({ manual: false });
+  if (!info || info.skipped) return info;
+  state.updateInfo = info;
+  syncExtPanelUI();
+  workbenchMgr?.syncUpdateStatus?.();
+
+  if (info.hasUpdate === true) {
+    const targetId = String(info.targetVersionId || info.remoteVersion || info.gitInfo?.currentCommitHash || '').trim();
+    const prefs = getPrefs();
+    if (targetId && prefs.dismissedUpdateVersion === targetId) {
+      return info;
+    }
+    try {
+      if (targetId && globalThis.sessionStorage?.getItem?.(UPDATE_NOTIFIED_SESSION_KEY) === targetId) {
+        return info;
+      }
+      if (targetId) {
+        globalThis.sessionStorage?.setItem?.(UPDATE_NOTIFIED_SESSION_KEY, targetId);
+      }
+    } catch {
+      /* ignore sessionStorage errors */
+    }
+    const verLabel = formatUpdateVersionLabel(info);
+    if (typeof window !== 'undefined' && typeof window.toastr?.info === 'function') {
+      window.toastr.info(
+        '点击查看更新内容并一键升级（无需重输网址）',
+        `绘幕 (CineFrame) 发现新版本 ${verLabel}`,
+        {
+          timeOut: 12000,
+          extendedTimeOut: 6000,
+          onclick: () => openUpdateModal(info),
+        },
+      );
+    }
+  }
+  return info;
 }
 
 /* ============================================================================
  * 酒馆主接口 (tavern_host) 与 四步混合编排器
  * ========================================================================== */
 
-async function callTavernHostLlm(messages, { signal } = {}) {
+let warnedHostTokenFloorMax = 0;
+
+async function callTavernHostLlm(messages, { signal, minTokensFloor = 0 } = {}) {
   if (signal?.aborted) {
     throw new DOMException('已取消', 'AbortError');
+  }
+
+  const floorNum = Math.max(0, Math.floor(Number(minTokensFloor) || 0));
+  const th = getHostTavernHelperObj();
+  if (floorNum > warnedHostTokenFloorMax) {
+    const ctxNow = getCtx();
+    const hostMax = Number(
+      ctxNow?.chatCompletionSettings?.openai_max_tokens
+      ?? ctxNow?.oai_settings?.openai_max_tokens
+      ?? 0,
+    );
+    if (Number.isFinite(hostMax) && hostMax > 0 && hostMax < floorNum) {
+      warnedHostTokenFloorMax = floorNum;
+      showToast(`酒馆主接口预设回复上限 (${hostMax}) 低于 ${floorNum}，多帧长内容可能被截断`, 'warn');
+    } else if ((!th || typeof th.generateRaw !== 'function') && (!Number.isFinite(hostMax) || hostMax <= 0)) {
+      warnedHostTokenFloorMax = floorNum;
+      showToast(`当前未检测到酒馆助手 (TavernHelper)，酒馆原生接口不支持自动抬升 max_tokens (${floorNum})，多帧长内容可能截断`, 'warn');
+    }
   }
 
   const runCore = async () => {
@@ -572,13 +799,19 @@ async function callTavernHostLlm(messages, { signal } = {}) {
         content: String(m.content),
       }));
 
-    const th = window.TavernHelper;
     if (th && typeof th.generateRaw === 'function') {
-      const res = await th.generateRaw({
+      const rawOpts = {
         ordered_prompts: normalizedMsgs,
         should_silence: true,
         max_chat_history: 0,
-      });
+      };
+      if (floorNum > 0) {
+        rawOpts.custom_api = {
+          ...(rawOpts.custom_api && typeof rawOpts.custom_api === 'object' ? rawOpts.custom_api : {}),
+          max_tokens: floorNum,
+        };
+      }
+      const res = await th.generateRaw(rawOpts);
       return typeof res === 'string' ? res : String(res?.content || '');
     }
 
@@ -587,30 +820,16 @@ async function callTavernHostLlm(messages, { signal } = {}) {
       const mergedPrompt = normalizedMsgs
         .map((m) => `[${String(m.role || 'system').toUpperCase()}]\n${String(m.content || '')}`)
         .join('\n\n---\n\n');
-      let supportsOptsObj = false;
-      try {
-        const fnSrc = Function.prototype.toString.call(ctx.generateQuietPrompt);
-        supportsOptsObj = /quietPrompt|typeof\s+\w+\s*===?\s*['"]object['"]|\{\s*quietPrompt/.test(fnSrc);
-      } catch {
-        supportsOptsObj = false;
-      }
       let res;
-      if (supportsOptsObj) {
-        try {
-          res = await ctx.generateQuietPrompt({
-            quietPrompt: mergedPrompt,
-            quietToLoud: false,
-            skipWIAN: true,
-          });
-        } catch (err) {
-          if (err instanceof TypeError) {
-            res = await ctx.generateQuietPrompt(mergedPrompt, false, true);
-          } else {
-            throw err;
-          }
-        }
-      } else {
+      try {
+        // 优先使用标准位置参数签名 (quietPrompt, quietToLoud, skipWIAN)，避免位置参数函数把对象字符串化为 [object Object]
         res = await ctx.generateQuietPrompt(mergedPrompt, false, true);
+      } catch (err) {
+        res = await ctx.generateQuietPrompt({
+          quietPrompt: mergedPrompt,
+          quietToLoud: false,
+          skipWIAN: true,
+        });
       }
       return String(res || '');
     }
@@ -711,6 +930,10 @@ function normalizeServerFrameToVersion(frame, extraMeta = {}) {
       ? `/api/plugins/cineframe/gallery/file/${encodeURIComponent(frame.cardSlug)}/${encodeURIComponent(frame.imageId)}`
       : ''
   );
+  const resolvedSize = frame.size ?? frame.promptPack?.size ?? extraMeta.size ?? '';
+  const resolvedRating = frame.rating ?? frame.promptPack?.rating ?? extraMeta.rating ?? '';
+  const resolvedFrameId = frame.frameId ?? frame.frame_id ?? frame.promptPack?.frame_id ?? extraMeta.frameId ?? '';
+  const resolvedTitle = frame.title ?? frame.promptPack?.title ?? extraMeta.title ?? '';
   return {
     id: String(frame.id || frame.imageId || `cf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
     imageId: String(frame.imageId || frame.id || ''),
@@ -720,6 +943,10 @@ function normalizeServerFrameToVersion(frame, extraMeta = {}) {
     engine: frame.engine || extraMeta.engine || state.serverConfig.activeEngine || 'nai',
     chainId: frame.chainId || extraMeta.chainId || '',
     createdAt: frame.createdAt || Date.now(),
+    ...(resolvedSize ? { size: resolvedSize } : {}),
+    ...(resolvedRating ? { rating: resolvedRating } : {}),
+    ...(resolvedFrameId ? { frameId: resolvedFrameId } : {}),
+    ...(resolvedTitle ? { title: resolvedTitle } : {}),
     storyboard: frame.storyboard || extraMeta.storyboard || {},
     baseCaption: frame.baseCaption ?? frame.promptPack?.base_caption ?? extraMeta.baseCaption ?? '',
     charCaptions: frame.charCaptions || frame.promptPack?.char_captions || extraMeta.charCaptions || [],
@@ -727,14 +954,44 @@ function normalizeServerFrameToVersion(frame, extraMeta = {}) {
   };
 }
 
-function hasImageInSwipeBucket(mes, swipeId, imageId) {
-  if (!mes || !imageId) return false;
+function findLegacySlotEntry(mes, swipeId, mesId, slotGroupId) {
+  const key = String(swipeId ?? getMessageSwipeId(mes));
+  const list = mes?.extra?.forgeDirector?.swipes?.[key]?.slots;
+  if (!Array.isArray(list)) return { list: null, slot: null, index: -1 };
+  const mesKey = mesId !== '' && mesId !== undefined && mesId !== null ? String(mesId) : 'x';
+  const targetGid = String(slotGroupId || '').trim();
+  const index = list.findIndex((s, idx) => {
+    if (!s || typeof s !== 'object') return false;
+    const derived = String(s.slotGroupId || (s.id ? `legacy_${s.id}` : `legacy_fd_${mesKey}_${key}_${idx}`)).trim();
+    return derived === targetGid;
+  });
+  return { list, slot: index >= 0 ? list[index] : null, index };
+}
+
+function getFrameIdentityUrl(frameLike) {
+  if (!frameLike || typeof frameLike !== 'object') return '';
+  return String(frameLike.imageUrl || frameLike.url || frameLike.stImageUrl || frameLike.filePath || '').trim();
+}
+
+function hasImageInSwipeBucket(mes, swipeId, imageId, fallbackFrame = null) {
+  if (!mes) return false;
+  const targetId = String(imageId || '').trim();
+  const targetUrl = getFrameIdentityUrl(fallbackFrame);
+  if (!targetId && !targetUrl) return false;
   const bucket = getCineframeSwipeBucket(mes, swipeId, false);
   const slots = Array.isArray(bucket?.slots) ? bucket.slots : [];
-  const targetId = String(imageId);
   for (const slot of slots) {
     const versions = Array.isArray(slot?.versions) ? slot.versions : [];
-    if (versions.some((v) => String(v?.imageId || v?.id || '') === targetId)) {
+    if (versions.some((v) => {
+      if (!v || typeof v !== 'object') return false;
+      const vid = String(v.imageId || v.id || '').trim();
+      if (targetId && vid && vid === targetId) return true;
+      if (!targetId && targetUrl) {
+        const vUrl = getFrameIdentityUrl(v);
+        if (vUrl && vUrl === targetUrl) return true;
+      }
+      return false;
+    })) {
       return true;
     }
   }
@@ -767,6 +1024,32 @@ function recordAckedJobId(mes, jobId) {
     return true;
   }
   return false;
+}
+
+function removeAckedJobId(mes, jobId) {
+  const jid = String(jobId || '').trim();
+  const list = mes?.extra?.cineframe?.__ackedJobIds;
+  if (!jid || !Array.isArray(list)) return false;
+  const idx = list.indexOf(jid);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    return true;
+  }
+  return false;
+}
+
+function trackInFlightAckSave(jobId, savePromise) {
+  const jid = String(jobId || '').trim();
+  if (!jid || !savePromise) return savePromise;
+  const tracked = Promise.resolve(savePromise)
+    .then((v) => v !== false, () => false)
+    .finally(() => {
+      if (state.inFlightAckSaveMap.get(jid) === tracked) {
+        state.inFlightAckSaveMap.delete(jid);
+      }
+    });
+  state.inFlightAckSaveMap.set(jid, tracked);
+  return tracked;
 }
 
 function ackServerJob(serverJobId) {
@@ -806,36 +1089,81 @@ function upsertResultsIntoMessage({
   const list = Array.isArray(items) ? items : [];
   let writtenCount = 0;
 
+  const normalizedDefaultSlotGroupId = String(slotGroupId || '').trim();
+  const isGenericFloorDefaultSlot = isFloorDefaultSlotGroupId(normalizedDefaultSlotGroupId);
   for (let idx = 0; idx < list.length; idx += 1) {
     const item = list[idx] || {};
     const frame = item.frame || item;
     const ver = normalizeServerFrameToVersion(frame);
-    if (ver.imageId && hasImageInSwipeBucket(mes, swipeId, ver.imageId)) {
+    if ((ver.imageId || getFrameIdentityUrl(ver)) && hasImageInSwipeBucket(mes, swipeId, ver.imageId, ver)) {
       continue;
     }
 
-    const itemSlotGroupId = item.slotGroupId !== undefined ? item.slotGroupId : (idx === 0 ? slotGroupId : '');
+    const itemSlotGroupId = item.slotGroupId !== undefined
+      ? String(item.slotGroupId || '').trim()
+      : (isGenericFloorDefaultSlot ? (idx === 0 ? normalizedDefaultSlotGroupId : '') : normalizedDefaultSlotGroupId);
     const anchorQuote = item.anchorQuote || '';
     const anchorFingerprint = item.anchorFingerprint || '';
 
     let slot = itemSlotGroupId
-      ? bucket.slots.find((s) => s.slotGroupId === itemSlotGroupId)
+      ? bucket.slots.find((s) => String(s?.slotGroupId || '').trim() === itemSlotGroupId)
       : null;
 
+    const applySlotOverrides = (targetSlot, src) => {
+      if (!targetSlot || !src) return;
+      const textOv = String(src.targetTextOverride || '');
+      if (textOv.trim()) targetSlot.targetTextOverride = textOv;
+      const sizeOv = String(src.sizeModeOverride || '').trim();
+      if (sizeOv) targetSlot.sizeModeOverride = sizeOv;
+      const wOv = Number(src.widthOverride);
+      if (Number.isFinite(wOv) && wOv > 0) targetSlot.widthOverride = wOv;
+      const hOv = Number(src.heightOverride);
+      if (Number.isFinite(hOv) && hOv > 0) targetSlot.heightOverride = hOv;
+      const scopeOv = String(src.characterScopeOverride || '').trim();
+      if (scopeOv) targetSlot.characterScopeOverride = normalizeCharacterScope(scopeOv, 'all');
+      if (src.persistMaxFramesOverride !== false) {
+        const mfOv = Number(src.maxFramesOverride);
+        if (Number.isFinite(mfOv) && mfOv > 0) targetSlot.maxFramesOverride = normalizeMaxFrames(mfOv, 1);
+      }
+    };
+
     if (!slot) {
+      const migratedLegacyVersions = [];
+      let inheritedAnchorText = anchorQuote;
+      let inheritedAnchorFp = anchorFingerprint;
+      if (itemSlotGroupId) {
+        const { slot: legacySlot } = findLegacySlotEntry(mes, swipeId, resolvedMesId, itemSlotGroupId);
+        if (legacySlot) {
+          inheritedAnchorText = inheritedAnchorText || legacySlot.anchorText || '';
+          inheritedAnchorFp = inheritedAnchorFp || legacySlot.anchorFingerprint || '';
+          if (Array.isArray(legacySlot.versions) && legacySlot.versions.length > 0) {
+            for (const lv of legacySlot.versions) {
+              if (lv && typeof lv === 'object') migratedLegacyVersions.push({ ...lv });
+            }
+          } else if (legacySlot.imageUrl || legacySlot.url || legacySlot.filePath || legacySlot.imageId) {
+            migratedLegacyVersions.push(normalizeServerFrameToVersion(legacySlot));
+          }
+        }
+      }
+      const createdSlotId = itemSlotGroupId
+        || `${AUTO_ANON_SLOT_PREFIX}${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      const isItemNamed = Boolean(itemSlotGroupId) && !isFloorDefaultSlotGroupId(itemSlotGroupId);
       slot = {
-        slotGroupId: itemSlotGroupId || `slot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        anchorText: anchorQuote,
-        anchorFingerprint,
+        slotGroupId: createdSlotId,
+        slotKind: isItemNamed ? 'named' : 'default',
+        anchorText: inheritedAnchorText,
+        anchorFingerprint: inheritedAnchorFp,
         activeVersionId: ver.id,
-        versions: [ver],
+        versions: [...migratedLegacyVersions, ver],
       };
+      applySlotOverrides(slot, item);
       bucket.slots.push(slot);
     } else {
       if (!Array.isArray(slot.versions)) slot.versions = [];
       slot.versions.push(ver);
       slot.activeVersionId = ver.id;
       if (anchorQuote && !slot.anchorText) slot.anchorText = anchorQuote;
+      applySlotOverrides(slot, item);
     }
 
     state.dirtyHosts.add(`${resolvedMesId}:${slot.slotGroupId}`);
@@ -846,11 +1174,20 @@ function upsertResultsIntoMessage({
   if (writtenCount > 0 || ackRecorded) {
     ensureMessageUid(mes);
     const saveChatId = resolvedByUid >= 0 ? curChatId : (expectedChatId || curChatId);
-    const savePromise = persistChatSafely(saveChatId);
+    const savePromise = persistChatSafely(saveChatId).then((savedOk) => {
+      if (savedOk === false && ackRecorded) {
+        removeAckedJobId(mes, ackJobId);
+      }
+      return savedOk !== false;
+    });
+    if (ackJobId) {
+      trackInFlightAckSave(ackJobId, savePromise);
+    }
     scheduleReconcile();
     return { ok: true, writtenCount, mesId: resolvedMesId, savePromise };
   }
-  return { ok: true, writtenCount: 0, mesId: resolvedMesId, savePromise: Promise.resolve() };
+  const existingAckSave = ackJobId ? (state.inFlightAckSaveMap.get(ackJobId) || Promise.resolve(true)) : Promise.resolve(true);
+  return { ok: true, writtenCount: 0, mesId: resolvedMesId, savePromise: existingAckSave };
 }
 
 function upsertResultIntoMessage({
@@ -921,13 +1258,118 @@ function sleepWithAbort(ms, signal, wakeTarget = null) {
   });
 }
 
+function enrichCharCaptionsWithExpFrame(rawCharCaptions, expFrame, sbFrame) {
+  const list = Array.isArray(rawCharCaptions) ? rawCharCaptions : [];
+  const expChars = Array.isArray(expFrame?.characters)
+    ? expFrame.characters
+    : (Array.isArray(expFrame?.char_captions) ? expFrame.char_captions : []);
+  const sbSubs = Array.isArray(sbFrame?.subjects) ? sbFrame.subjects : [];
+  return list.map((cc, i) => {
+    if (!cc || typeof cc !== 'object') return cc;
+    const expC = expChars[i] && typeof expChars[i] === 'object' ? expChars[i] : {};
+    const sbS = sbSubs[i] && typeof sbSubs[i] === 'object' ? sbSubs[i] : {};
+    return {
+      ...cc,
+      ...(cc.name || expC.name || sbS.name ? { name: cc.name || expC.name || sbS.name } : {}),
+      ...(cc.uc !== undefined ? { uc: cc.uc } : (expC.uc !== undefined ? { uc: expC.uc } : {})),
+    };
+  });
+}
+
+function buildBatchItemsFromServerJob({
+  images = [],
+  storyboard = null,
+  expandedFrames = null,
+  slotGroupId = '',
+  cardSlug = '',
+  engine = '',
+  chainId = '',
+  overrides = {},
+  persistMaxFramesOverride = true,
+  mes = null,
+  swipeId = 0,
+  skipExisting = false,
+} = {}) {
+  const sbFrames = Array.isArray(storyboard?.frames)
+    ? storyboard.frames
+    : (Array.isArray(storyboard) ? storyboard : (storyboard ? [storyboard] : []));
+  const expFrames = Array.isArray(expandedFrames?.frames)
+    ? expandedFrames.frames
+    : (Array.isArray(expandedFrames) ? expandedFrames : (expandedFrames ? [expandedFrames] : []));
+  const resolvedSlotGroupId = String(slotGroupId || '').trim();
+  const isNamedPortalOrCustomSlot = Boolean(
+    resolvedSlotGroupId && !isFloorDefaultSlotGroupId(resolvedSlotGroupId),
+  );
+  const items = [];
+  const seenInBatch = new Set();
+  for (let idx = 0; idx < images.length; idx += 1) {
+    const img = images[idx];
+    if (!img) continue;
+    const imgId = String(img?.imageId || img?.id || '').trim();
+    const imgIdentityUrl = getFrameIdentityUrl(img);
+    const batchKey = imgId ? `id:${imgId}` : (imgIdentityUrl ? `url:${imgIdentityUrl}` : '');
+    if (batchKey) {
+      if (seenInBatch.has(batchKey)) continue;
+      seenInBatch.add(batchKey);
+    }
+    if (skipExisting && mes && (imgId || imgIdentityUrl) && hasImageInSwipeBucket(mes, swipeId, imgId, img)) {
+      continue;
+    }
+    const sbFrame = sbFrames[idx] || sbFrames[0] || {};
+    const expFrame = expFrames[idx] || expFrames[0] || {};
+    const rawCharCaptions = img.charCaptions ?? expFrame?.char_captions ?? expFrame?.characters;
+    const enrichedCharCaptions = enrichCharCaptionsWithExpFrame(rawCharCaptions, expFrame, sbFrame);
+    const applyOverride = idx === 0;
+    const ovText = String(overrides.targetTextOverride || '');
+    const ovSize = String(overrides.sizeModeOverride || '').trim();
+    const ovW = Number(overrides.widthOverride);
+    const ovH = Number(overrides.heightOverride);
+    const ovScope = String(overrides.characterScopeOverride || '').trim();
+    const ovMf = Number(overrides.maxFramesOverride);
+    items.push({
+      slotGroupId: isNamedPortalOrCustomSlot ? resolvedSlotGroupId : (idx === 0 ? resolvedSlotGroupId : ''),
+      ...(applyOverride && ovText.trim() ? { targetTextOverride: ovText } : {}),
+      ...(applyOverride && ovSize ? { sizeModeOverride: ovSize } : {}),
+      ...(applyOverride && Number.isFinite(ovW) && ovW > 0 ? { widthOverride: ovW } : {}),
+      ...(applyOverride && Number.isFinite(ovH) && ovH > 0 ? { heightOverride: ovH } : {}),
+      ...(applyOverride && ovScope ? { characterScopeOverride: ovScope } : {}),
+      ...(applyOverride && persistMaxFramesOverride && Number.isFinite(ovMf) && ovMf > 0
+        ? { maxFramesOverride: normalizeMaxFrames(ovMf, 1) }
+        : {}),
+      persistMaxFramesOverride,
+      frame: {
+        ...img,
+        cardSlug: img.cardSlug || cardSlug || '',
+        engine: img.engine || engine || '',
+        chainId: img.chainId || chainId || '',
+        size: img.size ?? expFrame?.size ?? sbFrame?._sizeModeOverride ?? '',
+        rating: img.rating ?? expFrame?.rating ?? sbFrame?.rating ?? '',
+        frameId: img.frameId ?? expFrame?.frame_id ?? sbFrame?.frame_id ?? '',
+        title: img.title ?? expFrame?.title ?? sbFrame?.title ?? '',
+        storyboard: img.storyboard || sbFrame,
+        baseCaption: img.baseCaption ?? expFrame?.base_caption,
+        charCaptions: enrichedCharCaptions,
+        negativePrompt: img.negativePrompt ?? expFrame?.negative_prompt ?? expFrame?.negative_extra,
+      },
+      anchorQuote: sbFrame?.anchor_quote || img.anchorQuote || '',
+      anchorFingerprint: img.anchorFingerprint || '',
+    });
+  }
+  return items;
+}
+
 async function runStageViaHost({ stage, payload, job }) {
   if (job?.cancelled || job?.signal?.aborted) {
     throw new DOMException('已取消', 'AbortError');
   }
+  const enrichedPayload = {
+    ...(payload || {}),
+    chatId: payload?.chatId ?? job?.chatId ?? getCurrentChatId() ?? '',
+    mesId: payload?.mesId ?? job?.mesId ?? null,
+  };
   const built = await apiFetch('/stages/build-prompt', {
     method: 'POST',
-    body: { stage, ...payload },
+    body: { stage, ...enrichedPayload },
     signal: job?.signal,
   });
   if (built?.skip || built?.skipped) return built;
@@ -938,23 +1380,37 @@ async function runStageViaHost({ stage, payload, job }) {
   const messages = Array.isArray(built?.messages) ? built.messages : [];
   if (!messages.length) throw new Error(`阶段 ${stage} 未返回提示词消息`);
 
-  const rawOutput = await callTavernHostLlm(messages, { signal: job?.signal });
+  const minTokensFloor = Number(built?.minTokensFloor) || 0;
+  const rawOutput = await callTavernHostLlm(messages, {
+    signal: job?.signal,
+    minTokensFloor,
+  });
   if (job?.cancelled || job?.signal?.aborted) {
     throw new DOMException('已取消', 'AbortError');
   }
 
-  return apiFetch('/stages/parse-output', {
-    method: 'POST',
-    body: { stage, rawOutput, ...payload },
-    signal: job?.signal,
-  });
+  try {
+    return await apiFetch('/stages/parse-output', {
+      method: 'POST',
+      body: { stage, rawOutput, ...enrichedPayload },
+      signal: job?.signal,
+    });
+  } catch (err) {
+    if (minTokensFloor > 0 && /json|截断|解析/i.test(String(err?.message || ''))) {
+      err.message = `${err.message}（建议检查酒馆主接口预设 max_tokens ≥ ${minTokensFloor} 或改用独立大模型）`;
+    }
+    throw err;
+  }
 }
 
-async function waitForServerJobCompletion(serverJobId, localJobId) {
+async function waitForServerJobCompletion(serverJobId, localJobId, { maxFrames = 0 } = {}) {
   state.serverJobMap.set(serverJobId, localJobId);
-  const start = Date.now();
-  const DEADLINE_MS = 240000;
-  const MAX_CONSECUTIVE_POLL_ERRORS = 12;
+  const localAtStart = state.activeJobs.get(localJobId);
+  const framesCount = Math.max(1, Math.min(4, Number(maxFrames || localAtStart?.maxFrames || 1) || 1));
+  const DEADLINE_MS = Math.max(240000, 180000 + framesCount * 210000);
+  const MAX_CONSECUTIVE_POLL_ERRORS = Math.max(24, framesCount * 8);
+  let lastProgressAt = Date.now();
+  let lastProgressSig = '';
   let consecutiveErrors = 0;
   let terminalReached = false;
   let cancelRequested = false;
@@ -969,10 +1425,17 @@ async function waitForServerJobCompletion(serverJobId, localJobId) {
   };
 
   const handleServerSnapshot = (sj) => {
+    const sig = `${sj?.updatedAt || ''}|${sj?.step || ''}|${sj?.message || sj?.progressText || ''}|${Array.isArray(sj?.images) ? sj.images.length : 0}`;
+    if (sig !== lastProgressSig) {
+      lastProgressSig = sig;
+      lastProgressAt = Date.now();
+    }
     if (sj?.step) {
       updateJobState(localJobId, {
         step: sj.step,
         message: sj.message || sj.progressText || `正在执行第 ${sj.step} 步...`,
+        ...(sj.storyboard ? { storyboard: sj.storyboard } : {}),
+        ...(sj.expandedFrames ? { expandedFrames: sj.expandedFrames } : {}),
       });
     }
     if (sj?.status === 'done' || sj?.status === 'completed' || sj?.status === 'paused' || sj?.status === 'skipped') {
@@ -981,17 +1444,25 @@ async function waitForServerJobCompletion(serverJobId, localJobId) {
     }
     if (sj?.status === 'failed' || sj?.status === 'error') {
       terminalReached = true;
-      throw Object.assign(new Error(sj.error || '服务端任务失败'), { isServerTerminalError: true });
+      throw Object.assign(new Error(sj.error || '服务端任务失败'), {
+        isServerTerminalError: true,
+        images: Array.isArray(sj.images) ? sj.images : [],
+        serverJob: sj,
+      });
     }
     if (sj?.status === 'cancelled') {
       terminalReached = true;
-      throw Object.assign(new Error('已取消'), { isUserCancelled: true });
+      throw Object.assign(new Error('已取消'), {
+        isUserCancelled: true,
+        images: Array.isArray(sj.images) ? sj.images : [],
+        serverJob: sj,
+      });
     }
     return { done: false };
   };
 
   try {
-    while (Date.now() - start < DEADLINE_MS) {
+    while (Date.now() - lastProgressAt < DEADLINE_MS) {
       const local = state.activeJobs.get(localJobId);
       if (!local || local.cancelled || local.signal?.aborted) {
         requestServerCancel();
@@ -1035,7 +1506,7 @@ async function waitForServerJobCompletion(serverJobId, localJobId) {
           );
         }
         const backoffMs = Math.min(10000, Math.round(900 * Math.pow(1.4, consecutiveErrors - 1)));
-        const remainingMs = DEADLINE_MS - (Date.now() - start);
+        const remainingMs = DEADLINE_MS - (Date.now() - lastProgressAt);
         if (remainingMs <= 0) break;
         await sleepWithAbort(Math.min(backoffMs, remainingMs), local.signal, local);
       }
@@ -1053,7 +1524,11 @@ async function waitForServerJobCompletion(serverJobId, localJobId) {
       requestServerCancel();
     }
     if (err?.name === 'AbortError' || err?.isUserCancelled) {
-      throw new Error('已取消');
+      if (err && typeof err === 'object') {
+        err.isUserCancelled = true;
+        throw err;
+      }
+      throw Object.assign(new Error('已取消'), { isUserCancelled: true });
     }
     throw err;
   }
@@ -1066,14 +1541,83 @@ function parseExplicitFloorIndex(raw) {
   return Number.isInteger(n) ? n : NaN;
 }
 
+async function flushWorldbookDraftForDraw({ skipPendingSaveWait = false } = {}) {
+  if (!skipPendingSaveWait && state.pendingWbSavePromise) {
+    await state.pendingWbSavePromise.catch(() => {});
+  }
+  if (state.writerBusy) {
+    return { ok: true, skipped: true };
+  }
+  if (!state.wbDirty || !state.editingWorldbook?.id) {
+    return { ok: true };
+  }
+  if (typeof state.flushDirtyWorldbook === 'function') {
+    return state.flushDirtyWorldbook({ silent: true });
+  }
+  const entries = Array.isArray(state.editingWorldbook.entries) ? state.editingWorldbook.entries : [];
+  if (entries.some((e) => e && e.kind === 'character' && (e._pendingEmptyName || !String(e.name || '').trim()))) {
+    return {
+      ok: false,
+      skipped: true,
+      validationFailed: true,
+      error: new Error('存在未填写角色名的角色条目'),
+    };
+  }
+  try {
+    const res = await apiFetch(`/worldbooks/${encodeURIComponent(state.editingWorldbook.id)}`, {
+      method: 'PUT',
+      body: { worldbook: state.editingWorldbook },
+    });
+    state.unsavedWorldbookDrafts.delete(state.editingWorldbook.id);
+    if (res?.worldbook?.id) state.unsavedWorldbookDrafts.delete(res.worldbook.id);
+    applyWorldbookSyncResult(res, { updateEditing: true });
+    await resolveWorldbookForCurrentCard({ preserveViewing: true, skipPendingSaveWait: true });
+    state.wbDirty = false;
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
+function checkStep4KeyReady(effectivePauseMode = 'none') {
+  const mode = effectivePauseMode === 'step2_next' ? 'none' : effectivePauseMode;
+  if (mode !== 'none') return true;
+  const prefs = getPrefs();
+  const srv = state.serverConfig;
+  const engine = prefs.engineOverride || srv.activeEngine || 'nai';
+  const naiCfg = srv.nai || {};
+  const hasNaiKey = Boolean(
+    String(naiCfg.apiKey || '').trim()
+    || (Array.isArray(naiCfg.keys) && naiCfg.keys.some((k) => String(k || '').trim())),
+  );
+  if (engine === 'nai' && !hasNaiKey) {
+    const msg = '请先在「接口与通道」填写 NovelAI API 密钥（或切换至 ComfyUI）';
+    showToast(msg, 'err');
+    workbenchMgr?.open('channels', { notice: msg });
+    return false;
+  }
+  return true;
+}
+
 async function executePipeline({
   mesId,
   swipeId,
   slotGroupId = '',
+  anchorHint = '',
   userDemand = '',
+  targetTextOverride = '',
+  sizeModeOverride = '',
+  widthOverride = 0,
+  heightOverride = 0,
+  characterScopeOverride = '',
+  characterScope = '',
+  maxFramesOverride = 0,
+  maxFrames = 0,
+  persistMaxFramesOverride = true,
   startStep = 1,
   stopAfterStep = 4,
   storyboard = null,
+  baseStoryboard = null,
   expandedFrames = null,
   seed = '',
   forceNew = false,
@@ -1096,23 +1640,39 @@ async function executePipeline({
   const chainId = (prefs.chainOverride !== undefined && prefs.chainOverride !== '')
     ? prefs.chainOverride
     : (srv.activeChainId || '2.5d串');
-  const sizeMode = prefs.sizeMode || prefs.resolutionMode || 'auto';
+  const normalizedTargetTextOverride = String(targetTextOverride || '');
+  const isOverrideSlot = Boolean(normalizedTargetTextOverride.trim());
+  const isNamedSlot = Boolean(String(slotGroupId || '').trim());
+  const rawExplicitMaxFrames = Number(maxFramesOverride || maxFrames);
+  const hasExplicitMaxFramesOverride = Number.isFinite(rawExplicitMaxFrames) && rawExplicitMaxFrames > 0;
+  const sbFrameCount = (startStep >= 3 && Array.isArray(storyboard?.frames)) ? storyboard.frames.length : 0;
+  const expFrameCount = (startStep === 4 && Array.isArray(expandedFrames)) ? expandedFrames.length : 0;
+  const inferredContinuationFrames = expFrameCount > 0 ? expFrameCount : sbFrameCount;
+  const effectiveMaxFrames = hasExplicitMaxFramesOverride
+    ? normalizeMaxFrames(rawExplicitMaxFrames, 1)
+    : (inferredContinuationFrames > 0
+      ? normalizeMaxFrames(inferredContinuationFrames, 1)
+      : ((isNamedSlot || isOverrideSlot) ? 1 : normalizeMaxFrames(prefs.maxFrames, 1)));
+  const shouldPersistMaxFramesOverride = Boolean(
+    persistMaxFramesOverride !== false && (hasExplicitMaxFramesOverride || isNamedSlot || isOverrideSlot),
+  );
+  const cleanSizeModeOverride = String(sizeModeOverride || '').trim();
+  const hasWidthOverride = Number.isFinite(Number(widthOverride)) && Number(widthOverride) > 0;
+  const hasHeightOverride = Number.isFinite(Number(heightOverride)) && Number(heightOverride) > 0;
+  const sizeMode = cleanSizeModeOverride || ((hasWidthOverride && hasHeightOverride) ? 'custom' : (prefs.sizeMode || prefs.resolutionMode || 'auto'));
   const enrichmentLevel = prefs.enrichmentLevel || srv.enrichmentLevel || 'cinematic';
   const promptFormat = prefs.promptFormat || srv.promptFormat || 'mixed';
   const ratingCap = srv.ratingCap || 'X';
   const effectivePauseMode = isSandbox ? 'none' : (pauseModeOverride !== undefined ? pauseModeOverride : (prefs.pauseMode || 'none'));
-  const customWidth = Number(prefs.customWidth) || 832;
-  const customHeight = Number(prefs.customHeight) || 1216;
-  const naiCfg = srv.nai || {};
-  const hasNaiKey = Boolean(
-    String(naiCfg.apiKey || '').trim()
-    || (Array.isArray(naiCfg.keys) && naiCfg.keys.some((k) => String(k || '').trim())),
-  );
-  if (!isSandbox && stopAfterStep === 4 && engine === 'nai' && !hasNaiKey && effectivePauseMode === 'none') {
+  const customWidth = hasWidthOverride ? Number(widthOverride) : (Number(prefs.customWidth) || 832);
+  const customHeight = hasHeightOverride ? Number(heightOverride) : (Number(prefs.customHeight) || 1216);
+  const rawScopeOverride = String(characterScopeOverride || characterScope || '').trim();
+  const cleanScopeOverride = rawScopeOverride ? normalizeCharacterScope(rawScopeOverride, '') : '';
+  const hasExplicitScopeOverride = Boolean(cleanScopeOverride);
+  const effectiveCharacterScope = cleanScopeOverride
+    || (isOverrideSlot ? 'all' : normalizeCharacterScope(prefs.characterScope, 'all'));
+  if (!isSandbox && stopAfterStep === 4 && !checkStep4KeyReady(effectivePauseMode)) {
     rollbackAutoDedup();
-    const msg = '请先在「接口与通道」填写 NovelAI API 密钥（或切换至 ComfyUI）';
-    showToast(msg, 'err');
-    workbenchMgr?.open('channels', { notice: msg });
     return { ok: false, missingNaiKey: true };
   }
 
@@ -1179,7 +1739,17 @@ async function executePipeline({
     targetUid: initialUid,
     chatId: expectedChatId,
     slotGroupId,
+    anchorHint: String(anchorHint || ''),
     userDemand: String(userDemand || ''),
+    seed: seed ?? '',
+    targetTextOverride: normalizedTargetTextOverride,
+    sizeModeOverride: cleanSizeModeOverride,
+    widthOverride: hasWidthOverride ? Number(widthOverride) : 0,
+    heightOverride: hasHeightOverride ? Number(heightOverride) : 0,
+    characterScopeOverride: cleanScopeOverride,
+    maxFrames: effectiveMaxFrames,
+    maxFramesOverride: shouldPersistMaxFramesOverride ? effectiveMaxFrames : 0,
+    persistMaxFramesOverride: persistMaxFramesOverride !== false,
     step: shouldWaitMvuPre ? 0 : startStep,
     status: 'running',
     message: shouldWaitMvuPre ? '⏳ 等待变量解析...' : '正在准备流水线...',
@@ -1193,9 +1763,19 @@ async function executePipeline({
     abortCtrl,
     signal: abortCtrl.signal,
     serverJobId: '',
+    cancelPromise: null,
   };
 
   if (!isSandbox && initialMesId >= 0) {
+    for (const [oldJid, oldJob] of Array.from(state.activeJobs.entries())) {
+      if (oldJob && oldJob.status?.startsWith?.('paused')
+        && Number(oldJob.mesId) === initialMesId
+        && Number(oldJob.swipeId) === initialSwipeId
+        && slotMatchesGroupId({ slotGroupId: oldJob.slotGroupId || '' }, slotGroupId)) {
+        state.activeJobs.delete(oldJid);
+        if (oldJob.serverJobId) state.serverJobMap.delete(oldJob.serverJobId);
+      }
+    }
     state.activeJobs.set(localJobId, job);
     state.inlineErrors.delete(`${initialMesId}:${initialSwipeId}:${slotGroupId || 'main'}`);
     if (!shouldWaitMvuPre) {
@@ -1205,6 +1785,10 @@ async function executePipeline({
     updateFloatingDockUI();
     workbenchMgr?.renderIfOpen?.();
   }
+
+  let turnCtx = sandboxContext || null;
+  let curStoryboard = storyboard;
+  let curExpanded = expandedFrames;
 
   try {
     if (shouldWaitMvuPre) {
@@ -1248,7 +1832,8 @@ async function executePipeline({
       targetUid = postWaitUid;
       job.targetUid = postWaitUid;
       if (autoDedupKey && postWaitUid) {
-        const uidDedupKey = `${expectedChatId}:${postWaitUid}:${postWaitSwipeId}`;
+        const slotSuffix = slotGroupId ? `:${slotGroupId}` : '';
+        const uidDedupKey = `${expectedChatId}:${postWaitUid}:${postWaitSwipeId}${slotSuffix}`;
         state.autoDrawnKeys.add(uidDedupKey);
         autoDedupKeys.add(uidDedupKey);
         if (autoDedupKey !== uidDedupKey) {
@@ -1261,7 +1846,15 @@ async function executePipeline({
       workbenchMgr?.renderIfOpen?.();
     }
 
-    let turnCtx = sandboxContext;
+    if (!isSandbox) {
+      const wbFlushRes = await flushWorldbookDraftForDraw();
+      if (wbFlushRes?.ok === false) {
+        const reason = wbFlushRes?.error?.message || '自动保存未完成';
+        showToast(`世界书草稿未保存（已按已落盘版本继续出图）：${reason}`, 'warn');
+      }
+    }
+
+    turnCtx = sandboxContext;
     if (!turnCtx) {
       const bridgeReady = await ensureUniversalBridgeReady();
       if (!bridgeReady || typeof window.CineFrame?.collectTurnContext !== 'function') {
@@ -1272,6 +1865,9 @@ async function executePipeline({
         contextFloors: prefs.contextFloors ?? 4,
         userDemand,
         swipeId: initialSwipeId,
+        slotGroupId,
+        targetTextOverride: normalizedTargetTextOverride,
+        isOverrideSlot,
       });
     }
 
@@ -1286,7 +1882,15 @@ async function executePipeline({
     }
 
     const cardSlug = turnCtx.cardBundle?.cardSlug || 'default_card';
-    const recentShots = isSandbox ? [] : collectRecentShots(latestChat, targetMesId >= 0 ? targetMesId : initialMesId, 2);
+    const effectiveTargetText = isOverrideSlot
+      ? normalizedTargetTextOverride
+      : turnCtx.targetText;
+    const effectiveHistoryText = (isOverrideSlot && turnCtx?.keepHistoryOnOverride !== true)
+      ? ''
+      : turnCtx.historyText;
+    const recentShots = (isSandbox || isOverrideSlot)
+      ? []
+      : collectRecentShots(latestChat, targetMesId >= 0 ? targetMesId : initialMesId, 2);
 
     if (!isSandbox && targetMesId >= 0 && (job.mesId !== targetMesId || job.swipeId !== targetSwipeId || !state.activeJobs.has(localJobId))) {
       job.mesId = targetMesId;
@@ -1296,8 +1900,8 @@ async function executePipeline({
       floorCardMgr?.reconcileAllMessages();
       updateFloatingDockUI();
     }
-    let curStoryboard = storyboard;
-    let curExpanded = expandedFrames;
+    curStoryboard = storyboard;
+    curExpanded = expandedFrames;
     let curStep = startStep;
 
     while (curStep <= stopAfterStep) {
@@ -1320,15 +1924,24 @@ async function executePipeline({
           payload: {
             cardSlug,
             cardBundle: turnCtx.cardBundle,
-            targetText: turnCtx.targetText,
-            historyText: turnCtx.historyText,
+            targetText: effectiveTargetText,
+            historyText: effectiveHistoryText,
             stateVars: turnCtx.stateVars,
             mvuStateSummary: turnCtx.mvuStateSummary || '',
             userDemand: turnCtx.userDemand,
             storyboard: curStoryboard,
-            maxFrames: Number(prefs.maxFrames) || 1,
-            characterScope: prefs.characterScope || 'all',
+            ...(baseStoryboard ? { baseStoryboard } : {}),
+            maxFrames: effectiveMaxFrames,
+            hasExplicitMaxFrames: hasExplicitMaxFramesOverride,
+            hasExplicitMaxFramesOverride,
+            ...(hasExplicitMaxFramesOverride ? { maxFramesOverride: effectiveMaxFrames } : {}),
+            persistMaxFramesOverride: persistMaxFramesOverride !== false,
+            characterScope: effectiveCharacterScope,
+            ...(cleanScopeOverride ? { characterScopeOverride: cleanScopeOverride } : {}),
+            hasExplicitScopeOverride,
+            isSlotOverride: isOverrideSlot,
             ratingCap,
+            reviewPauseStage: effectivePauseMode,
             enrichmentLevel,
             promptFormat,
             recentShots,
@@ -1336,7 +1949,12 @@ async function executePipeline({
             chainId,
             sizeMode,
             resolutionMode: sizeMode,
-            ...(sizeMode === 'custom' ? { width: customWidth, height: customHeight } : {}),
+            ...((sizeMode === 'custom' || (hasWidthOverride && hasHeightOverride)) ? { width: customWidth, height: customHeight } : {}),
+            chatId: turnCtx.chatId || expectedChatId,
+            mesId: targetMesId,
+            swipeId: targetSwipeId,
+            slotGroupId,
+            ...(anchorHint ? { anchorHint: String(anchorHint) } : {}),
           },
         });
         if (curStep !== 1 && res?.skipped) {
@@ -1394,20 +2012,28 @@ async function executePipeline({
           body: {
             cardSlug,
             cardBundle: turnCtx.cardBundle,
-            targetText: turnCtx.targetText,
-            historyText: turnCtx.historyText,
+            targetText: effectiveTargetText,
+            historyText: effectiveHistoryText,
             stateVars: turnCtx.stateVars,
             mvuStateSummary: turnCtx.mvuStateSummary || '',
             userDemand: turnCtx.userDemand,
             startStep: curStep,
             stopAfterStep: batchEnd,
             storyboard: curStoryboard,
+            ...(baseStoryboard ? { baseStoryboard } : {}),
             expandedFrames: curExpanded,
             seed,
             chainId,
             engine,
-            maxFrames: Number(prefs.maxFrames) || 1,
-            characterScope: prefs.characterScope || 'all',
+            maxFrames: effectiveMaxFrames,
+            hasExplicitMaxFrames: hasExplicitMaxFramesOverride,
+            hasExplicitMaxFramesOverride,
+            ...(hasExplicitMaxFramesOverride ? { maxFramesOverride: effectiveMaxFrames } : {}),
+            persistMaxFramesOverride: persistMaxFramesOverride !== false,
+            characterScope: effectiveCharacterScope,
+            ...(cleanScopeOverride ? { characterScopeOverride: cleanScopeOverride } : {}),
+            hasExplicitScopeOverride,
+            isSlotOverride: isOverrideSlot,
             ratingCap,
             reviewPauseStage: effectivePauseMode,
             enrichmentLevel,
@@ -1415,10 +2041,11 @@ async function executePipeline({
             recentShots,
             sizeMode,
             resolutionMode: sizeMode,
-            ...(sizeMode === 'custom' ? { width: customWidth, height: customHeight } : {}),
+            ...((sizeMode === 'custom' || (hasWidthOverride && hasHeightOverride)) ? { width: customWidth, height: customHeight } : {}),
             ownerToken: CLIENT_OWNER_TOKEN,
             forceNew: Boolean(forceNew),
             slotGroupId,
+            ...(anchorHint ? { anchorHint: String(anchorHint) } : {}),
             insertPosition: prefs.insertPosition || 'anchor',
             chatId: turnCtx.chatId || expectedChatId,
             mesId: targetMesId,
@@ -1430,7 +2057,7 @@ async function executePipeline({
         let stageResult = runRes;
         if (runRes?.jobId && !runRes?.completed && !runRes?.frames && !runRes?.images && !runRes?.skipped && runRes?.status !== 'paused') {
           job.serverJobId = runRes.jobId;
-          stageResult = await waitForServerJobCompletion(runRes.jobId, localJobId);
+          stageResult = await waitForServerJobCompletion(runRes.jobId, localJobId, { maxFrames: effectiveMaxFrames });
         }
         if (stageResult?.skipped) {
           state.activeJobs.delete(localJobId);
@@ -1478,16 +2105,16 @@ async function executePipeline({
         if (stageResult?.status === 'paused' && batchEnd === 4 && effectivePauseMode === 'none') {
           const pausedAtStep = Number(stageResult?.step) || curStep;
           if (pausedAtStep < 4) {
-            if (state.bootstrapped && srv.reviewPauseStage !== 'none') {
-              saveServerConfig({ reviewPauseStage: 'none' }, { silent: true }).catch(() => {});
-            }
             curStep = pausedAtStep + 1;
             continue;
           }
         }
 
         if (batchEnd === 4) {
-          const images = stageResult?.images || stageResult?.frames || (stageResult?.imageUrl ? [stageResult] : []);
+          const rawImages = stageResult?.images || stageResult?.frames || (stageResult?.imageUrl ? [stageResult] : []);
+          const images = (hasExplicitMaxFramesOverride && effectiveMaxFrames === 1 && persistMaxFramesOverride === false && rawImages.length > 1)
+            ? rawImages.slice(0, 1)
+            : rawImages;
           if (!Array.isArray(images) || images.length === 0) {
             throw new Error(stageResult?.error || '出图阶段未返回任何图片结果');
           }
@@ -1525,30 +2152,23 @@ async function executePipeline({
             job.mvuPhase = '';
           }
 
-          const sbFrames = Array.isArray(curStoryboard?.frames)
-            ? curStoryboard.frames
-            : (Array.isArray(curStoryboard) ? curStoryboard : (curStoryboard ? [curStoryboard] : []));
-          const expFrames = Array.isArray(curExpanded?.frames)
-            ? curExpanded.frames
-            : (Array.isArray(curExpanded) ? curExpanded : (curExpanded ? [curExpanded] : []));
-          const batchItems = images.map((img, idx) => {
-            const sbFrame = sbFrames[idx] || sbFrames[0] || {};
-            const expFrame = expFrames[idx] || expFrames[0] || {};
-            return {
-              slotGroupId: idx === 0 ? slotGroupId : '',
-              frame: {
-                ...img,
-                cardSlug,
-                engine,
-                chainId,
-                storyboard: img.storyboard || sbFrame,
-                baseCaption: img.baseCaption ?? expFrame?.base_caption,
-                charCaptions: img.charCaptions ?? expFrame?.char_captions ?? expFrame?.characters,
-                negativePrompt: img.negativePrompt ?? expFrame?.negative_prompt ?? expFrame?.negative_extra,
-              },
-              anchorQuote: sbFrame?.anchor_quote || img.anchorQuote || '',
-              anchorFingerprint: img.anchorFingerprint || '',
-            };
+          const batchItems = buildBatchItemsFromServerJob({
+            images,
+            storyboard: curStoryboard,
+            expandedFrames: curExpanded,
+            slotGroupId,
+            cardSlug,
+            engine,
+            chainId,
+            persistMaxFramesOverride: persistMaxFramesOverride !== false,
+            overrides: {
+              ...(isOverrideSlot ? { targetTextOverride: normalizedTargetTextOverride } : {}),
+              ...(cleanSizeModeOverride ? { sizeModeOverride: cleanSizeModeOverride } : {}),
+              ...(hasWidthOverride ? { widthOverride: Number(widthOverride) } : {}),
+              ...(hasHeightOverride ? { heightOverride: Number(heightOverride) } : {}),
+              ...(cleanScopeOverride ? { characterScopeOverride: cleanScopeOverride } : {}),
+              ...(shouldPersistMaxFramesOverride ? { maxFramesOverride: effectiveMaxFrames } : {}),
+            },
           });
           const batchWrite = upsertResultsIntoMessage({
             mesId: targetMesId,
@@ -1561,7 +2181,10 @@ async function executePipeline({
           });
           if (job.serverJobId && batchWrite.ok) {
             Promise.resolve(batchWrite.savePromise)
-              .then(() => ackServerJob(job.serverJobId))
+              .then((savedOk) => {
+                if (savedOk !== false) return ackServerJob(job.serverJobId);
+                return null;
+              })
               .catch(() => {});
           }
         }
@@ -1576,31 +2199,340 @@ async function executePipeline({
     return { ok: true };
   } catch (err) {
     rollbackAutoDedup();
+    let salvagedCount = 0;
+    let alreadyPresentCount = 0;
+    const salvagedServerJobId = String(
+      job.serverJobId || err?.jobId || err?.serverJob?.id || err?.job?.id || err?.details?.jobId || '',
+    ).trim();
+    if (salvagedServerJobId && !job.serverJobId) {
+      job.serverJobId = salvagedServerJobId;
+    }
+    const directErrImages = Array.isArray(err?.images)
+      ? err.images
+      : (Array.isArray(err?.details?.images) ? err.details.images : []);
+    if (!isSandbox && (salvagedServerJobId || directErrImages.length > 0)) {
+      if (job.cancelPromise) {
+        await Promise.race([job.cancelPromise, new Promise((r) => setTimeout(r, 1200))]).catch(() => {});
+      }
+      let salvageSj = err?.serverJob || err?.job || err?.details?.job || job.serverTerminalResult || null;
+      if (!salvageSj && directErrImages.length > 0) {
+        salvageSj = { id: salvagedServerJobId, images: directErrImages, storyboard: curStoryboard, expandedFrames: curExpanded };
+      }
+      if (!salvageSj && salvagedServerJobId && !job.status?.startsWith?.('paused')) {
+        const fetched = await apiFetch(`/jobs/${encodeURIComponent(salvagedServerJobId)}`, { timeoutMs: 2500 }).catch(() => null);
+        salvageSj = fetched?.job || fetched || null;
+      }
+      const salvageImagesRaw = Array.isArray(salvageSj?.images) ? salvageSj.images : directErrImages;
+      const salvageImages = (hasExplicitMaxFramesOverride && effectiveMaxFrames === 1 && persistMaxFramesOverride === false && salvageImagesRaw.length > 1)
+        ? salvageImagesRaw.slice(0, 1)
+        : salvageImagesRaw;
+      if (salvageImages.length > 0) {
+        const lockAcquired = Boolean(salvagedServerJobId && !state.recoveringJobIds.has(salvagedServerJobId));
+        if (lockAcquired) state.recoveringJobIds.add(salvagedServerJobId);
+        try {
+          if (!salvagedServerJobId || lockAcquired) {
+            if (isHostMvuExtraAnalysisRunning()) {
+              await waitForHostMvuExtraAnalysisSettled({ maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS }).catch(() => {});
+            }
+            const curChatSalvage = Array.isArray(getCtx()?.chat) ? getCtx().chat : [];
+            const salvageMesId = resolveMesIndexByUid(curChatSalvage, targetUid, targetMesId);
+            const salvageMes = salvageMesId >= 0 ? curChatSalvage[salvageMesId] : null;
+            if (salvageMes && (!salvagedServerJobId || !hasAckedJobId(salvageMes, salvagedServerJobId))) {
+              const salvageItems = buildBatchItemsFromServerJob({
+                images: salvageImages,
+                storyboard: salvageSj?.storyboard || curStoryboard,
+                expandedFrames: salvageSj?.expandedFrames || curExpanded,
+                slotGroupId,
+                cardSlug: salvageSj?.cardSlug || turnCtx?.cardBundle?.cardSlug || '',
+                engine: salvageSj?.engine || engine,
+                chainId: salvageSj?.chainId || chainId,
+                persistMaxFramesOverride: persistMaxFramesOverride !== false,
+                overrides: {
+                  ...(isOverrideSlot ? { targetTextOverride: normalizedTargetTextOverride } : {}),
+                  ...(cleanSizeModeOverride ? { sizeModeOverride: cleanSizeModeOverride } : {}),
+                  ...(hasWidthOverride ? { widthOverride: Number(widthOverride) } : {}),
+                  ...(hasHeightOverride ? { heightOverride: Number(heightOverride) } : {}),
+                  ...(cleanScopeOverride ? { characterScopeOverride: cleanScopeOverride } : {}),
+                  ...(shouldPersistMaxFramesOverride ? { maxFramesOverride: effectiveMaxFrames } : {}),
+                },
+                mes: salvageMes,
+                swipeId: targetSwipeId,
+                skipExisting: true,
+              });
+              if (salvageItems.length > 0) {
+                const wr = upsertResultsIntoMessage({
+                  mesId: salvageMesId,
+                  targetUid,
+                  expectedChatId: job.chatId || expectedChatId,
+                  swipeId: targetSwipeId,
+                  slotGroupId,
+                  ackJobId: salvagedServerJobId,
+                  items: salvageItems,
+                });
+                if (wr.ok) {
+                  salvagedCount = wr.writtenCount || 0;
+                  const savedOk = await Promise.resolve(wr.savePromise).then((v) => v !== false, () => false);
+                  if (savedOk && salvagedServerJobId) {
+                    await ackServerJob(salvagedServerJobId);
+                  } else if (!savedOk) {
+                    console.warn('[CineFrame] 挽救成图持久化失败，已保留未 ack 状态以便重试恢复');
+                  }
+                }
+              }
+            }
+            if (salvageMes && salvagedCount === 0) {
+              alreadyPresentCount = salvageImages.filter((img) => hasImageInSwipeBucket(
+                salvageMes,
+                targetSwipeId,
+                img?.imageId || img?.id || '',
+                img,
+              )).length;
+            }
+          } else {
+            // SSE 或恢复路径正在处理同一 jobId，统计是否已落盘以免吞掉取消反馈
+            const curChatSalvage = Array.isArray(getCtx()?.chat) ? getCtx().chat : [];
+            const salvageMesId = resolveMesIndexByUid(curChatSalvage, targetUid, targetMesId);
+            const salvageMes = salvageMesId >= 0 ? curChatSalvage[salvageMesId] : null;
+            if (salvageMes) {
+              alreadyPresentCount = salvageImages.filter((img) => hasImageInSwipeBucket(
+                salvageMes,
+                targetSwipeId,
+                img?.imageId || img?.id || '',
+                img,
+              )).length;
+            }
+          }
+        } catch (salvageErr) {
+          console.warn('[CineFrame] 挽救部分已成图失败:', salvageErr?.message || salvageErr);
+        } finally {
+          if (lockAcquired) state.recoveringJobIds.delete(salvagedServerJobId);
+        }
+      }
+    }
+
+    const displaySalvagedCount = Math.max(salvagedCount, alreadyPresentCount);
     state.activeJobs.delete(localJobId);
     if (job.serverJobId) state.serverJobMap.delete(job.serverJobId);
     const curChatNow = Array.isArray(getCtx()?.chat) ? getCtx().chat : [];
     const liveMesId = resolveMesIndexByUid(curChatNow, targetUid, targetMesId);
-    if (err.message !== '已取消' && !isSandbox && liveMesId >= 0) {
+    const isCancelledErr = err?.message === '已取消' || err?.isUserCancelled || job.cancelled;
+    if (!isCancelledErr && !isSandbox && liveMesId >= 0) {
       const errKey = `${liveMesId}:${targetSwipeId}:${slotGroupId || 'main'}`;
+      const errMsg = displaySalvagedCount > 0
+        ? `部分失败（已保留前 ${displaySalvagedCount} 张）：${err.message || '生成失败'}`
+        : (err.message || '生成失败');
       state.inlineErrors.set(errKey, {
         key: errKey,
         mesId: liveMesId,
         targetUid,
         swipeId: targetSwipeId,
         slotGroupId,
-        message: err.message || '生成失败',
-        retryParams: { mesId: liveMesId, swipeId: targetSwipeId, slotGroupId, userDemand },
+        message: errMsg,
+        retryParams: {
+          mesId: liveMesId,
+          swipeId: targetSwipeId,
+          slotGroupId,
+          userDemand,
+          ...(isOverrideSlot ? { targetTextOverride: normalizedTargetTextOverride } : {}),
+          ...(cleanSizeModeOverride ? { sizeModeOverride: cleanSizeModeOverride } : {}),
+          ...(hasWidthOverride ? { widthOverride: Number(widthOverride) } : {}),
+          ...(hasHeightOverride ? { heightOverride: Number(heightOverride) } : {}),
+          ...(cleanScopeOverride ? { characterScopeOverride: cleanScopeOverride } : {}),
+          ...(shouldPersistMaxFramesOverride ? { maxFramesOverride: effectiveMaxFrames } : {}),
+        },
       });
     }
     scheduleReconcile();
     workbenchMgr?.renderIfOpen?.();
     if (isSandbox) throw err;
-    showToast(err.message || '配图失败', 'err');
-    return { ok: false, error: err.message };
+    if (isCancelledErr) {
+      if (displaySalvagedCount > 0) {
+        showToast(`已取消后续出图，已保留并挂载前 ${displaySalvagedCount} 张成图`, 'warn');
+      }
+      return { ok: false, cancelled: true, ...(displaySalvagedCount > 0 ? { partialCount: displaySalvagedCount } : {}) };
+    }
+    if (displaySalvagedCount > 0) {
+      showToast(`部分出图失败（已保留前 ${displaySalvagedCount} 张）：${err.message || '配图失败'}`, 'warn');
+    } else {
+      showToast(err.message || '配图失败', 'err');
+    }
+    return { ok: false, error: err.message, ...(displaySalvagedCount > 0 ? { partialCount: displaySalvagedCount } : {}) };
   }
 }
 
-async function triggerDraw({ mesId, userDemand = '', isAuto = false, forceNew = false, autoDedupKey = '' } = {}) {
+function slotHasValidImageUrl(slot) {
+  if (!slot || typeof slot !== 'object') return false;
+  const direct = safeImageUrl(slot.imageUrl || slot.url || '');
+  if (direct) return true;
+  const versions = Array.isArray(slot.versions) ? slot.versions : [];
+  if (!versions.length) return false;
+  const activeId = slot.activeVersionId;
+  const activeVer = activeId ? versions.find((v) => v && v.id === activeId) : null;
+  const targetVer = activeVer || versions[versions.length - 1];
+  return Boolean(safeImageUrl(targetVer?.imageUrl || targetVer?.url || targetVer?.filePath || ''));
+}
+
+function resolveFloorAndSwipe(mesId, swipeId) {
+  const ctx = getCtx();
+  const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+  if (!chat.length) return { chat, targetMesId: -1, mes: null, effectiveSwipeId: 0 };
+  const parsed = parseExplicitFloorIndex(mesId);
+  let targetMesId = -1;
+  if (parsed !== null) {
+    if (!Number.isNaN(parsed) && parsed >= 0 && parsed < chat.length) {
+      targetMesId = parsed;
+    }
+  } else {
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+      const m = chat[i];
+      if (m && !m.is_user && !m.is_system) {
+        targetMesId = i;
+        break;
+      }
+    }
+    if (targetMesId < 0) targetMesId = chat.length - 1;
+  }
+  const mes = targetMesId >= 0 ? chat[targetMesId] : null;
+  const parsedSwipe = parseExplicitFloorIndex(swipeId);
+  const effectiveSwipeId = parsedSwipe !== null && !Number.isNaN(parsedSwipe)
+    ? parsedSwipe
+    : (mes ? getMessageSwipeId(mes) : 0);
+  return { chat, targetMesId, mes, effectiveSwipeId };
+}
+
+function hasSlotImage(mesId, swipeId, slotGroupId = '') {
+  const { mes, effectiveSwipeId } = resolveFloorAndSwipe(mesId, swipeId);
+  if (!mes) return false;
+  const slots = collectDisplaySlotsForSwipe(mes, effectiveSwipeId, mesId);
+  return slots.some((s) => slotMatchesGroupId(s, slotGroupId) && slotHasValidImageUrl(s));
+}
+
+function touchPausedJob(jobId) {
+  const jid = String(jobId || '').trim();
+  if (!jid) return;
+  const job = state.activeJobs.get(jid);
+  if (job && job.status?.startsWith?.('paused')) {
+    job.pausedAt = Date.now();
+  }
+}
+
+function isSlotRunning(mesId, swipeId, slotGroupId = '') {
+  const normalizedSlot = String(slotGroupId || '').trim();
+  const parsedMes = parseExplicitFloorIndex(mesId);
+  const parsedSwipe = parseExplicitFloorIndex(swipeId);
+  const resolved = resolveFloorAndSwipe(mesId, swipeId);
+  const checkMesId = parsedMes !== null && !Number.isNaN(parsedMes) ? parsedMes : resolved.targetMesId;
+  if (checkMesId < 0) return false;
+  const checkSwipeId = parsedSwipe !== null && !Number.isNaN(parsedSwipe) ? parsedSwipe : resolved.effectiveSwipeId;
+  const now = Date.now();
+
+  let running = false;
+  for (const [jid, j] of Array.from(state.activeJobs.entries())) {
+    if (!j) continue;
+    const isSameTarget = Number(j.mesId) === checkMesId
+      && Number(j.swipeId) === checkSwipeId
+      && slotMatchesGroupId({ slotGroupId: j.slotGroupId || '' }, normalizedSlot);
+    if (j.status?.startsWith?.('paused')) {
+      if (isSameTarget) {
+        const refTs = Number(j.pausedAt || j.startedAt || 0);
+        if (refTs > 0 && now - refTs > PAUSED_JOB_TTL_MS) {
+          state.activeJobs.delete(jid);
+          if (j.serverJobId) state.serverJobMap.delete(j.serverJobId);
+        }
+      }
+      continue;
+    }
+    if (j.status !== 'running') continue;
+    if (isSameTarget) {
+      running = true;
+    }
+  }
+  return running;
+}
+
+async function drawSlot({
+  mesId,
+  swipeId,
+  slotGroupId = '',
+  userDemand = '',
+  targetTextOverride = '',
+  sizeModeOverride = '',
+  widthOverride = 0,
+  heightOverride = 0,
+  characterScopeOverride = '',
+  characterScope = '',
+  maxFramesOverride = 0,
+  maxFrames = 0,
+  isAuto = false,
+  forceNew = false,
+  autoDedupKey = '',
+} = {}) {
+  const ctx = getCtx();
+  if (!ctx?.chat?.length) {
+    if (autoDedupKey) state.autoDrawnKeys.delete(autoDedupKey);
+    if (!isAuto) showToast('当前没有聊天记录可供配图', 'err');
+    return { ok: false, error: '当前没有聊天记录' };
+  }
+
+  const chat = ctx.chat;
+  const parsedMesId = parseExplicitFloorIndex(mesId);
+  let targetMesId;
+  if (parsedMesId !== null) {
+    if (Number.isNaN(parsedMesId) || parsedMesId < 0 || parsedMesId >= chat.length) {
+      if (autoDedupKey) state.autoDrawnKeys.delete(autoDedupKey);
+      if (!isAuto) showToast(`楼层号超出有效范围（0~${chat.length - 1}）`, 'err');
+      return { ok: false, error: '楼层号越界' };
+    }
+    targetMesId = parsedMesId;
+  } else {
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+      const m = chat[i];
+      if (m && !m.is_user && !m.is_system) {
+        targetMesId = i;
+        break;
+      }
+    }
+    if (targetMesId === undefined) targetMesId = chat.length - 1;
+  }
+
+  const mes = chat[targetMesId];
+  const parsedSwipe = parseExplicitFloorIndex(swipeId);
+  const effectiveSwipeId = parsedSwipe !== null && !Number.isNaN(parsedSwipe)
+    ? parsedSwipe
+    : (mes ? getMessageSwipeId(mes) : 0);
+  const normalizedSlotGroupId = String(slotGroupId || '');
+
+  if (isAuto && hasSlotImage(targetMesId, effectiveSwipeId, normalizedSlotGroupId)) {
+    return { ok: true, cached: true };
+  }
+  if (isSlotRunning(targetMesId, effectiveSwipeId, normalizedSlotGroupId)) {
+    if (!isAuto) {
+      showToast('该画框当前已有配图任务正在进行中', 'warn');
+    }
+    return { ok: false, duplicate: true };
+  }
+
+  return executePipeline({
+    mesId: targetMesId,
+    swipeId: effectiveSwipeId,
+    slotGroupId: normalizedSlotGroupId,
+    userDemand,
+    targetTextOverride,
+    sizeModeOverride,
+    widthOverride,
+    heightOverride,
+    characterScopeOverride: characterScopeOverride || characterScope || '',
+    maxFramesOverride,
+    maxFrames,
+    startStep: 1,
+    stopAfterStep: 4,
+    forceNew: Boolean(forceNew),
+    isAuto: Boolean(isAuto),
+    autoDedupKey,
+  });
+}
+
+async function triggerDraw({ mesId, swipeId, slotGroupId = '', userDemand = '', isAuto = false, forceNew = false, autoDedupKey = '' } = {}) {
   const ctx = getCtx();
   if (!ctx?.chat?.length) {
     if (autoDedupKey) state.autoDrawnKeys.delete(autoDedupKey);
@@ -1629,10 +2561,12 @@ async function triggerDraw({ mesId, userDemand = '', isAuto = false, forceNew = 
   }
 
   const mes = chat[targetMesId];
-  const swipeId = mes ? getMessageSwipeId(mes) : 0;
-  const hasRunningSameSlot = Array.from(state.activeJobs.values()).some(
-    (j) => j.status === 'running' && Number(j.mesId) === targetMesId && Number(j.swipeId) === swipeId,
-  );
+  const parsedSwipe = parseExplicitFloorIndex(swipeId);
+  const effectiveSwipeId = parsedSwipe !== null && !Number.isNaN(parsedSwipe)
+    ? parsedSwipe
+    : (mes ? getMessageSwipeId(mes) : 0);
+  const normalizedSlotGroupId = String(slotGroupId || '');
+  const hasRunningSameSlot = isSlotRunning(targetMesId, effectiveSwipeId, normalizedSlotGroupId);
   if (hasRunningSameSlot) {
     if (!isAuto) {
       showToast('该楼层当前已有配图任务正在进行中', 'warn');
@@ -1642,7 +2576,8 @@ async function triggerDraw({ mesId, userDemand = '', isAuto = false, forceNew = 
 
   return executePipeline({
     mesId: targetMesId,
-    swipeId,
+    swipeId: effectiveSwipeId,
+    slotGroupId: normalizedSlotGroupId,
     userDemand,
     startStep: 1,
     stopAfterStep: 4,
@@ -1656,14 +2591,17 @@ async function cancelJobById(localJobId) {
   const job = state.activeJobs.get(localJobId);
   if (!job) return;
   job.cancelled = true;
+  if (job.serverJobId) {
+    job.cancelPromise = apiFetch(`/jobs/${encodeURIComponent(job.serverJobId)}/cancel`, {
+      method: 'POST',
+      timeoutMs: 8000,
+    }).catch(() => null);
+    state.serverJobMap.delete(job.serverJobId);
+  }
   try {
     job.abortCtrl?.abort(new DOMException('已取消', 'AbortError'));
   } catch {
     /* ignore */
-  }
-  if (job.serverJobId) {
-    apiFetch(`/jobs/${encodeURIComponent(job.serverJobId)}/cancel`, { method: 'POST', timeoutMs: 8000 }).catch(() => {});
-    state.serverJobMap.delete(job.serverJobId);
   }
   state.activeJobs.delete(localJobId);
   if (typeof document !== 'undefined') updateFloatingDockUI();
@@ -1709,16 +2647,48 @@ function applyWorldbookSyncResult(res, { updateEditing = true } = {}) {
   }
 }
 
-async function resolveWorldbookForCurrentCard({ preserveViewing = false } = {}) {
+async function saveWorldbookFromUi(worldbook) {
+  if (!worldbook?.id) throw new Error('缺少世界书 ID');
+  const res = await apiFetch(`/worldbooks/${encodeURIComponent(worldbook.id)}`, {
+    method: 'PUT',
+    body: { worldbook },
+  });
+  state.unsavedWorldbookDrafts.delete(worldbook.id);
+  if (res?.worldbook?.id) state.unsavedWorldbookDrafts.delete(res.worldbook.id);
+  applyWorldbookSyncResult(res, { updateEditing: true });
+  await resolveWorldbookForCurrentCard({ preserveViewing: true, skipPendingSaveWait: true });
+  return res;
+}
+
+async function resolveWorldbookForCurrentCard({
+  preserveViewing = false,
+  skipPendingSaveWait = false,
+} = {}) {
+  const inSaveReentry = Boolean(skipPendingSaveWait || Number(state.wbSaveActiveDepth) > 0);
+  if (!inSaveReentry && state.pendingWbSavePromise) {
+    await state.pendingWbSavePromise.catch(() => {});
+  }
   const bundle = state.currentCardBundle || await window.CineFrame?.collectCardBundle?.().catch(() => null);
   if (bundle) state.currentCardBundle = bundle;
   const cardSlug = bundle?.cardSlug || '';
   const cardName = bundle?.cardName || '';
+  const prevEditingId = state.editingWorldbook?.id || '';
   if (!cardSlug && !cardName) {
+    if (state.wbDirty && prevEditingId && !preserveViewing) {
+      if (!skipPendingSaveWait) {
+        await flushWorldbookDraftForDraw().catch(() => null);
+      }
+      if (state.wbDirty && state.editingWorldbook) {
+        state.unsavedWorldbookDrafts.set(prevEditingId, cloneBookSafe(state.editingWorldbook));
+      }
+    }
     state.activeWorldbook = null;
     state.globalWorldbooks = [];
     state.activeWorldbookMatchReason = 'none';
-    if (!preserveViewing) state.editingWorldbook = null;
+    if (!preserveViewing) {
+      state.editingWorldbook = null;
+      state.wbDirty = false;
+    }
     return null;
   }
 
@@ -1732,17 +2702,41 @@ async function resolveWorldbookForCurrentCard({ preserveViewing = false } = {}) 
       state.cardWorldbookMap = { ...res.cardWorldbookMap };
       state.serverConfig.cardWorldbookMap = { ...res.cardWorldbookMap };
     }
+    const nextActiveId = state.activeWorldbook?.id || '';
     if (!preserveViewing) {
-      state.editingWorldbook = state.activeWorldbook ? cloneBookSafe(state.activeWorldbook) : null;
+      if (state.wbDirty && prevEditingId && prevEditingId === nextActiveId) {
+        // 同书未保存草稿在同卡切聊天时予以保留，不静默覆盖
+      } else {
+        if (state.wbDirty && prevEditingId && state.editingWorldbook) {
+          const flushRes = skipPendingSaveWait
+            ? { ok: false }
+            : await flushWorldbookDraftForDraw().catch(() => ({ ok: false }));
+          if (state.wbDirty || flushRes?.ok === false) {
+            state.unsavedWorldbookDrafts.set(prevEditingId, cloneBookSafe(state.editingWorldbook));
+            showToast('原世界书存在未保存草稿（可能因未填完名称），已为您暂存草稿', 'warn');
+          } else {
+            state.unsavedWorldbookDrafts.delete(prevEditingId);
+          }
+        }
+        const stashedForNext = nextActiveId ? state.unsavedWorldbookDrafts.get(nextActiveId) : null;
+        if (stashedForNext) {
+          state.editingWorldbook = cloneBookSafe(stashedForNext);
+          state.wbDirty = true;
+          state.unsavedWorldbookDrafts.delete(nextActiveId);
+        } else {
+          state.editingWorldbook = state.activeWorldbook ? cloneBookSafe(state.activeWorldbook) : null;
+          state.wbDirty = false;
+        }
+      }
     } else if (state.editingWorldbook?.id) {
-      if (state.activeWorldbook?.id === state.editingWorldbook.id) {
+      if (state.activeWorldbook?.id === state.editingWorldbook.id && !state.wbDirty) {
         state.editingWorldbook = cloneBookSafe(state.activeWorldbook);
       }
     }
     return res;
   } catch (err) {
     console.warn('[CineFrame] resolveWorldbookForCurrentCard failed:', err);
-    if (!preserveViewing) {
+    if (!preserveViewing && !state.wbDirty) {
       state.activeWorldbook = null;
       state.editingWorldbook = null;
     }
@@ -1752,11 +2746,16 @@ async function resolveWorldbookForCurrentCard({ preserveViewing = false } = {}) 
 
 async function syncCurrentCardProfile() {
   try {
+    const prevSlug = state.currentCardBundle?.cardSlug || '';
     const bridgeReady = await ensureUniversalBridgeReady();
     if (!bridgeReady || typeof window.CineFrame?.collectCardBundle !== 'function') {
       return;
     }
     const bundle = await window.CineFrame.collectCardBundle();
+    const nextSlug = bundle?.cardSlug || '';
+    if (state.wbDirty && state.editingWorldbook?.id && (!prevSlug || !nextSlug || prevSlug !== nextSlug)) {
+      await flushWorldbookDraftForDraw().catch(() => {});
+    }
     state.currentCardBundle = bundle;
     await resolveWorldbookForCurrentCard({ preserveViewing: false });
     workbenchMgr?.renderIfOpen();
@@ -1988,7 +2987,110 @@ function clearTrackedJobsAndErrorsForServerJob(serverJobId, mesId, swipeId, slot
   }
   if (mesId >= 0) {
     state.inlineErrors.delete(`${mesId}:${swipeId}:${slotGroupId || 'main'}`);
-    state.inlineErrors.delete(`${mesId}:${swipeId}:main`);
+  }
+}
+
+function extractSlotOverridesFromServerJob(sj) {
+  if (!sj || typeof sj !== 'object') return {};
+  const out = {};
+  if (String(sj.targetTextOverride || '').trim()) out.targetTextOverride = String(sj.targetTextOverride);
+  if (String(sj.sizeModeOverride || '').trim()) out.sizeModeOverride = String(sj.sizeModeOverride).trim();
+  if (Number.isFinite(Number(sj.widthOverride)) && Number(sj.widthOverride) > 0) {
+    out.widthOverride = Number(sj.widthOverride);
+  }
+  if (Number.isFinite(Number(sj.heightOverride)) && Number(sj.heightOverride) > 0) {
+    out.heightOverride = Number(sj.heightOverride);
+  }
+  if (String(sj.characterScopeOverride || '').trim()) {
+    out.characterScopeOverride = String(sj.characterScopeOverride).trim();
+  }
+  if (sj.persistMaxFramesOverride !== false && Number.isFinite(Number(sj.maxFrames)) && Number(sj.maxFrames) > 0) {
+    const mf = normalizeMaxFrames(sj.maxFrames, 1);
+    if (String(sj.slotGroupId || '').trim() || String(sj.targetTextOverride || '').trim()) {
+      out.maxFramesOverride = mf;
+    }
+  }
+  return out;
+}
+
+async function commitRecoveredServerJobImages(sj, localJob, resultLike = null) {
+  const images = Array.isArray(resultLike?.images)
+    ? resultLike.images
+    : (Array.isArray(sj?.images) ? sj.images : []);
+  if (!images.length || !sj?.id) return 0;
+
+  if (state.recoveringJobIds.has(sj.id)) return 0;
+  state.recoveringJobIds.add(sj.id);
+  try {
+    const ctx = getCtx();
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const resolvedMesId = localJob.targetUid
+      ? resolveMesIndexByUid(chat, localJob.targetUid, localJob.mesId)
+      : resolveMesIndexByUid(chat, '', localJob.mesId);
+    const mes = resolvedMesId >= 0 ? chat[resolvedMesId] : null;
+    if (!mes) return 0;
+    const pendingAckSave = state.inFlightAckSaveMap.get(sj.id);
+    if (pendingAckSave) {
+      await pendingAckSave.catch(() => false);
+    }
+    if (hasAckedJobId(mes, sj.id)) return 0;
+
+    if (isHostMvuExtraAnalysisRunning()) {
+      updateJobState(localJob.jobId, {
+        step: 4,
+        status: 'running',
+        waitingMvu: true,
+        mvuPhase: 'post',
+        message: '④ 等待状态栏结算…',
+      });
+      await waitForHostMvuExtraAnalysisSettled({
+        maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
+        shouldAbort: () => localJob.cancelled || localJob.signal?.aborted,
+      });
+      if (localJob.cancelled || localJob.signal?.aborted) {
+        throw new Error('已取消');
+      }
+      localJob.waitingMvu = false;
+      localJob.mvuPhase = '';
+    }
+
+    const shouldPersistMf = sj.persistMaxFramesOverride !== false
+      && Boolean(String(sj.slotGroupId || '').trim() || String(sj.targetTextOverride || '').trim());
+    const items = buildBatchItemsFromServerJob({
+      images,
+      storyboard: resultLike?.storyboard || sj.storyboard,
+      expandedFrames: resultLike?.expandedFrames || sj.expandedFrames,
+      slotGroupId: sj.slotGroupId || '',
+      cardSlug: sj.cardSlug || '',
+      engine: sj.engine || '',
+      chainId: sj.chainId || '',
+      overrides: extractSlotOverridesFromServerJob(sj),
+      persistMaxFramesOverride: shouldPersistMf,
+      mes,
+      swipeId: localJob.swipeId,
+      skipExisting: true,
+    });
+    if (!items.length) return 0;
+
+    const wr = upsertResultsIntoMessage({
+      mesId: resolvedMesId,
+      targetUid: localJob.targetUid,
+      expectedChatId: localJob.chatId || getCurrentChatId(),
+      swipeId: localJob.swipeId,
+      slotGroupId: sj.slotGroupId || '',
+      ackJobId: sj.id,
+      items,
+    });
+    if (wr.ok) {
+      const savedOk = await Promise.resolve(wr.savePromise).then((v) => v !== false, () => false);
+      if (savedOk) {
+        await ackServerJob(sj.id);
+      }
+      return wr.writtenCount || 0;
+    }
+    return 0;
+  } finally {
+    state.recoveringJobIds.delete(sj.id);
   }
 }
 
@@ -1996,72 +3098,25 @@ async function resumeRecoveredRunningJob(sj, localJobId) {
   const local = state.activeJobs.get(localJobId);
   if (!local) return;
   try {
-    const doneResult = await waitForServerJobCompletion(sj.id, localJobId);
-    const images = Array.isArray(doneResult?.images)
-      ? doneResult.images
-      : (Array.isArray(sj.images) ? sj.images : []);
-    if (images.length > 0) {
-      if (isHostMvuExtraAnalysisRunning()) {
-        updateJobState(localJobId, {
-          step: 4,
-          status: 'running',
-          waitingMvu: true,
-          mvuPhase: 'post',
-          message: '④ 等待状态栏结算…',
-        });
-        await waitForHostMvuExtraAnalysisSettled({
-          maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
-          shouldAbort: () => local.cancelled || local.signal?.aborted,
-        });
-        if (local.cancelled || local.signal?.aborted) {
-          throw new Error('已取消');
-        }
-        local.waitingMvu = false;
-        local.mvuPhase = '';
-      }
-      const sbFrames = Array.isArray(doneResult?.storyboard?.frames)
-        ? doneResult.storyboard.frames
-        : (Array.isArray(sj.storyboard?.frames) ? sj.storyboard.frames : []);
-      const expFrames = Array.isArray(doneResult?.expandedFrames)
-        ? doneResult.expandedFrames
-        : (Array.isArray(sj.expandedFrames) ? sj.expandedFrames : []);
-      const items = images.map((img, idx) => {
-        const sbFrame = sbFrames[idx] || sbFrames[0] || {};
-        const expFrame = expFrames[idx] || expFrames[0] || {};
-        return {
-          slotGroupId: idx === 0 ? (sj.slotGroupId || '') : '',
-          frame: {
-            ...img,
-            cardSlug: img.cardSlug || sj.cardSlug || '',
-            engine: img.engine || sj.engine || '',
-            chainId: img.chainId || sj.chainId || '',
-            storyboard: img.storyboard || sbFrame,
-            baseCaption: img.baseCaption ?? expFrame?.base_caption,
-            charCaptions: img.charCaptions ?? expFrame?.char_captions ?? expFrame?.characters,
-            negativePrompt: img.negativePrompt ?? expFrame?.negative_prompt ?? expFrame?.negative_extra,
-          },
-          anchorQuote: sbFrame?.anchor_quote || img.anchorQuote || '',
-          anchorFingerprint: img.anchorFingerprint || '',
-        };
-      });
-      const wr = upsertResultsIntoMessage({
-        mesId: local.mesId,
-        targetUid: local.targetUid,
-        expectedChatId: local.chatId || getCurrentChatId(),
-        swipeId: local.swipeId,
-        slotGroupId: sj.slotGroupId || '',
-        ackJobId: sj.id,
-        items,
-      });
-      if (wr.ok) {
-        await Promise.resolve(wr.savePromise).catch(() => {});
-        await ackServerJob(sj.id);
-      }
-    }
+    const doneResult = await waitForServerJobCompletion(sj.id, localJobId, {
+      maxFrames: sj.maxFrames || local.maxFrames || 1,
+    });
+    await commitRecoveredServerJobImages(sj, local, doneResult);
     state.activeJobs.delete(localJobId);
     state.serverJobMap.delete(sj.id);
     scheduleReconcile();
   } catch (err) {
+    const errSj = err?.serverJob || local.serverTerminalResult || null;
+    const salvageImages = Array.isArray(errSj?.images)
+      ? errSj.images
+      : (Array.isArray(err?.images) ? err.images : []);
+    if (salvageImages.length > 0) {
+      const mergedSj = errSj ? { ...sj, ...errSj } : { ...sj, images: salvageImages };
+      const savedCnt = await commitRecoveredServerJobImages(mergedSj, local, mergedSj).catch(() => 0);
+      if (savedCnt > 0 && err?.message !== '已取消') {
+        showToast(`后台任务部分完成（已保留前 ${savedCnt} 张）：${err.message}`, 'warn');
+      }
+    }
     state.activeJobs.delete(localJobId);
     state.serverJobMap.delete(sj.id);
     scheduleReconcile();
@@ -2093,8 +3148,7 @@ async function runRecoverCompletedJobsOnce() {
 
   let recoveredCount = 0;
   let resumedCount = 0;
-  const savePromises = [];
-  const ackQueue = [];
+  const ackTasks = [];
 
   for (const sj of jobs) {
     if (!sj?.id) continue;
@@ -2125,6 +3179,8 @@ async function runRecoverCompletedJobsOnce() {
 
       const localJobId = `rec_${sj.id}`;
       const abortCtrl = new AbortController();
+      const jobOverrides = extractSlotOverridesFromServerJob(sj);
+      const createdTs = sj.createdAt ? (Date.parse(sj.createdAt) || Date.now()) : Date.now();
       const recJob = {
         jobId: localJobId,
         serverJobId: sj.id,
@@ -2133,6 +3189,9 @@ async function runRecoverCompletedJobsOnce() {
         chatId: sj.chatId || curChatId,
         swipeId,
         slotGroupId: sj.slotGroupId || '',
+        ...jobOverrides,
+        maxFrames: normalizeMaxFrames(sj.maxFrames, 1),
+        startedAt: createdTs,
         status: 'running',
         step: sj.step || 1,
         message: sj.message || sj.progressText || '正在后台继续绘制...',
@@ -2143,91 +3202,131 @@ async function runRecoverCompletedJobsOnce() {
       state.activeJobs.set(localJobId, recJob);
       state.serverJobMap.set(sj.id, localJobId);
       state.inlineErrors.delete(`${resolvedMesId}:${swipeId}:${sj.slotGroupId || 'main'}`);
-      state.inlineErrors.delete(`${resolvedMesId}:${swipeId}:main`);
       resumedCount += 1;
       scheduleReconcile();
       resumeRecoveredRunningJob(sj, localJobId);
       continue;
     }
 
-    if (sj.status === 'completed' || sj.status === 'done') {
+    if (sj.status === 'paused' && !sj.ackedAt) {
+      if (!state.serverJobMap.has(sj.id)) {
+        const localJobId = `rec_p_${sj.id}`;
+        const abortCtrl = new AbortController();
+        const jobOverrides = extractSlotOverridesFromServerJob(sj);
+        const pauseStep = sj.pauseStage === 'after_step3' || Number(sj.step) === 3 ? 3 : 2;
+        const pausedStatus = pauseStep === 3 ? 'paused_step3' : 'paused_step2';
+        state.activeJobs.set(localJobId, {
+          jobId: localJobId,
+          serverJobId: sj.id,
+          mesId: resolvedMesId,
+          targetUid: sj.targetUid || ensureMessageUid(mes),
+          chatId: sj.chatId || curChatId,
+          swipeId,
+          slotGroupId: sj.slotGroupId || '',
+          ...jobOverrides,
+          maxFrames: normalizeMaxFrames(sj.maxFrames, 1),
+          startedAt: sj.createdAt ? (Date.parse(sj.createdAt) || Date.now()) : Date.now(),
+          pausedAt: sj.updatedAt ? (Date.parse(sj.updatedAt) || Date.now()) : Date.now(),
+          status: pausedStatus,
+          step: pauseStep,
+          storyboard: sj.storyboard || null,
+          expandedFrames: sj.expandedFrames || null,
+          message: sj.message || '等待您的审片确认',
+          cancelled: false,
+          abortCtrl,
+          signal: abortCtrl.signal,
+        });
+        state.serverJobMap.set(sj.id, localJobId);
+        resumedCount += 1;
+      }
+      continue;
+    }
+
+    const isTerminalWithRecoverableImages = sj.status === 'completed'
+      || sj.status === 'done'
+      || ((sj.status === 'failed' || sj.status === 'cancelled') && Array.isArray(sj.images) && sj.images.length > 0);
+
+    if (isTerminalWithRecoverableImages) {
       if (sj.ackedAt) continue;
+      if (state.recoveringJobIds.has(sj.id)) continue;
       if (hasAckedJobId(mes, sj.id)) {
-        ackQueue.push(sj.id);
+        const pendingSave = state.inFlightAckSaveMap.get(sj.id) || null;
+        ackTasks.push({ jobId: sj.id, waitSave: pendingSave });
         continue;
       }
       const images = Array.isArray(sj.images) ? sj.images : [];
       if (!images.length) continue;
 
-      const sbFrames = Array.isArray(sj.storyboard?.frames)
-        ? sj.storyboard.frames
-        : (Array.isArray(sj.storyboard) ? sj.storyboard : (sj.storyboard ? [sj.storyboard] : []));
-      const expFrames = Array.isArray(sj.expandedFrames) ? sj.expandedFrames : [];
-
-      const missingItems = [];
-      for (let idx = 0; idx < images.length; idx += 1) {
-        const img = images[idx];
-        const imgId = String(img?.imageId || img?.id || '');
-        if (imgId && hasImageInSwipeBucket(mes, swipeId, imgId)) {
-          continue;
-        }
-        const sbFrame = sbFrames[idx] || sbFrames[0] || {};
-        const expFrame = expFrames[idx] || expFrames[0] || {};
-        missingItems.push({
-          slotGroupId: idx === 0 ? (sj.slotGroupId || '') : '',
-          frame: {
-            ...img,
-            cardSlug: img.cardSlug || sj.cardSlug || '',
-            engine: img.engine || sj.engine || '',
-            chainId: img.chainId || sj.chainId || '',
-            storyboard: img.storyboard || sbFrame,
-            baseCaption: img.baseCaption ?? expFrame?.base_caption,
-            charCaptions: img.charCaptions ?? expFrame?.char_captions ?? expFrame?.characters,
-            negativePrompt: img.negativePrompt ?? expFrame?.negative_prompt ?? expFrame?.negative_extra,
-          },
-          anchorQuote: sbFrame?.anchor_quote || img.anchorQuote || '',
-          anchorFingerprint: img.anchorFingerprint || '',
-        });
-      }
-
-      clearTrackedJobsAndErrorsForServerJob(sj.id, resolvedMesId, swipeId, sj.slotGroupId);
-
-      if (missingItems.length > 0) {
-        if (isHostMvuExtraAnalysisRunning()) {
-          await waitForHostMvuExtraAnalysisSettled({ maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS });
-        }
-        const wr = upsertResultsIntoMessage({
-          mesId: resolvedMesId,
-          targetUid: sj.targetUid || ensureMessageUid(mes),
-          expectedChatId: sj.chatId || curChatId,
-          swipeId,
+      state.recoveringJobIds.add(sj.id);
+      try {
+        const shouldPersistMf = sj.persistMaxFramesOverride !== false
+          && Boolean(String(sj.slotGroupId || '').trim() || String(sj.targetTextOverride || '').trim());
+        const missingItems = buildBatchItemsFromServerJob({
+          images,
+          storyboard: sj.storyboard,
+          expandedFrames: sj.expandedFrames,
           slotGroupId: sj.slotGroupId || '',
-          ackJobId: sj.id,
-          items: missingItems,
+          cardSlug: sj.cardSlug || '',
+          engine: sj.engine || '',
+          chainId: sj.chainId || '',
+          overrides: extractSlotOverridesFromServerJob(sj),
+          persistMaxFramesOverride: shouldPersistMf,
+          mes,
+          swipeId,
+          skipExisting: true,
         });
-        if (wr.ok) {
-          recoveredCount += wr.writtenCount;
-          savePromises.push(wr.savePromise);
-          ackQueue.push(sj.id);
+
+        clearTrackedJobsAndErrorsForServerJob(sj.id, resolvedMesId, swipeId, sj.slotGroupId);
+
+        if (missingItems.length > 0) {
+          if (isHostMvuExtraAnalysisRunning()) {
+            await waitForHostMvuExtraAnalysisSettled({ maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS });
+          }
+          const wr = upsertResultsIntoMessage({
+            mesId: resolvedMesId,
+            targetUid: sj.targetUid || ensureMessageUid(mes),
+            expectedChatId: sj.chatId || curChatId,
+            swipeId,
+            slotGroupId: sj.slotGroupId || '',
+            ackJobId: sj.id,
+            items: missingItems,
+          });
+          if (wr.ok) {
+            recoveredCount += wr.writtenCount;
+            ackTasks.push({ jobId: sj.id, waitSave: wr.savePromise });
+          }
+        } else {
+          if (isHostMvuExtraAnalysisRunning()) {
+            await waitForHostMvuExtraAnalysisSettled({ maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS });
+          }
+          const recorded = recordAckedJobId(mes, sj.id);
+          if (recorded) {
+            const p = persistChatSafely(curChatId || sj.chatId).then((savedOk) => {
+              if (savedOk === false) removeAckedJobId(mes, sj.id);
+              return savedOk !== false;
+            });
+            trackInFlightAckSave(sj.id, p);
+            ackTasks.push({ jobId: sj.id, waitSave: p });
+          } else {
+            const pendingSave = state.inFlightAckSaveMap.get(sj.id) || null;
+            ackTasks.push({ jobId: sj.id, waitSave: pendingSave });
+          }
         }
-      } else {
-        if (isHostMvuExtraAnalysisRunning()) {
-          await waitForHostMvuExtraAnalysisSettled({ maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS });
-        }
-        const recorded = recordAckedJobId(mes, sj.id);
-        if (recorded) {
-          savePromises.push(persistChatSafely(curChatId || sj.chatId));
-        }
-        ackQueue.push(sj.id);
+      } finally {
+        state.recoveringJobIds.delete(sj.id);
       }
     }
   }
 
-  if (savePromises.length > 0) {
-    await Promise.allSettled(savePromises);
-  }
-  for (const jobIdToAck of ackQueue) {
-    await ackServerJob(jobIdToAck);
+  for (const t of ackTasks) {
+    if (!t.waitSave) {
+      await ackServerJob(t.jobId);
+    } else {
+      const savedOk = await Promise.resolve(t.waitSave).then((v) => v !== false, () => false);
+      if (savedOk) {
+        await ackServerJob(t.jobId);
+      }
+    }
   }
   if (recoveredCount > 0 || resumedCount > 0) {
     scheduleReconcile();
@@ -2286,8 +3385,15 @@ function handleRealtimeJobCompleted(data) {
     local.wakePoll?.();
   }
   if (workbenchMgr) workbenchMgr.renderIfOpen();
-  if (!local && sj && (sj.status === 'completed' || sj.status === 'done')) {
-    recoverCompletedJobsForChat({ reason: 'sse_job_completed' });
+  const hasRecoverable = Boolean(
+    sj && (
+      sj.status === 'completed'
+      || sj.status === 'done'
+      || ((sj.status === 'failed' || sj.status === 'cancelled') && Array.isArray(sj.images) && sj.images.length > 0)
+    ),
+  );
+  if (!local && hasRecoverable) {
+    recoverCompletedJobsForChat({ reason: 'sse_job_terminal' });
   }
 }
 
@@ -2302,8 +3408,9 @@ function connectSse() {
     subscribeRuntimeLocalEvents((evt) => {
       if (!evt || !evt.event) return;
       if (evt.event === 'job_progress') handleRealtimeJobProgress(evt.data);
-      else if (evt.event === 'job_completed') handleRealtimeJobCompleted(evt.data);
-      else if (evt.event === 'image_created') handleRealtimeImageCreated();
+      else if (evt.event === 'job_completed' || evt.event === 'job_failed' || evt.event === 'job_cancelled') {
+        handleRealtimeJobCompleted(evt.data);
+      } else if (evt.event === 'image_created') handleRealtimeImageCreated();
     }).catch(() => {
       state.localEventsWired = false;
     });
@@ -2327,13 +3434,15 @@ function connectSse() {
       }
     });
 
-    es.addEventListener('job_completed', (ev) => {
-      try {
-        handleRealtimeJobCompleted(JSON.parse(ev.data));
-      } catch {
-        /* ignore */
-      }
-    });
+    for (const evtName of ['job_completed', 'job_failed', 'job_cancelled']) {
+      es.addEventListener(evtName, (ev) => {
+        try {
+          handleRealtimeJobCompleted(JSON.parse(ev.data));
+        } catch {
+          /* ignore */
+        }
+      });
+    }
 
     es.addEventListener('image_created', () => {
       handleRealtimeImageCreated();
@@ -2818,7 +3927,10 @@ function mountSettingsPanel() {
   block.innerHTML = `
     <div class="inline-drawer">
       <div class="inline-drawer-toggle inline-drawer-header">
-        <b>绘幕 (CineFrame)</b>
+        <div class="cf-ext-header-title">
+          <b>绘幕 (CineFrame)</b>
+          <span class="cf-ext-update-badge" data-cf-ext-update-badge role="button" tabindex="0" hidden></span>
+        </div>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content">
@@ -2839,7 +3951,7 @@ function mountSettingsPanel() {
               ${svgIcon('brush', { size: 14 })}<span>最新楼配图</span>
             </button>
             <button type="button" class="cf-ext-btn" data-cf-ext-act="install-bridge">
-              ${svgIcon('download', { size: 14 })}<span>更新全向底座</span>
+              ${svgIcon('download', { size: 14 })}<span>检查更新 · 同步底座</span>
             </button>
           </div>
 
@@ -2863,7 +3975,22 @@ function mountSettingsPanel() {
 
   block.querySelector('[data-cf-ext-act="open-wb"]')?.addEventListener('click', () => workbenchMgr?.open('director'));
   block.querySelector('[data-cf-ext-act="draw-latest"]')?.addEventListener('click', () => triggerDraw({}));
-  block.querySelector('[data-cf-ext-act="install-bridge"]')?.addEventListener('click', handleInstallUniversalScript);
+  block.querySelector('[data-cf-ext-act="install-bridge"]')?.addEventListener('click', handleExtBridgeOrUpdateClick);
+  const badgeEl = block.querySelector('[data-cf-ext-update-badge]');
+  if (badgeEl) {
+    badgeEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      openUpdateModal(state.updateInfo);
+    });
+    badgeEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.stopPropagation();
+        e.preventDefault();
+        openUpdateModal(state.updateInfo);
+      }
+    });
+  }
 
   block.querySelectorAll('[data-cf-ext-check]').forEach((chk) => {
     chk.addEventListener('change', () => {
@@ -2895,13 +4022,37 @@ function syncExtPanelUI() {
   }
   if (statusEl) {
     const mode = getRuntimeMode();
+    const mismatch = getRuntimeVersionMismatch();
     const readyText = mode === 'standalone'
-      ? '在线就绪 · 直装模式'
+      ? (mismatch ? '在线就绪 · 直装新核 (服务端插件待同步)' : '在线就绪 · 直装模式')
       : (mode === 'server' ? '在线就绪 · 服务端模式' : '在线就绪');
     statusEl.textContent = hasRunning ? '管线运行中' : (hasPaused ? '审片待确认' : readyText);
   }
   if (engEl) {
     engEl.textContent = engine === 'comfyui' ? 'ComfyUI' : 'NovelAI';
+  }
+  const hasUpdate = Boolean(state.updateInfo?.hasUpdate);
+  const verLabel = formatUpdateVersionLabel(state.updateInfo);
+  const badgeEl = panel.querySelector('[data-cf-ext-update-badge]');
+  if (badgeEl) {
+    if (hasUpdate) {
+      badgeEl.hidden = false;
+      badgeEl.textContent = `有更新 ${verLabel}`;
+    } else {
+      badgeEl.hidden = true;
+      badgeEl.textContent = '';
+    }
+  }
+  const bridgeBtn = panel.querySelector('[data-cf-ext-act="install-bridge"]');
+  if (bridgeBtn) {
+    bridgeBtn.classList.toggle('cf-ext-btn--update', hasUpdate);
+    const nextStateKey = hasUpdate ? `update:${verLabel}` : 'idle';
+    if (bridgeBtn.dataset.cfUpdState !== nextStateKey) {
+      bridgeBtn.dataset.cfUpdState = nextStateKey;
+      bridgeBtn.innerHTML = hasUpdate
+        ? `${svgIcon('sparkles', { size: 14 })}<span>更新绘幕 ${escapeHtml(verLabel)}</span>`
+        : `${svgIcon('download', { size: 14 })}<span>检查更新 · 同步底座</span>`;
+    }
   }
   const autoChk = panel.querySelector('[data-cf-ext-check="autoIllustrate"]');
   if (autoChk) autoChk.checked = Boolean(prefs.autoIllustrate);
@@ -2955,12 +4106,8 @@ function maybeAutoIllustrate(mesId) {
   if (state.autoDrawnKeys.has(dedupKey)) return;
 
   const existing = collectDisplaySlotsForSwipe(mes, swipeId);
-  if (existing.length > 0) return;
-  if (Array.from(state.activeJobs.values()).some((j) => (
-    (j.status === 'running' || j.status?.startsWith('paused'))
-    && Number(j.mesId) === mesId
-    && Number(j.swipeId) === swipeId
-  ))) {
+  if (existing.some((s) => slotMatchesGroupId(s, ''))) return;
+  if (isSlotRunning(mesId, swipeId, '')) {
     return;
   }
 
@@ -3208,80 +4355,226 @@ async function bootstrap() {
   state.initialized = true;
   prefsCache = null;
 
+  const relayMeta = (jobId = '') => {
+    if (!jobId || !state.activeJobs.has(jobId)) return { userDemand: '', seed: '', anchorHint: '' };
+    const activeJob = state.activeJobs.get(jobId);
+    return {
+      userDemand: String(activeJob?.userDemand || ''),
+      seed: activeJob?.seed ?? '',
+      anchorHint: String(activeJob?.anchorHint || ''),
+    };
+  };
+
+  const resolveSlotOverrides = (mesId, swipeId, slotGroupId, jobId = '') => {
+    const out = {};
+    if (jobId && state.activeJobs.has(jobId)) {
+      const activeJob = state.activeJobs.get(jobId);
+      if (String(activeJob?.targetTextOverride || '').trim()) out.targetTextOverride = String(activeJob.targetTextOverride);
+      if (String(activeJob?.anchorHint || '').trim()) out.anchorHint = String(activeJob.anchorHint);
+      if (String(activeJob?.sizeModeOverride || '').trim()) out.sizeModeOverride = String(activeJob.sizeModeOverride).trim();
+      if (Number.isFinite(Number(activeJob?.widthOverride)) && Number(activeJob.widthOverride) > 0) {
+        out.widthOverride = Number(activeJob.widthOverride);
+      }
+      if (Number.isFinite(Number(activeJob?.heightOverride)) && Number(activeJob.heightOverride) > 0) {
+        out.heightOverride = Number(activeJob.heightOverride);
+      }
+      if (String(activeJob?.characterScopeOverride || '').trim()) {
+        out.characterScopeOverride = String(activeJob.characterScopeOverride).trim();
+      }
+      if (Number.isFinite(Number(activeJob?.maxFramesOverride)) && Number(activeJob.maxFramesOverride) > 0) {
+        out.maxFramesOverride = normalizeMaxFrames(activeJob.maxFramesOverride, 1);
+      }
+    }
+    const mes = getCtx()?.chat?.[mesId];
+    if (!mes) return out;
+    const bucket = getCineframeSwipeBucket(mes, swipeId, false);
+    const gid = String(slotGroupId || '').trim();
+    const slot = bucket?.slots?.find((s) => String(s?.slotGroupId || '').trim() === gid)
+      || (gid === '' ? bucket?.slots?.find((s) => slotMatchesGroupId(s, '')) : null);
+    if (!slot) return out;
+    if (!out.targetTextOverride && String(slot.targetTextOverride || '').trim()) {
+      out.targetTextOverride = String(slot.targetTextOverride);
+    }
+    if (!out.sizeModeOverride && String(slot.sizeModeOverride || '').trim()) {
+      out.sizeModeOverride = String(slot.sizeModeOverride).trim();
+    }
+    if (!out.widthOverride && Number.isFinite(Number(slot.widthOverride)) && Number(slot.widthOverride) > 0) {
+      out.widthOverride = Number(slot.widthOverride);
+    }
+    if (!out.heightOverride && Number.isFinite(Number(slot.heightOverride)) && Number(slot.heightOverride) > 0) {
+      out.heightOverride = Number(slot.heightOverride);
+    }
+    if (!out.characterScopeOverride && String(slot.characterScopeOverride || '').trim()) {
+      out.characterScopeOverride = String(slot.characterScopeOverride).trim();
+    }
+    if (!out.maxFramesOverride && Number.isFinite(Number(slot.maxFramesOverride)) && Number(slot.maxFramesOverride) > 0) {
+      out.maxFramesOverride = normalizeMaxFrames(slot.maxFramesOverride, 1);
+    }
+    return out;
+  };
+
   floorCardMgr = createFloorCardManager({
     getState: () => state,
     getPrefs,
     getActiveEngine: () => getPrefs().engineOverride || state.serverConfig.activeEngine || 'nai',
     onTriggerDraw: ({ mesId }) => triggerDraw({ mesId }),
     onRerollFromStep3: ({ mesId, swipeId, slotGroupId, jobId, storyboard }) => {
+      if (!checkStep4KeyReady('none')) return;
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId);
+      const relay = relayMeta(jobId);
       if (jobId) cancelJobById(jobId);
-      executePipeline({ mesId, swipeId, slotGroupId, startStep: 3, stopAfterStep: 4, storyboard, forceNew: true });
-    },
-    onRerollFromStep4: ({ mesId, swipeId, slotGroupId, jobId, storyboard, expandedFrames }) => {
-      if (jobId) cancelJobById(jobId);
-      executePipeline({ mesId, swipeId, slotGroupId, startStep: 4, stopAfterStep: 4, storyboard, expandedFrames, forceNew: true });
-    },
-    onRerollSeed: ({ mesId, swipeId, slotGroupId, version }) => {
-      const nextSeed = String(Math.floor(Math.random() * 2147483647) + 1);
       executePipeline({
         mesId,
         swipeId,
         slotGroupId,
+        ...overrides,
+        userDemand: relay.userDemand,
+        maxFramesOverride: 1,
+        persistMaxFramesOverride: false,
+        pauseModeOverride: 'none',
+        startStep: 3,
+        stopAfterStep: 4,
+        storyboard,
+        forceNew: true,
+      });
+    },
+    onRerollFromStep4: ({ mesId, swipeId, slotGroupId, jobId, storyboard, expandedFrames }) => {
+      if (!checkStep4KeyReady('none')) return;
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId);
+      const relay = relayMeta(jobId);
+      if (jobId) cancelJobById(jobId);
+      executePipeline({
+        mesId,
+        swipeId,
+        slotGroupId,
+        ...overrides,
+        userDemand: relay.userDemand,
+        maxFramesOverride: 1,
+        persistMaxFramesOverride: false,
+        pauseModeOverride: 'none',
+        startStep: 4,
+        stopAfterStep: 4,
+        storyboard,
+        expandedFrames,
+        forceNew: true,
+      });
+    },
+    onRerollSeed: ({ mesId, swipeId, slotGroupId, version }) => {
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId);
+      const nextSeed = String(Math.floor(Math.random() * 2147483647) + 1);
+      const rawVer = version?.rawData && typeof version.rawData === 'object' ? version.rawData : {};
+      const sbView = version?.storyboard && typeof version.storyboard === 'object' ? version.storyboard : {};
+      const sbFrame = Array.isArray(sbView?.frames) ? (sbView.frames[0] || {}) : sbView;
+      const resolvedSize = rawVer.size || version?.size || sbFrame?._sizeModeOverride || sbFrame?.size || overrides.sizeModeOverride || '';
+      const resolvedRating = rawVer.rating || version?.rating || sbFrame?.rating || '';
+      const resolvedFrameId = rawVer.frameId || rawVer.frame_id || version?.frameId || sbFrame?.frame_id || 'f1';
+      const resolvedTitle = rawVer.title || version?.title || sbFrame?.title || '';
+      const resolvedUserDemand = rawVer.userDemand ?? version?.userDemand ?? sbFrame?.userDemand ?? '';
+      const rawBaseCaption = version?.baseCaption ?? rawVer.baseCaption ?? rawVer.promptPack?.base_caption ?? '';
+      const rawChars = Array.isArray(rawVer.characters) && rawVer.characters.length
+        ? rawVer.characters
+        : (Array.isArray(rawVer.charCaptions) && rawVer.charCaptions.length
+          ? rawVer.charCaptions
+          : (Array.isArray(version?.charCaptions) ? version.charCaptions : []));
+      const expFrameHint = (rawVer.promptPack && typeof rawVer.promptPack === 'object')
+        ? rawVer.promptPack
+        : (Array.isArray(rawVer.characters) ? { characters: rawVer.characters } : null);
+      const enrichedChars = enrichCharCaptionsWithExpFrame(rawChars, expFrameHint, sbFrame);
+      executePipeline({
+        mesId,
+        swipeId,
+        slotGroupId,
+        ...overrides,
+        ...(resolvedUserDemand ? { userDemand: resolvedUserDemand } : {}),
+        maxFramesOverride: 1,
+        persistMaxFramesOverride: false,
+        pauseModeOverride: 'none',
         startStep: 4,
         stopAfterStep: 4,
         storyboard: version.storyboard,
         expandedFrames: [{
-          base_caption: version.baseCaption,
-          char_captions: version.charCaptions,
-          negative_prompt: version.negativePrompt,
+          frame_id: resolvedFrameId,
+          title: resolvedTitle,
+          ...(resolvedRating ? { rating: resolvedRating } : {}),
+          ...(resolvedSize ? { size: resolvedSize } : {}),
+          base_caption: rawBaseCaption,
+          char_captions: enrichedChars,
+          characters: enrichedChars,
+          negative_prompt: version?.negativePrompt ?? rawVer.negativePrompt ?? rawVer.promptPack?.negative_prompt ?? '',
         }],
         seed: nextSeed,
         forceNew: true,
       });
     },
     onPatchImage: ({ mesId, swipeId, slotGroupId, version, instruction }) => {
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId);
       executePipeline({
         mesId,
         swipeId,
         slotGroupId,
+        ...overrides,
         userDemand: instruction,
+        maxFramesOverride: 1,
+        persistMaxFramesOverride: false,
+        pauseModeOverride: 'none',
         startStep: 2,
         stopAfterStep: 4,
         storyboard: version.storyboard,
+        baseStoryboard: version.storyboard,
         forceNew: true,
       });
     },
     onSetActiveVersion: (mesId, swipeId, slotGroupId, versionId, isLegacy) => {
       const mes = getCtx()?.chat?.[mesId];
       if (!mes) return;
+      const targetGid = String(slotGroupId || '').trim();
       if (isLegacy) {
-        const legacySlot = mes.extra?.forgeDirector?.swipes?.[String(swipeId)]?.slots?.find((s) => s.slotGroupId === slotGroupId);
+        const { slot: legacySlot } = findLegacySlotEntry(mes, swipeId, mesId, targetGid);
         if (legacySlot) legacySlot.activeVersionId = versionId;
       } else {
         const bucket = getCineframeSwipeBucket(mes, swipeId, false);
-        const slot = bucket?.slots?.find((s) => s.slotGroupId === slotGroupId);
+        const slot = bucket?.slots?.find((s) => String(s?.slotGroupId || '').trim() === targetGid);
         if (slot) slot.activeVersionId = versionId;
       }
-      state.dirtyHosts.add(`${mesId}:${slotGroupId}`);
+      state.dirtyHosts.add(`${mesId}:${targetGid}`);
       persistChatSafely();
       scheduleReconcile();
     },
     onDeleteVersion: async (mesId, swipeId, slotGroupId, versionId) => {
       const mes = getCtx()?.chat?.[mesId];
+      if (!mes) return;
+      const targetGid = String(slotGroupId || '').trim();
       const bucket = getCineframeSwipeBucket(mes, swipeId, false);
-      const slot = bucket?.slots?.find((s) => s.slotGroupId === slotGroupId);
-      if (!slot || !Array.isArray(slot.versions)) return;
-      const target = slot.versions.find((v) => v.id === versionId);
-      slot.versions = slot.versions.filter((v) => v.id !== versionId);
-      if (!slot.versions.length) {
-        bucket.slots = bucket.slots.filter((s) => s.slotGroupId !== slotGroupId);
-      } else if (slot.activeVersionId === versionId) {
-        slot.activeVersionId = slot.versions[slot.versions.length - 1].id;
+      const slot = bucket?.slots?.find((s) => String(s?.slotGroupId || '').trim() === targetGid);
+      let target = null;
+      if (slot && Array.isArray(slot.versions)) {
+        target = slot.versions.find((v) => v.id === versionId) || null;
+        slot.versions = slot.versions.filter((v) => v.id !== versionId);
+        if (!slot.versions.length) {
+          bucket.slots = bucket.slots.filter((s) => String(s?.slotGroupId || '').trim() !== targetGid);
+        } else if (slot.activeVersionId === versionId) {
+          slot.activeVersionId = slot.versions[slot.versions.length - 1].id;
+        }
+      } else {
+        const { list: legacyList, slot: legacySlot, index: legacyIdx } = findLegacySlotEntry(mes, swipeId, mesId, targetGid);
+        if (!legacySlot || !legacyList) return;
+        if (Array.isArray(legacySlot.versions)) {
+          target = legacySlot.versions.find((v) => v.id === versionId) || null;
+          legacySlot.versions = legacySlot.versions.filter((v) => v.id !== versionId);
+          if (!legacySlot.versions.length) {
+            legacyList.splice(legacyIdx, 1);
+          } else if (legacySlot.activeVersionId === versionId) {
+            legacySlot.activeVersionId = legacySlot.versions[legacySlot.versions.length - 1].id;
+          }
+        } else {
+          target = legacySlot;
+          legacyList.splice(legacyIdx, 1);
+        }
       }
       if (target?.cardSlug && target?.imageId) {
         apiFetch(`/gallery/${encodeURIComponent(target.cardSlug)}/${encodeURIComponent(target.imageId)}`, { method: 'DELETE' }).catch(() => {});
       }
-      state.dirtyHosts.add(`${mesId}:${slotGroupId}`);
+      state.dirtyHosts.add(`${mesId}:${targetGid}`);
       await persistChatSafely();
       scheduleReconcile();
     },
@@ -3291,6 +4584,16 @@ async function bootstrap() {
     showToast,
   });
 
+  const buildContinueFrameOverride = (framesSource, overrides) => {
+    if (overrides?.maxFramesOverride) return {};
+    const list = Array.isArray(framesSource?.frames)
+      ? framesSource.frames
+      : (Array.isArray(framesSource) ? framesSource : []);
+    return list.length > 1
+      ? { maxFramesOverride: normalizeMaxFrames(list.length, 1), persistMaxFramesOverride: false }
+      : {};
+  };
+
   workbenchMgr = createWorkbenchManager({
     getState: () => state,
     getPrefs,
@@ -3299,57 +4602,53 @@ async function bootstrap() {
     saveServerConfig,
     onTriggerDraw: ({ mesId }) => triggerDraw({ mesId }),
     onCancelJob: (jobId) => cancelJobById(jobId),
-    onContinueFromStep2: ({ jobId, mesId, swipeId, slotGroupId, storyboard }) => {
+    touchPausedJob,
+    onContinueFromStep2: (p) => {
+      const { jobId, mesId, swipeId, slotGroupId, storyboard, userDemand, seed } = p;
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId);
+      if (!checkStep4KeyReady('none')) return;
+      const relay = relayMeta(jobId);
       if (jobId) cancelJobById(jobId);
-      executePipeline({
-        mesId,
-        swipeId,
-        slotGroupId,
-        startStep: 3,
-        stopAfterStep: 4,
-        storyboard,
-        forceNew: true,
-        pauseModeOverride: 'none',
+      executePipeline({ ...overrides, ...buildContinueFrameOverride(storyboard, overrides),
+        mesId, swipeId, slotGroupId, anchorHint: p.anchorHint ?? (overrides.anchorHint || relay.anchorHint || ''),
+        userDemand: userDemand ?? relay.userDemand, seed: seed ?? relay.seed,
+        startStep: 3, stopAfterStep: 4, storyboard, forceNew: true,
+        pauseModeOverride: getPrefs().pauseMode === 'after_step3' ? 'after_step3' : 'none',
       });
     },
-    onRerunStep2: ({ jobId, mesId, swipeId, slotGroupId, userDemand }) => {
+    onRerunStep2: (p) => {
+      const { jobId, mesId, swipeId, slotGroupId, storyboard, userDemand, seed } = p;
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId);
+      const relay = relayMeta(jobId);
       if (jobId) cancelJobById(jobId);
-      executePipeline({
-        mesId,
-        swipeId,
-        slotGroupId,
-        userDemand: userDemand || '',
-        startStep: 2,
-        stopAfterStep: 4,
-        forceNew: true,
-        pauseModeOverride: 'after_step2',
+      executePipeline({ ...overrides, mesId, swipeId, slotGroupId,
+        anchorHint: p.anchorHint ?? (overrides.anchorHint || relay.anchorHint || ''),
+        userDemand: userDemand ?? relay.userDemand, seed: seed ?? relay.seed,
+        startStep: 2, stopAfterStep: 4, ...(storyboard ? { baseStoryboard: storyboard } : {}),
+        forceNew: true, pauseModeOverride: 'after_step2',
       });
     },
-    onContinueFromStep3: ({ jobId, mesId, swipeId, slotGroupId, storyboard, expandedFrames }) => {
+    onContinueFromStep3: (p) => {
+      const { jobId, mesId, swipeId, slotGroupId } = p;
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId);
+      if (!checkStep4KeyReady('none')) return;
+      const relay = relayMeta(jobId);
       if (jobId) cancelJobById(jobId);
-      executePipeline({
-        mesId,
-        swipeId,
-        slotGroupId,
-        startStep: 4,
-        stopAfterStep: 4,
-        storyboard,
-        expandedFrames,
-        forceNew: true,
-        pauseModeOverride: 'none',
+      executePipeline({ ...overrides, ...buildContinueFrameOverride(p.expandedFrames, overrides),
+        mesId, swipeId, slotGroupId, anchorHint: p.anchorHint ?? (overrides.anchorHint || relay.anchorHint || ''),
+        userDemand: p.userDemand ?? relay.userDemand, seed: p.seed ?? relay.seed,
+        startStep: 4, stopAfterStep: 4, storyboard: p.storyboard, expandedFrames: p.expandedFrames, forceNew: true, pauseModeOverride: 'none',
       });
     },
-    onRerunStep3: ({ jobId, mesId, swipeId, slotGroupId, storyboard }) => {
+    onRerunStep3: (p) => {
+      const { jobId, mesId, swipeId, slotGroupId, storyboard, userDemand, seed } = p;
+      const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId);
+      const relay = relayMeta(jobId);
       if (jobId) cancelJobById(jobId);
-      executePipeline({
-        mesId,
-        swipeId,
-        slotGroupId,
-        startStep: 3,
-        stopAfterStep: 4,
-        storyboard,
-        forceNew: true,
-        pauseModeOverride: 'after_step3',
+      executePipeline({ ...overrides, mesId, swipeId, slotGroupId,
+        anchorHint: p.anchorHint ?? (overrides.anchorHint || relay.anchorHint || ''),
+        userDemand: userDemand ?? relay.userDemand, seed: seed ?? relay.seed,
+        startStep: 3, stopAfterStep: 4, storyboard, forceNew: true, pauseModeOverride: 'after_step3',
       });
     },
     onRetryError: (errItem) => {
@@ -3390,8 +4689,23 @@ async function bootstrap() {
       });
     },
     onRefreshWorldbooks: async () => {
+      if (state.wbDirty && state.editingWorldbook?.id) {
+        await flushWorldbookDraftForDraw().catch(() => null);
+      }
       const res = await apiFetch('/worldbooks');
       applyWorldbookSyncResult(res, { updateEditing: false });
+      if (!state.wbDirty) {
+        if (state.editingWorldbook?.id) {
+          state.unsavedWorldbookDrafts.delete(state.editingWorldbook.id);
+          const curRes = await apiFetch(`/worldbooks/${encodeURIComponent(state.editingWorldbook.id)}`).catch(() => null);
+          if (curRes?.worldbook) {
+            state.editingWorldbook = cloneBookSafe(curRes.worldbook);
+          }
+        }
+        await resolveWorldbookForCurrentCard({ preserveViewing: Boolean(state.editingWorldbook?.id) });
+      } else {
+        showToast('存在未保存的世界书草稿，已保留当前编辑内容', 'warn');
+      }
       return res;
     },
     onSelectWorldbook: async (bookId) => {
@@ -3399,6 +4713,7 @@ async function bootstrap() {
         state.editingWorldbook = null;
         return null;
       }
+      state.unsavedWorldbookDrafts.delete(bookId);
       const res = await apiFetch(`/worldbooks/${encodeURIComponent(bookId)}`);
       state.editingWorldbook = res?.worldbook ? cloneBookSafe(res.worldbook) : null;
       return state.editingWorldbook;
@@ -3409,20 +4724,12 @@ async function bootstrap() {
         method: 'POST',
         body: { name, boundCards, bindCardSlug, isGlobal, worldbook },
       });
+      if (res?.worldbook?.id) state.unsavedWorldbookDrafts.delete(res.worldbook.id);
       applyWorldbookSyncResult(res, { updateEditing: true });
-      await resolveWorldbookForCurrentCard({ preserveViewing: true });
+      await resolveWorldbookForCurrentCard({ preserveViewing: true, skipPendingSaveWait: true });
       return res;
     },
-    onSaveWorldbook: async (worldbook) => {
-      if (!worldbook?.id) throw new Error('缺少世界书 ID');
-      const res = await apiFetch(`/worldbooks/${encodeURIComponent(worldbook.id)}`, {
-        method: 'PUT',
-        body: { worldbook },
-      });
-      applyWorldbookSyncResult(res, { updateEditing: true });
-      await resolveWorldbookForCurrentCard({ preserveViewing: true });
-      return res;
-    },
+    onSaveWorldbook: saveWorldbookFromUi,
     onDeleteWorldbook: async (bookId) => {
       if (state.writerBusy) {
         throw new Error('AI 正在书写世界书期间禁止删除当前书');
@@ -3430,6 +4737,7 @@ async function bootstrap() {
       const res = await apiFetch(`/worldbooks/${encodeURIComponent(bookId)}`, {
         method: 'DELETE',
       });
+      state.unsavedWorldbookDrafts.delete(bookId);
       applyWorldbookSyncResult(res, { updateEditing: false });
       if (state.editingWorldbook?.id === bookId) state.editingWorldbook = null;
       await resolveWorldbookForCurrentCard({ preserveViewing: false });
@@ -3443,7 +4751,7 @@ async function bootstrap() {
       applyWorldbookSyncResult(res, {
         updateEditing: Boolean(res?.worldbook && (!state.editingWorldbook || state.editingWorldbook.id === res.worldbook.id)),
       });
-      await resolveWorldbookForCurrentCard({ preserveViewing: true });
+      await resolveWorldbookForCurrentCard({ preserveViewing: true, skipPendingSaveWait: true });
       return res;
     },
     onImportWorldbook: async ({ rawData, targetBookId, mergeMode, bindCardSlug, bindCardName }) => {
@@ -3451,8 +4759,10 @@ async function bootstrap() {
         method: 'POST',
         body: { rawData, targetBookId, mergeMode, bindCardSlug, bindCardName },
       });
+      if (targetBookId) state.unsavedWorldbookDrafts.delete(targetBookId);
+      if (res?.worldbook?.id) state.unsavedWorldbookDrafts.delete(res.worldbook.id);
       applyWorldbookSyncResult(res, { updateEditing: true });
-      await resolveWorldbookForCurrentCard({ preserveViewing: true });
+      await resolveWorldbookForCurrentCard({ preserveViewing: true, skipPendingSaveWait: true });
       return res;
     },
     onRunWriter: async ({
@@ -3539,8 +4849,10 @@ async function bootstrap() {
           });
         }
 
+        if (bookId) state.unsavedWorldbookDrafts.delete(bookId);
+        if (res?.worldbook?.id) state.unsavedWorldbookDrafts.delete(res.worldbook.id);
         applyWorldbookSyncResult(res, { updateEditing: true });
-        await resolveWorldbookForCurrentCard({ preserveViewing: true });
+        await resolveWorldbookForCurrentCard({ preserveViewing: true, skipPendingSaveWait: true });
         return res;
       } finally {
         state.writerBusy = false;
@@ -3699,11 +5011,15 @@ async function bootstrap() {
     },
     onOpenGalleryItem: (item) => floorCardMgr?.openLightboxForGalleryItem(item),
     onInstallUniversalScript: handleInstallUniversalScript,
+    onCheckUpdate: handleWorkbenchCheckUpdate,
+    onOpenUpdateModal: (info) => openUpdateModal(info),
     onThemeChanged: () => {
       syncAllThemesAtomically();
     },
     showToast,
   });
+
+  ensureUpdateModalCtrl();
 
   if (!themeMediaWired && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     themeMediaWired = true;
@@ -3717,6 +5033,7 @@ async function bootstrap() {
   }
 
   // 提前绑定事件、独立 Toast 宿主与悬浮球，消除启动异步窗口期漏配图
+  attachPublicSlotApi();
   wireEvents();
   initChatObserver();
   ensureToastHostMounted();
@@ -3730,10 +5047,36 @@ async function bootstrap() {
     setTimeout(() => clearInterval(retry), 15000);
   }
 
+  let updatedFromVersion = '';
+  try {
+    updatedFromVersion = String(globalThis.localStorage?.getItem?.(UPDATE_FROM_VERSION_KEY) || '').trim();
+    if (updatedFromVersion) {
+      globalThis.localStorage?.removeItem?.(UPDATE_FROM_VERSION_KEY);
+    }
+  } catch {
+    updatedFromVersion = '';
+  }
+
   await fetchBootstrapData();
   connectSse();
   syncExtPanelUI();
   await ensureUniversalBridgeReady();
+  if (updatedFromVersion) {
+    const hasTavernHelper = Boolean(getHostTavernHelperObj() || getCtx()?.extensionSettings?.tavern_helper);
+    if (hasTavernHelper) {
+      const bridgeRes = await handleInstallUniversalScript({
+        silentMissingTavernHelper: true,
+        silentToast: true,
+      });
+      if (bridgeRes?.ok === true) {
+        showToast(`绘幕已升级至 v${CLIENT_VERSION}，全向底座已同步`, 'ok');
+      } else {
+        showToast(`绘幕已升级至 v${CLIENT_VERSION}`, 'ok');
+      }
+    } else {
+      showToast(`绘幕已升级至 v${CLIENT_VERSION}`, 'ok');
+    }
+  }
   await syncCurrentCardProfile();
   recoverCompletedJobsForChat({ reason: 'bootstrap' });
 
@@ -3753,6 +5096,12 @@ async function bootstrap() {
       }
     }
   }
+
+  if (typeof window !== 'undefined' && !window.__CINEFRAME_SKIP_AUTO_BOOTSTRAP__) {
+    setTimeout(() => {
+      runBackgroundUpdateCheck().catch(() => {});
+    }, 2500);
+  }
 }
 
 export {
@@ -3769,17 +5118,35 @@ export {
   upsertResultIntoMessage,
   waitForServerJobCompletion,
   recoverCompletedJobsForChat,
+  clearTrackedJobsAndErrorsForServerJob,
   connectSse,
   maybeAutoIllustrate,
   executePipeline,
   triggerDraw,
+  drawSlot,
+  hasSlotImage,
+  isSlotRunning,
   cancelJobById,
   updateFloatingDockUI,
   ensureFloatingDockMounted,
   teardownFloatingDock,
   scheduleReconcile,
   getOrbDisplayModel,
+  flushWorldbookDraftForDraw,
+  saveWorldbookFromUi,
+  resolveWorldbookForCurrentCard,
+  syncCurrentCardProfile,
   resetRuntimeModeForTests,
+  mountSettingsPanel,
+  syncExtPanelUI,
+  handleInstallUniversalScript,
+  handleExtBridgeOrUpdateClick,
+  handleWorkbenchCheckUpdate,
+  openUpdateModal,
+  runBackgroundUpdateCheck,
+  checkCineFrameUpdate,
+  performCineFrameUpdate,
+  compareSemver,
   bootstrap,
 };
 

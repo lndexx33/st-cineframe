@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) v2.0 页签 3：画师串预设与导演系统提示词
  * 一体化画师串（正面串 + 正面后缀 + 负面提示词 UC）· 零 Emoji · 零内联 style · 零原生弹窗
  */
-import { svgIcon } from '../icons.js?v=2.1.4';
+import { svgIcon } from '../icons.js?v=2.1.6';
 import {
   CLIENT_VERSION,
   DEFAULT_NEGATIVE_PROMPT,
@@ -13,7 +13,7 @@ import {
   extractTextFromPngBuffer,
   isReservedChainId,
   parseExternalArtistChain,
-} from '../shared.js?v=2.1.4';
+} from '../shared.js?v=2.1.6';
 
 function cloneJsonSafe(val) {
   return val == null ? val : JSON.parse(JSON.stringify(val));

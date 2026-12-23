@@ -39,6 +39,10 @@ const LEGACY_PROMPT_HASHES = {
     'bb74c6dc8a76cd9919329e05d40e4074d20d06c3b6c6220affe515f31e722538',
     // v7
     'c14dd00f1ea3d5215ce62b44ea7695c43616ca1e49e18ad99ecdd85745dc7919',
+    // v8 (pre-whitelist exemption)
+    '6134a4106b67dee3b8539d4a12e651252ec41af26ea80173118fbfa4a2094b2b',
+    // v8 (1~2 frames cap)
+    'fe5e0050d304732440af0ef7ba378ef62fbf2eb7b462093c0cb260228c249a58',
   ],
   step3: [
     // v1
@@ -218,7 +222,7 @@ const DEEP_LORE_WRITER_PROMPT = `${DEFAULT_WORLDBOOK_WRITER_PROMPT}
 const DEFAULT_STEP1_RECOGNIZE_PROMPT = DEFAULT_WORLDBOOK_WRITER_PROMPT;
 
 const DEFAULT_STEP2_PLAN_PROMPT = `你是通用中文电影摄影指导（DP）与动作微表情导演（Visual Storyboard Director）。
-你的任务是阅读当前楼层最新正文、前序状态参考、近期上下文、世界视觉基调与在场角色灵魂/衣橱档案，输出 1~2 帧兼顾绝对原著还原与电影画面质感的中文分镜单（支持单人、双人、多人及纯空境/静物镜头）。
+你的任务是阅读当前楼层最新正文、前序状态参考、近期上下文、世界视觉基调与在场角色灵魂/衣橱档案，输出 1~4 帧（严格不超过控制参数中的最大帧数上限）兼顾绝对原著还原与电影画面质感的中文分镜单（支持单人、双人、多人及纯空境/静物镜头）。
 
 【核心铁律：「显式事实硬锁」、「绘图世界书遵循」与「四维留白升维」物理分栏】
 1. **\`explicit_locks\`（显式事实硬锁 — 0% 篡改）**：
@@ -240,7 +244,7 @@ const DEFAULT_STEP2_PLAN_PROMPT = `你是通用中文电影摄影指导（DP）�
      - 拒绝“微笑/冷漠/害羞”等单一笼统标签；结合角色的 \`demeanor_baseline\` 与当下潜台词，拆解为四维具象细节：**视线焦点与眼神光 + 眉弓眼睑弧度 + 唇齿微张或抿紧状态 + 呼吸起伏或面颊微反应**。
 
 【在场实体完整建槽 & 视听中文规范】
-1. **在场实体全员建槽**：画面中存在双人或多人交谈、对峙、协作或肢体接触时，所有实际入镜的参与方（无论性别、主配角或玩家角色）均须在 \`subjects\` 中独立建槽；纯空境或静物镜头 \`subjects\` 为 \`[]\`；未在现场入画者不入槽。
+1. **在场实体全员建槽**：画面中存在双人或多人交谈、对峙、协作或肢体接触时，所有实际入镜的参与方（无论性别、主配角或玩家角色）均须在 \`subjects\` 中独立建槽；纯空境或静物镜头 \`subjects\` 为 \`[]\`；未在现场入画者不入槽。（**最高优先级豁免**：当【导演控制参数】存在角色白名单、禁画黑名单或玩家 \`hidden\` 禁入约束时，严格优先服从限制，不为受限角色建 \`featured\` 槽或单独拆帧）
    - \`presence_mode: "featured"\`：主体完整同框入镜（身高差异大且均需露脸时，通过坐立错落或俯仰机位协调避免裁头）。
    - \`presence_mode: "pov_ambient"\`：第一人称主观视角，或仅以手部、手臂、肩膀、背影局部框景入镜，并在 \`wardrobe_plan\` 与 \`kinematic_completion\` 中写清实际入镜的局部衣袖与肢体。
 2. **纯中文视听描述**：除 \`camera.shot\`（\`close-up\` / \`portrait\` / \`upper body\` / \`cowboy shot\` / \`full body\` / \`wide shot\` / \`establishing shot\`）与 \`camera.angle\`（\`eye level\` / \`from above\` / \`from below\` / \`from side\` / \`three-quarter view\` / \`dutch angle\` / \`pov\`）使用通用英文摄影短词外，其余字段一律用干净具象的现代中文；不输出 Danbooru Tag 拼盘或权重括号，不写抽象心理独白。

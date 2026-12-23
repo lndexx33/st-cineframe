@@ -931,6 +931,44 @@ textarea.cf-mono {
   max-inline-size: 152px;
 }
 
+/* 世界书与总控出图范围联动控制条 */
+.cf-wb-scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--cf-radius-ctrl);
+  border: 1px solid var(--cf-ln);
+  background: var(--cf-bg-subtle);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  transition: background-color 140ms var(--cf-ease), border-color 140ms var(--cf-ease);
+}
+
+.cf-wb-scope-bar.is-active {
+  border-color: var(--cf-accent-bd);
+  background: var(--cf-accent-soft);
+}
+
+.cf-wb-scope-ctrl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.cf-wb-scope-hint {
+  font-size: 11.5px;
+  color: var(--cf-ink-2);
+  line-height: 1.35;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
 .cf-input:user-invalid,
 .cf-select:user-invalid,
 .cf-textarea:user-invalid {
@@ -1259,6 +1297,12 @@ textarea.cf-mono {
   background: var(--cf-err-soft);
   border-color: var(--cf-err-bd);
   color: var(--cf-err);
+}
+
+.cf-banner.is-accent {
+  background: var(--cf-accent-soft);
+  border-color: var(--cf-accent-bd);
+  color: var(--cf-ink-1);
 }
 
 .cf-confirm-bar {
@@ -1592,6 +1636,20 @@ ${CONTROLS_CSS}
   box-shadow: none;
 }
 
+:host([data-cf-variant="embedded"]) {
+  margin: 0;
+  width: 100%;
+  max-width: 100%;
+  border-radius: inherit;
+}
+
+:host([data-cf-variant="embedded"]) .cf-card {
+  margin: 0;
+  width: 100%;
+  max-width: 100%;
+  border-radius: inherit;
+}
+
 /* 四步骨架屏 */
 .cf-skel {
   padding: 12px 14px;
@@ -1805,6 +1863,70 @@ ${CONTROLS_CSS}
 .cf-dialog--lightbox {
   inline-size: min(1140px, calc(100vw - 12px));
   max-block-size: min(calc(92dvh - env(safe-area-inset-bottom, 0px)), 900px);
+}
+
+.cf-dialog--updater {
+  inline-size: min(540px, calc(100vw - 14px));
+  max-block-size: min(calc(86dvh - env(safe-area-inset-bottom, 0px)), 680px);
+}
+
+.cf-upd-ver-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cf-upd-changelog {
+  max-block-size: 300px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 10px;
+}
+
+.cf-upd-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cf-upd-sec + .cf-upd-sec {
+  padding-block-start: 10px;
+  border-block-start: 1px solid var(--cf-ln);
+}
+
+.cf-upd-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cf-upd-sec-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cf-ink-1);
+}
+
+.cf-upd-list {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--cf-ink-2);
+}
+
+.cf-upd-subhead {
+  list-style: none;
+  margin-inline-start: -18px;
+  font-weight: 600;
+  color: var(--cf-ink-1);
+  margin-block-start: 4px;
 }
 
 .cf-dialog[open] {

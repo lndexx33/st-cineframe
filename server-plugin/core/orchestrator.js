@@ -19,6 +19,8 @@ const {
   normalizeExpandedPrompt,
   normalizeEnrichmentLevel,
   normalizePromptFormat,
+  normalizeTriggerScope,
+  enforceStoryboardCharacterScope,
 } = require('./schema-guard');
 const { buildMessagesFromPromptSpec } = require('./llm-gateway');
 const { listChains, findChainById, compileForNai, compileForComfyUi } = require('./dialect-compiler');
@@ -348,6 +350,49 @@ async function appendHistoryRecord(userDirs, record) {
   });
 }
 
+function findHistoryRecord(userDirs, { cardSlug = '', imageId = '', fileName = '' } = {}) {
+  const targetSlug = cardSlug ? slugifyCardName(cardSlug) : '';
+  const rawId = String(imageId || '').trim();
+  const rawFile = String(fileName || '').trim();
+  const strippedId = rawId.replace(/\.(?:png|jpe?g|webp|gif)$/i, '');
+  const strippedFile = rawFile.replace(/\.(?:png|jpe?g|webp|gif)$/i, '');
+
+  const searchItems = (items) => {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const slugMatched = targetSlug
+      ? items.filter((it) => it && (it.cardSlug === targetSlug || it.cardSlug === cardSlug))
+      : items;
+    // 1. 精确匹配 imageId / id / fileName（保护含点号的 imageId 如 img.v2）
+    for (const it of slugMatched) {
+      if (!it) continue;
+      if (rawFile && (it.fileName === rawFile || it.imageId === rawFile || it.id === rawFile)) return it;
+      if (rawId && (it.imageId === rawId || it.id === rawId || it.fileName === rawId)) return it;
+    }
+    // 2. 去扩展名后回退匹配
+    for (const it of slugMatched) {
+      if (!it) continue;
+      if (strippedId && (it.imageId === strippedId || it.id === strippedId)) return it;
+      if (strippedFile && (it.imageId === strippedFile || it.id === strippedFile)) return it;
+    }
+    return null;
+  };
+
+  const activeIdx = loadHistoryIndex(userDirs);
+  const hit = searchItems(activeIdx.items);
+  if (hit) return hit;
+
+  const backupPath = getDeletedHistoryBackupPath(userDirs);
+  if (fs.existsSync(backupPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+      return searchItems(parsed?.items);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function queryGallery(userDirs, { cardSlug = '', rating = '', limit = 60, offset = 0 } = {}) {
   const idx = loadHistoryIndex(userDirs);
   let items = idx.items;
@@ -370,10 +415,20 @@ function queryGallery(userDirs, { cardSlug = '', rating = '', limit = 60, offset
 
 async function deleteGalleryImage(userDirs, cardSlug, imageId) {
   const slug = slugifyCardName(cardSlug);
+  const rawTarget = String(imageId || '').trim();
+  const strippedTarget = rawTarget.replace(/\.(?:png|jpe?g|webp|gif)$/i, '');
   const historyPath = getHistoryIndexPath(userDirs);
   const removed = await withFileLock(historyPath, async () => {
     const idx = loadHistoryIndex(userDirs);
-    const targetIdx = idx.items.findIndex((it) => it.id === imageId && (it.cardSlug === slug || it.cardSlug === cardSlug));
+    const matchesSlug = (it) => Boolean(it && (it.cardSlug === slug || it.cardSlug === cardSlug));
+    let targetIdx = idx.items.findIndex(
+      (it) => matchesSlug(it) && rawTarget && (it.id === rawTarget || it.imageId === rawTarget || it.fileName === rawTarget),
+    );
+    if (targetIdx === -1 && strippedTarget && strippedTarget !== rawTarget) {
+      targetIdx = idx.items.findIndex(
+        (it) => matchesSlug(it) && (it.id === strippedTarget || it.imageId === strippedTarget),
+      );
+    }
     let removedRec = null;
     if (targetIdx !== -1) {
       removedRec = idx.items[targetIdx];
@@ -386,15 +441,27 @@ async function deleteGalleryImage(userDirs, cardSlug, imageId) {
   if (typeof userDirs?.deleteImageFile === 'function') {
     await userDirs.deleteImageFile({
       cardSlug: slug,
-      imageId,
+      imageId: removed?.imageId || removed?.id || strippedTarget || rawTarget,
       item: removed,
     }).catch(() => {});
   } else {
     const cardImgDir = path.join(userDirs.imagesBaseDir, slug);
     if (fs.existsSync(cardImgDir)) {
-      for (const ext of ['.png', '.jpg', '.jpeg', '.webp', '.gif']) {
-        const candidate = path.join(cardImgDir, `${imageId}${ext}`);
-        if (fs.existsSync(candidate)) {
+      const fileCandidates = new Set();
+      if (removed?.fileName) fileCandidates.add(path.basename(String(removed.fileName)));
+      for (const baseKey of new Set([rawTarget, strippedTarget, removed?.imageId, removed?.id].filter(Boolean))) {
+        if (/\.(?:png|jpe?g|webp|gif)$/i.test(baseKey)) {
+          fileCandidates.add(baseKey);
+        } else {
+          for (const ext of ['.png', '.jpg', '.jpeg', '.webp', '.gif']) {
+            fileCandidates.add(`${baseKey}${ext}`);
+          }
+        }
+      }
+      const resolvedBase = path.resolve(cardImgDir);
+      for (const fname of fileCandidates) {
+        const candidate = path.resolve(cardImgDir, fname);
+        if (candidate.startsWith(`${resolvedBase}${path.sep}`) && fs.existsSync(candidate)) {
           await fsp.unlink(candidate).catch(() => {});
         }
       }
@@ -541,6 +608,32 @@ async function pruneGallery(userDirs, {
  * 阶段 Profile 解析 & 输入归一化 & SSE 广播
  * ============================================================================ */
 
+function pickPositiveFiniteNumber(...vals) {
+  for (const v of vals) {
+    if (v === null || v === undefined || typeof v === 'boolean' || Array.isArray(v) || typeof v === 'object') continue;
+    if (typeof v === 'string' && v.trim() === '') continue;
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
+function normalizeReviewPauseStage(raw, fallback = 'none') {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'after_plan' || s === 'after_step2') return 'after_step2';
+  if (s === 'after_expand' || s === 'after_step3') return 'after_step3';
+  if (s === 'none' || s === 'off') return 'none';
+  return fallback;
+}
+
+function resolveReviewPauseStage(params = {}, cfg = {}) {
+  const raw = params?.reviewPauseStage;
+  const hasExplicit = raw !== undefined && raw !== null && String(raw).trim() !== '';
+  return hasExplicit
+    ? normalizeReviewPauseStage(raw, 'none')
+    : normalizeReviewPauseStage(cfg?.reviewPauseStage, 'none');
+}
+
 function normalizeStageInput(payload = {}, cfg = {}) {
   const p = payload && typeof payload === 'object' ? payload : {};
   const baseInput = p.input && typeof p.input === 'object' ? p.input : {};
@@ -550,6 +643,50 @@ function normalizeStageInput(payload = {}, cfg = {}) {
     p.cardSlug || baseInput.cardSlug || bundle.cardSlug || cardName || 'default_card',
   );
 
+  const isSlotOverride = Boolean(
+    p.isSlotOverride
+    || baseInput.isSlotOverride
+    || (p.targetTextOverride && String(p.targetTextOverride).trim()),
+  );
+  const explicitScopeOverride = String(p.characterScopeOverride ?? baseInput.characterScopeOverride ?? '').trim();
+  const hasExplicitScopeOverride = Boolean(
+    p.hasExplicitScopeOverride
+    || baseInput.hasExplicitScopeOverride
+    || explicitScopeOverride,
+  );
+  const rawScopeVal = explicitScopeOverride || p.characterScope || p.triggerScope || baseInput.triggerScope || cfg.triggerScope || 'all';
+  const explicitMaxFramesNum = pickPositiveFiniteNumber(
+    p.maxFramesOverride,
+    baseInput.maxFramesOverride,
+    p.maxFrames,
+    baseInput.maxFrames,
+  );
+  const hasExplicitMaxFrames = Boolean(
+    p.hasExplicitMaxFrames
+    || p.hasExplicitMaxFramesOverride
+    || baseInput.hasExplicitMaxFrames
+    || explicitMaxFramesNum !== null,
+  );
+  const cfgMaxFramesNum = pickPositiveFiniteNumber(cfg?.runtime?.maxImagesPerTurn);
+  const rawMaxFrames = (isSlotOverride && !hasExplicitMaxFrames)
+    ? 1
+    : (explicitMaxFramesNum ?? cfgMaxFramesNum ?? 2);
+
+  const rawBaseSb = p.baseStoryboard ?? baseInput.baseStoryboard ?? p.storyboard ?? baseInput.storyboard ?? null;
+  const hasBaseSbFrames = Boolean(
+    rawBaseSb
+    && typeof rawBaseSb === 'object'
+    && (
+      (Array.isArray(rawBaseSb) && rawBaseSb.length > 0)
+      || (Array.isArray(rawBaseSb.frames) && rawBaseSb.frames.length > 0)
+      || rawBaseSb.frame_id
+      || rawBaseSb.title
+      || rawBaseSb.anchor_quote
+      || rawBaseSb.subjects
+      || rawBaseSb.camera
+    ),
+  );
+
   return {
     cardName: cardName || '通用角色',
     cardSlug,
@@ -557,7 +694,7 @@ function normalizeStageInput(payload = {}, cfg = {}) {
     personality: baseInput.personality ?? bundle.personality ?? p.personality ?? '',
     scenario: baseInput.scenario ?? bundle.scenario ?? p.scenario ?? '',
     first_mes: baseInput.first_mes ?? bundle.first_mes ?? p.first_mes ?? '',
-    userPersonaName: baseInput.userPersonaName ?? bundle.userName ?? p.userName ?? '',
+    userPersonaName: baseInput.userPersonaName ?? p.userPersonaName ?? bundle.userName ?? p.userName ?? '',
     userPersonaDesc: baseInput.userPersonaDesc ?? bundle.userPersona ?? p.userPersona ?? '',
     worldbookEntries: Array.isArray(baseInput.worldbookEntries)
       ? baseInput.worldbookEntries
@@ -569,9 +706,12 @@ function normalizeStageInput(payload = {}, cfg = {}) {
     mvuStateSummary: baseInput.mvuStateSummary ?? p.mvuStateSummary ?? '',
     stateVars: baseInput.stateVars ?? p.stateVars ?? null,
     userDemand: baseInput.userDemand ?? p.userDemand ?? '',
-    triggerScope: p.characterScope ?? p.triggerScope ?? baseInput.triggerScope ?? cfg.triggerScope ?? 'all',
+    triggerScope: normalizeTriggerScope((isSlotOverride && !hasExplicitScopeOverride) ? 'all' : rawScopeVal, 'all'),
+    isSlotOverride,
+    hasExplicitScopeOverride,
+    hasExplicitMaxFrames,
     ratingCap: p.ratingCap ?? baseInput.ratingCap ?? cfg.ratingCap ?? 'X',
-    maxFrames: p.maxFrames ?? baseInput.maxFrames ?? cfg?.runtime?.maxImagesPerTurn ?? 2,
+    maxFrames: Number.isFinite(rawMaxFrames) && rawMaxFrames > 0 ? Math.max(1, Math.min(4, Math.round(rawMaxFrames))) : 2,
     recentShots: Array.isArray(baseInput.recentShots)
       ? baseInput.recentShots
       : (Array.isArray(p.recentShots) ? p.recentShots : []),
@@ -585,6 +725,7 @@ function normalizeStageInput(payload = {}, cfg = {}) {
       'mixed',
     ),
     forceRecognize: Boolean(p.forceRescan ?? p.forceRecognize ?? baseInput.forceRecognize),
+    ...(hasBaseSbFrames ? { baseStoryboard: rawBaseSb } : {}),
   };
 }
 
@@ -698,14 +839,26 @@ async function renderAndSaveFrame({
     : null;
 
   const frameWithSeed = Object.assign({}, frame);
-  if (seedOverride != null && seedOverride !== '' && Number(seedOverride) > 0) {
-    frameWithSeed.seed = Number(seedOverride) + frameIdx;
+  if (seedOverride != null && seedOverride !== '') {
+    const parsedSeed = Number(seedOverride);
+    if (Number.isFinite(parsedSeed) && parsedSeed >= 0) {
+      frameWithSeed.seed = Math.floor(parsedSeed) + frameIdx;
+    }
   }
   const cleanSizeOverride = sizeOverride != null ? String(sizeOverride).trim() : '';
   if (cleanSizeOverride) {
     const sLower = cleanSizeOverride.toLowerCase();
     if (sLower === 'auto') {
       frameWithSeed._sizeModeOverride = 'auto';
+    } else if (sLower === 'landscape') {
+      frameWithSeed.size = '1216x832';
+      frameWithSeed._sizeOverridden = true;
+    } else if (sLower === 'portrait') {
+      frameWithSeed.size = '832x1216';
+      frameWithSeed._sizeOverridden = true;
+    } else if (sLower === 'square') {
+      frameWithSeed.size = '1024x1024';
+      frameWithSeed._sizeOverridden = true;
     } else if (sLower === 'custom') {
       frameWithSeed._sizeModeOverride = 'custom';
       if (Number.isFinite(Number(widthOverride)) && Number(widthOverride) > 0) {
@@ -872,14 +1025,27 @@ function serializeJobSummary(job) {
     cardSlug: job.cardSlug || '',
     engine: job.engine || '',
     chainId: job.chainId || '',
+    maxFrames: job.maxFrames ?? 2,
+    targetTextOverride: job.targetTextOverride || '',
+    sizeModeOverride: job.sizeModeOverride || '',
+    widthOverride: job.widthOverride ?? null,
+    heightOverride: job.heightOverride ?? null,
+    characterScopeOverride: job.characterScopeOverride || '',
+    persistMaxFramesOverride: job.persistMaxFramesOverride !== false,
     step: job.step,
     status: job.status,
+    currentStage: job.currentStage || '',
+    pauseStage: job.pauseStage || null,
+    step1CacheHit: Boolean(job.step1CacheHit),
     message: job.message || '',
     progressText: job.progressText || '',
     skipped: Boolean(job.skipped),
     reason: job.reason || '',
+    skipReason: job.skipReason || job.reason || '',
     errorCode: job.errorCode || '',
     error: job.error || '',
+    cardProfile: job.cardProfile || null,
+    activeWorldbookSummary: job.activeWorldbookSummary || null,
     storyboard: job.storyboard || null,
     expandedFrames: job.expandedFrames || null,
     images: Array.isArray(job.images) ? job.images : [],
@@ -955,18 +1121,32 @@ function cancelJob(jobId, ownerKey = null) {
   if (ctrl && !ctrl.signal.aborted) {
     ctrl.abort(new Error('用户手动取消任务'));
   }
+  const canEmitDirectly = (job.status === 'paused' || (job.status === 'running' && !job._asyncStarted)) && !job._cancelEventEmitted;
   if (job.status === 'running' || job.status === 'paused') {
     job.status = 'cancelled';
     job.message = '任务已取消';
     job.progressText = '任务已取消';
+    job.vaultByFrame = null;
     job.updatedAt = new Date().toISOString();
-    emitJobProgress(job);
-    emitEvent('job_cancelled', { jobId }, job.ownerKey);
+    if (canEmitDirectly) {
+      job._cancelEventEmitted = true;
+      emitJobProgress(job);
+      emitEvent('job_cancelled', {
+        jobId,
+        chatId: job.chatId || '',
+        targetUid: job.targetUid || '',
+        mesId: job.mesId ?? null,
+        swipeId: job.swipeId ?? null,
+        slotGroupId: job.slotGroupId || '',
+        job: serializeJobSummary(job),
+      }, job.ownerKey);
+    }
   }
   return true;
 }
 
 async function executeJobAsync(job, params, userDirs) {
+  job._asyncStarted = true;
   const controller = jobAbortControllers.get(job.id);
   const signal = controller.signal;
   const cfg = loadUserConfig(userDirs);
@@ -986,8 +1166,12 @@ async function executeJobAsync(job, params, userDirs) {
   };
 
   try {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
+    }
     const startStep = Math.max(1, Math.min(4, Number(params.startStep) || 1));
     const stopAfterStep = Math.max(startStep, Math.min(4, Number(params.stopAfterStep) || 4));
+    const effectivePauseStage = resolveReviewPauseStage(params, cfg);
     const input = normalizeStageInput(params, cfg);
     const cardName = input.cardName;
     const cardSlug = input.cardSlug;
@@ -999,7 +1183,7 @@ async function executeJobAsync(job, params, userDirs) {
       cardSlug,
       userCineframeDir: userDirs.cineframeDir,
     });
-    const enrichedInput = await runHooks('enrichContext', input, { cardSlug, packs: matchedPacks, cfg });
+    const enrichedInput = (await runHooks('enrichContext', input, { cardSlug, packs: matchedPacks, cfg })) || input;
 
     // 0-Token 挂书与初扫激活
     const s1Wb = resolveStageWorldbookContext({ input: enrichedInput, cfg, userDirs, storyboard: null });
@@ -1014,7 +1198,7 @@ async function executeJobAsync(job, params, userDirs) {
     // ---------- Step 1 (0-Token 本地挂书与蓝绿灯初扫) ----------
     if (startStep <= 1) {
       job.step = 1;
-      cardArchive = await runHooks('afterRecognize', cardArchive, { cardSlug, cfg });
+      cardArchive = (await runHooks('afterRecognize', cardArchive, { cardSlug, cfg })) || cardArchive;
       job.cardArchive = cardArchive;
       job.cardProfile = cardArchive;
       job.step1CacheHit = true;
@@ -1052,7 +1236,7 @@ async function executeJobAsync(job, params, userDirs) {
       const step2InputBase = enrichedInput.hasExplicitRecentShots
         ? enrichedInput
         : Object.assign({}, enrichedInput, { recentShots: getRecentShots(cardSlug, job.ownerKey, job.chatId) });
-      const planCtx = await runHooks('beforePlan', { input: step2InputBase, cardArchive }, { cardSlug, cfg });
+      const planCtx = (await runHooks('beforePlan', { input: step2InputBase, cardArchive }, { cardSlug, cfg })) || { input: step2InputBase, cardArchive };
       const s2Res = await runStep2Storyboard({
         input: planCtx.input || step2InputBase,
         cardArchive: planCtx.cardArchive || cardArchive,
@@ -1064,13 +1248,16 @@ async function executeJobAsync(job, params, userDirs) {
         signal,
         onProgress: updateProgress,
       });
-      storyboard = await runHooks('afterPlan', s2Res.storyboard, { cardSlug, cfg });
-      job.storyboard = storyboard;
-      recordRecentShots(cardSlug, storyboard, {
-        ownerKey: job.ownerKey,
-        chatId: job.chatId,
-        mesId: job.mesId,
+      storyboard = (await runHooks('afterPlan', s2Res.storyboard, { cardSlug, cfg })) || s2Res.storyboard;
+      storyboard = enforceStoryboardCharacterScope(storyboard, {
+        triggerScope: input.triggerScope,
+        worldbookCtx: s1Wb.worldbookCtx,
+        cardArchive: planCtx.cardArchive || cardArchive,
+        isSlotOverride: input.isSlotOverride,
+        hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+        userPersonaName: input.userPersonaName,
       });
+      job.storyboard = storyboard;
 
       if (storyboard.skipped || !Array.isArray(storyboard.frames) || storyboard.frames.length === 0) {
         job.status = 'skipped';
@@ -1086,7 +1273,7 @@ async function executeJobAsync(job, params, userDirs) {
         return job;
       }
 
-      if (stopAfterStep === 2 || cfg.reviewPauseStage === 'after_step2') {
+      if (stopAfterStep === 2 || effectivePauseStage === 'after_step2') {
         job.status = 'paused';
         job.step = 2;
         job.pauseStage = 'after_step2';
@@ -1097,8 +1284,44 @@ async function executeJobAsync(job, params, userDirs) {
         emitEvent('job_paused', { jobId: job.id, pauseStage: 'after_step2', storyboard }, job.ownerKey);
         return job;
       }
+
+      recordRecentShots(cardSlug, storyboard, {
+        ownerKey: job.ownerKey,
+        chatId: job.chatId,
+        mesId: job.mesId,
+      });
     } else {
+      if (startStep <= 3 && storyboard) {
+        storyboard = enforceStoryboardCharacterScope(storyboard, {
+          triggerScope: input.triggerScope,
+          worldbookCtx: s1Wb.worldbookCtx,
+          cardArchive,
+          isSlotOverride: input.isSlotOverride,
+          hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+          userPersonaName: input.userPersonaName,
+        });
+      }
       job.storyboard = storyboard;
+      if (startStep <= 3 && (!storyboard || storyboard.skipped || !Array.isArray(storyboard.frames) || storyboard.frames.length === 0)) {
+        job.status = 'skipped';
+        job.step = 3;
+        job.skipped = true;
+        job.reason = storyboard?.skip_reason || '本楼未包含允许出图的选中角色镜头，已自动跳过';
+        job.skipReason = job.reason;
+        job.message = job.reason;
+        job.progressText = job.reason;
+        job.updatedAt = new Date().toISOString();
+        emitJobProgress(job);
+        emitEvent('job_completed', { jobId: job.id, job }, job.ownerKey);
+        return job;
+      }
+      if (startStep === 3 && storyboard && !storyboard.skipped && Array.isArray(storyboard.frames) && storyboard.frames.length > 0) {
+        recordRecentShots(cardSlug, storyboard, {
+          ownerKey: job.ownerKey,
+          chatId: job.chatId,
+          mesId: job.mesId,
+        });
+      }
     }
 
     // ---------- Step 3 (二次接力扫书 + 扩词 + 世界书保护词/StripUc护栏) ----------
@@ -1119,7 +1342,7 @@ async function executeJobAsync(job, params, userDirs) {
       job.cardProfile = step3Archive;
       job.activeWorldbookSummary = s3Wb.worldbookCtx.activeSummary;
 
-      const preExpand = await runHooks('beforeExpand', { storyboard, cardArchive: step3Archive, input: enrichedInput }, { cardSlug, cfg });
+      const preExpand = (await runHooks('beforeExpand', { storyboard, cardArchive: step3Archive, input: enrichedInput }, { cardSlug, cfg })) || { storyboard, cardArchive: step3Archive, input: enrichedInput };
       const s3Res = await runStep3Expand({
         storyboard: preExpand.storyboard || storyboard,
         cardArchive: preExpand.cardArchive || step3Archive,
@@ -1134,17 +1357,22 @@ async function executeJobAsync(job, params, userDirs) {
         ratingCap: enrichedInput.ratingCap || cfg.ratingCap || 'X',
         promptFormat: enrichedInput.promptFormat || cfg.promptFormat || 'mixed',
         enrichmentLevel: enrichedInput.enrichmentLevel || cfg.enrichmentLevel || 'cinematic',
+        maxFrames: enrichedInput.maxFrames,
+        triggerScope: enrichedInput.triggerScope,
+        isSlotOverride: enrichedInput.isSlotOverride,
+        hasExplicitScopeOverride: enrichedInput.hasExplicitScopeOverride,
+        userPersonaName: enrichedInput.userPersonaName,
         profile: step3Profile,
         reasoningEffort: params.step3ReasoningEffort ?? params.reasoningEffort,
         signal,
         onProgress: updateProgress,
       });
-      const afterExp = await runHooks('afterExpand', s3Res.expanded, { cardSlug, cfg });
+      const afterExp = (await runHooks('afterExpand', s3Res.expanded, { cardSlug, cfg })) || s3Res.expanded;
       expandedFrames = afterExp.frames || [];
       job.expandedFrames = expandedFrames;
       job.vaultByFrame = s3Res.vaultByFrame;
 
-      if (stopAfterStep === 3 || cfg.reviewPauseStage === 'after_step3') {
+      if (stopAfterStep === 3 || effectivePauseStage === 'after_step3') {
         job.status = 'paused';
         job.step = 3;
         job.pauseStage = 'after_step3';
@@ -1156,7 +1384,14 @@ async function executeJobAsync(job, params, userDirs) {
         return job;
       }
     } else if (expandedFrames) {
-      const norm = normalizeExpandedPrompt({ frames: expandedFrames }, storyboard, cardArchive, { preserveDirectEdits: true });
+      const norm = normalizeExpandedPrompt({ frames: expandedFrames }, storyboard, cardArchive, {
+        preserveDirectEdits: true,
+        worldbookCtx: s1Wb.worldbookCtx,
+        triggerScope: input.triggerScope,
+        isSlotOverride: input.isSlotOverride,
+        hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+        userPersonaName: input.userPersonaName,
+      });
       expandedFrames = norm.frames;
       job.expandedFrames = expandedFrames;
     }
@@ -1179,14 +1414,37 @@ async function executeJobAsync(job, params, userDirs) {
     const sbFrames = Array.isArray(storyboard?.frames) ? storyboard.frames : [];
 
     job.images = [];
-    for (let i = 0; i < expandedFrames.length; i += 1) {
+    const totalFrames = expandedFrames.length;
+    for (let i = 0; i < totalFrames; i += 1) {
       if (signal?.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
       const frame = expandedFrames[i];
-      const sbFrame = sbFrames.find((sf) => sf.frame_id === frame.frame_id) || sbFrames[i] || {};
-      updateProgress({
+      const fIdLow = String(frame?.frame_id || '').trim().toLowerCase();
+      const sbFrame = (fIdLow
+        ? sbFrames.find((sf) => String(sf?.frame_id || '').trim().toLowerCase() === fIdLow)
+        : null) || sbFrames[i] || {};
+      const framePrefix = totalFrames > 1 ? `${i + 1}/${totalFrames}` : '';
+      const frameProgress = (info = {}) => {
+        if (!framePrefix) {
+          updateProgress({ ...info, step: 4, stage: info.stage || 'step4' });
+          return;
+        }
+        const rawText = String(info.progressText || info.message || '').trim();
+        const hasIndex = /\d+\s*\/\s*\d+/.test(rawText);
+        const nextText = rawText
+          ? (hasIndex ? rawText : `${framePrefix} · ${rawText}`)
+          : `Step 4: 正在绘制第 ${framePrefix} 帧...`;
+        updateProgress({
+          ...info,
+          step: 4,
+          stage: info.stage || 'step4',
+          progressText: nextText,
+          message: nextText,
+        });
+      };
+      frameProgress({
         step: 4,
         stage: 'step4',
-        progressText: `Step 4: 正在绘制第 ${i + 1}/${expandedFrames.length} 帧 (${frame.title || frame.frame_id || `f${i + 1}`})...`,
+        progressText: `Step 4: 正在绘制第 ${i + 1}/${totalFrames} 帧 (${frame.title || frame.frame_id || `f${i + 1}`})...`,
       });
       const imgRec = await renderAndSaveFrame({
         frame,
@@ -1203,7 +1461,7 @@ async function executeJobAsync(job, params, userDirs) {
         widthOverride: params.width,
         heightOverride: params.height,
         signal,
-        onProgress: updateProgress,
+        onProgress: frameProgress,
       });
       job.images.push(imgRec);
       job.updatedAt = new Date().toISOString();
@@ -1215,6 +1473,7 @@ async function executeJobAsync(job, params, userDirs) {
     job.currentStage = 'done';
     job.message = `已完成 ${job.images.length} 张画作生成与归档`;
     job.progressText = job.message;
+    job.vaultByFrame = null;
     job.updatedAt = new Date().toISOString();
     emitJobProgress(job);
     emitEvent('job_completed', {
@@ -1232,21 +1491,40 @@ async function executeJobAsync(job, params, userDirs) {
       job.status = 'cancelled';
       job.message = '任务已取消';
       job.progressText = '任务已取消';
+      job.vaultByFrame = null;
       job.updatedAt = new Date().toISOString();
-      emitJobProgress(job);
-      emitEvent('job_cancelled', { jobId: job.id }, job.ownerKey);
+      if (!job._cancelEventEmitted) {
+        job._cancelEventEmitted = true;
+        emitJobProgress(job);
+        emitEvent('job_cancelled', {
+          jobId: job.id,
+          chatId: job.chatId || '',
+          targetUid: job.targetUid || '',
+          mesId: job.mesId ?? null,
+          swipeId: job.swipeId ?? null,
+          slotGroupId: job.slotGroupId || '',
+          job: serializeJobSummary(job),
+        }, job.ownerKey);
+      }
       return job;
     }
     job.status = 'failed';
     job.errorCode = err.code || 'JOB_ERROR';
     job.error = redactSecrets(err.message || String(err), secrets);
     job.message = job.error;
+    job.vaultByFrame = null;
     job.updatedAt = new Date().toISOString();
     emitJobProgress(job);
     emitEvent('job_failed', {
       jobId: job.id,
+      chatId: job.chatId || '',
+      targetUid: job.targetUid || '',
+      mesId: job.mesId ?? null,
+      swipeId: job.swipeId ?? null,
+      slotGroupId: job.slotGroupId || '',
       errorCode: job.errorCode,
       error: job.error,
+      job: serializeJobSummary(job),
     }, job.ownerKey);
     return job;
   } finally {
@@ -1286,6 +1564,7 @@ function startJob(params = {}, userDirs) {
 
   const jobId = `cfjob_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
   const controller = new AbortController();
+  const normInputForJob = normalizeStageInput(params, loadUserConfig(userDirs));
   const job = {
     id: jobId,
     ownerKey,
@@ -1299,6 +1578,13 @@ function startJob(params = {}, userDirs) {
     cardSlug: slugifyCardName(params.cardSlug || params.cardBundle?.cardSlug || 'default_card'),
     engine: String(params.engine || '').trim(),
     chainId: String(params.chainId || '').trim(),
+    maxFrames: normInputForJob.maxFrames,
+    targetTextOverride: String(params.targetTextOverride || '').trim(),
+    sizeModeOverride: String(params.sizeModeOverride ?? params.sizeMode ?? params.resolutionMode ?? '').trim(),
+    widthOverride: Number(params.width) > 0 ? Number(params.width) : null,
+    heightOverride: Number(params.height) > 0 ? Number(params.height) : null,
+    characterScopeOverride: String(params.characterScopeOverride || '').trim(),
+    persistMaxFramesOverride: params.persistMaxFramesOverride !== false,
     dedupeKey,
     step: initialStep,
     status: 'running',
@@ -1372,6 +1658,16 @@ function buildStagePrompt({ step, payload = {}, userDirs }) {
   }
 
   if (s === 2) {
+    const cleanTargetText = String(input.targetText || input.messageText || '').trim();
+    if (!cleanTargetText) {
+      return {
+        step: 2,
+        skip: true,
+        skipped: true,
+        reason: '当前楼层正文为空',
+        messages: [],
+      };
+    }
     const wbRes = resolveStageWorldbookContext({ input, cfg, userDirs, storyboard: null });
     const usePackFallback = wbRes.worldbookCtx.fallbackMode === 'raw_card' && packs.length > 0;
     const packAddendum = usePackFallback ? buildPackContextAddendum(packs) : '';
@@ -1384,11 +1680,13 @@ function buildStagePrompt({ step, payload = {}, userDirs }) {
         recentShots: getRecentShots(input.cardSlug, userDirs?.ownerKey || userDirs?.userRoot || '', payload.chatId || ''),
       });
     const promptSpec = buildStep2PromptPayload(step2Input, archive, cfg, packAddendum, wbRes.worldbookCtx);
+    const minTokensFloor = promptSpec.maxFrames >= 4 ? 6144 : (promptSpec.maxFrames >= 3 ? 4096 : 0);
     return {
       step: 2,
       skip: false,
       skipped: false,
       reason: '',
+      minTokensFloor,
       activeWorldbookSummary: wbRes.worldbookCtx.activeSummary,
       messages: buildMessagesFromPromptSpec(promptSpec),
       promptSpec,
@@ -1397,9 +1695,29 @@ function buildStagePrompt({ step, payload = {}, userDirs }) {
 
   if (s === 3) {
     const rawSb = payload.storyboard || {};
-    const storyboard = Array.isArray(rawSb.frames)
+    let storyboard = Array.isArray(rawSb.frames)
       ? rawSb
       : normalizeStoryboardPlan(rawSb, input.targetText, { ratingCap: input.ratingCap, maxFrames: input.maxFrames });
+
+    const s1Wb = resolveStageWorldbookContext({ input, cfg, userDirs, storyboard: null });
+    const preArchive = payload.cardArchive || payload.cardProfile || s1Wb.resolvedArchive;
+    storyboard = enforceStoryboardCharacterScope(storyboard, {
+      triggerScope: input.triggerScope,
+      worldbookCtx: s1Wb.worldbookCtx,
+      cardArchive: preArchive,
+      isSlotOverride: input.isSlotOverride,
+      hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+      userPersonaName: input.userPersonaName,
+    });
+    if (!storyboard || storyboard.skipped || !Array.isArray(storyboard.frames) || storyboard.frames.length === 0) {
+      return {
+        step: 3,
+        skip: true,
+        skipped: true,
+        reason: storyboard?.skip_reason || '缺少有效分镜帧',
+        messages: [],
+      };
+    }
 
     const wbRes = resolveStageWorldbookContext({ input, cfg, userDirs, storyboard });
     const usePackFallback = wbRes.worldbookCtx.fallbackMode === 'raw_card' && packs.length > 0;
@@ -1416,12 +1734,19 @@ function buildStagePrompt({ step, payload = {}, userDirs }) {
       ratingCap: input.ratingCap || cfg.ratingCap || 'X',
       promptFormat: input.promptFormat || cfg.promptFormat || 'mixed',
       enrichmentLevel: input.enrichmentLevel || cfg.enrichmentLevel || 'cinematic',
+      triggerScope: input.triggerScope,
+      isSlotOverride: input.isSlotOverride,
+      hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+      maxFrames: input.maxFrames,
     });
+    const frameCountForTokens = Math.max(storyboard.frames.length || 1, input.maxFrames || 1);
+    const minTokensFloor = frameCountForTokens >= 4 ? 6144 : (frameCountForTokens >= 3 ? 4096 : 0);
     return {
       step: 3,
       skip: false,
       skipped: false,
       reason: '',
+      minTokensFloor,
       activeWorldbookSummary: wbRes.worldbookCtx.activeSummary,
       messages: buildMessagesFromPromptSpec(promptSpec),
       promptSpec,
@@ -1436,19 +1761,28 @@ async function parseStageOutput({ step, rawOutput, payload = {}, userDirs }) {
   ensureWorldbookMigration(userDirs, cfg);
   const s = Number(payload.stage ?? step);
   const input = normalizeStageInput(payload, cfg);
+  const packs = findMatchingPacks({
+    cardName: input.cardName,
+    cardSlug: input.cardSlug,
+    userCineframeDir: userDirs.cineframeDir,
+  });
 
   if (s === 1) {
     const wbRes = resolveStageWorldbookContext({ input, cfg, userDirs, storyboard: null });
+    const usePackFallback = wbRes.worldbookCtx.fallbackMode === 'raw_card' && packs.length > 0;
     let archive = wbRes.resolvedArchive;
-    if (rawOutput && String(rawOutput).trim()) {
+    if (usePackFallback) archive = applyPacksToArchive(archive, packs);
+    const hasRawOutput = Boolean(rawOutput && String(rawOutput).trim());
+    if (hasRawOutput) {
       const existing = readCardArchiveSync(userDirs.cineframeDir, input.cardSlug);
       archive = parseStep1Output(rawOutput, existing, {
         cardSlug: input.cardSlug,
         cardName: input.cardName,
       });
-      if (userDirs.cineframeDir) {
-        await saveCardArchive(userDirs.cineframeDir, input.cardSlug, archive);
-      }
+    }
+    archive = (await runHooks('afterRecognize', archive, { cardSlug: input.cardSlug, cfg })) || archive;
+    if (hasRawOutput && userDirs.cineframeDir) {
+      await saveCardArchive(userDirs.cineframeDir, input.cardSlug, archive);
     }
     return {
       step: 1,
@@ -1462,15 +1796,43 @@ async function parseStageOutput({ step, rawOutput, payload = {}, userDirs }) {
   }
 
   if (s === 2) {
-    const storyboard = parseStep2Output(rawOutput, input.targetText || input.messageText, {
+    const wbRes = resolveStageWorldbookContext({ input, cfg, userDirs, storyboard: null });
+    const usePackFallback = wbRes.worldbookCtx.fallbackMode === 'raw_card' && packs.length > 0;
+    let archive = payload.cardArchive || payload.cardProfile || wbRes.resolvedArchive;
+    if (!(payload.cardArchive || payload.cardProfile) && usePackFallback) {
+      archive = applyPacksToArchive(archive, packs);
+    }
+    const baseStoryboard = input.baseStoryboard
+      ? normalizeStoryboardPlan(
+        Array.isArray(input.baseStoryboard)
+          ? input.baseStoryboard
+          : (Array.isArray(input.baseStoryboard.frames) ? input.baseStoryboard : { skipped: false, frames: [input.baseStoryboard] }),
+        input.targetText || input.messageText,
+        { ratingCap: input.ratingCap || cfg.ratingCap || 'X', maxFrames: input.maxFrames },
+      )
+      : null;
+    let rawStoryboard = parseStep2Output(rawOutput, input.targetText || input.messageText, {
       ratingCap: input.ratingCap || cfg.ratingCap || 'X',
-      maxFrames: input.maxFrames || cfg.runtime?.maxImagesPerTurn || 2,
+      maxFrames: input.maxFrames,
+      baseStoryboard,
     });
-    recordRecentShots(input.cardSlug, storyboard, {
-      ownerKey: userDirs?.ownerKey || userDirs?.userRoot || '',
-      chatId: payload.chatId || '',
-      mesId: payload.mesId ?? null,
+    rawStoryboard = (await runHooks('afterPlan', rawStoryboard, { cardSlug: input.cardSlug, cfg })) || rawStoryboard;
+    const storyboard = enforceStoryboardCharacterScope(rawStoryboard, {
+      triggerScope: input.triggerScope,
+      worldbookCtx: wbRes.worldbookCtx,
+      cardArchive: archive,
+      isSlotOverride: input.isSlotOverride,
+      hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+      userPersonaName: input.userPersonaName,
     });
+    const effectivePauseStage = resolveReviewPauseStage(payload, cfg);
+    if (effectivePauseStage !== 'after_step2' && !storyboard.skipped && Array.isArray(storyboard.frames) && storyboard.frames.length > 0) {
+      recordRecentShots(input.cardSlug, storyboard, {
+        ownerKey: userDirs?.ownerKey || userDirs?.userRoot || '',
+        chatId: payload.chatId || '',
+        mesId: payload.mesId ?? null,
+      });
+    }
     return {
       step: 2,
       skipped: Boolean(storyboard.skipped),
@@ -1481,16 +1843,51 @@ async function parseStageOutput({ step, rawOutput, payload = {}, userDirs }) {
 
   if (s === 3) {
     const rawSb = payload.storyboard || {};
-    const storyboard = Array.isArray(rawSb.frames)
+    let storyboard = Array.isArray(rawSb.frames)
       ? rawSb
       : normalizeStoryboardPlan(rawSb, input.targetText, { ratingCap: input.ratingCap, maxFrames: input.maxFrames });
+    const s1Wb = resolveStageWorldbookContext({ input, cfg, userDirs, storyboard: null });
+    const s1UsePack = s1Wb.worldbookCtx.fallbackMode === 'raw_card' && packs.length > 0;
+    let preArchive = payload.cardArchive || payload.cardProfile || s1Wb.resolvedArchive;
+    if (!(payload.cardArchive || payload.cardProfile) && s1UsePack) {
+      preArchive = applyPacksToArchive(preArchive, packs);
+    }
+    storyboard = enforceStoryboardCharacterScope(storyboard, {
+      triggerScope: input.triggerScope,
+      worldbookCtx: s1Wb.worldbookCtx,
+      cardArchive: preArchive,
+      isSlotOverride: input.isSlotOverride,
+      hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+      userPersonaName: input.userPersonaName,
+    });
+    if (!storyboard || storyboard.skipped || !Array.isArray(storyboard.frames) || storyboard.frames.length === 0) {
+      return {
+        step: 3,
+        skipped: true,
+        reason: storyboard?.skip_reason || '缺少有效分镜帧',
+        expandedFrames: [],
+        activeWorldbookSummary: s1Wb.worldbookCtx.activeSummary,
+      };
+    }
     const wbRes = resolveStageWorldbookContext({ input, cfg, userDirs, storyboard });
-    const archive = payload.cardArchive || payload.cardProfile || wbRes.resolvedArchive;
-    const expanded = parseStep3Output(rawOutput, storyboard, archive, {
+    const usePackFallback = wbRes.worldbookCtx.fallbackMode === 'raw_card' && packs.length > 0;
+    let archive = payload.cardArchive || payload.cardProfile || wbRes.resolvedArchive;
+    if (!(payload.cardArchive || payload.cardProfile) && usePackFallback) {
+      archive = applyPacksToArchive(archive, packs);
+    }
+    let expanded = parseStep3Output(rawOutput, storyboard, archive, {
       promptFormat: input.promptFormat || cfg.promptFormat || 'mixed',
       enrichmentLevel: input.enrichmentLevel || cfg.enrichmentLevel || 'cinematic',
+      maxFrames: Math.min(storyboard.frames.length || input.maxFrames, input.maxFrames),
+      maxImagesPerTurn: cfg?.runtime?.maxImagesPerTurn,
+      worldbookCtx: wbRes.worldbookCtx,
+      triggerScope: input.triggerScope,
+      isSlotOverride: input.isSlotOverride,
+      hasExplicitScopeOverride: input.hasExplicitScopeOverride,
+      userPersonaName: input.userPersonaName,
       worldbookGuards: wbRes.worldbookCtx.worldbookGuards,
     });
+    expanded = (await runHooks('afterExpand', expanded, { cardSlug: input.cardSlug, cfg })) || expanded;
     return {
       step: 3,
       skipped: false,
@@ -1514,6 +1911,7 @@ module.exports = {
   getCard,
   saveCard,
   deleteCard,
+  findHistoryRecord,
   queryGallery,
   deleteGalleryImage,
   pruneGallery,

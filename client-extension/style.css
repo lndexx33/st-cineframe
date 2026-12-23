@@ -212,6 +212,51 @@
   border-color: var(--cf-ext-accent-hover);
 }
 
+#cf-ext-panel .cf-ext-header-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+#cf-ext-panel .cf-ext-update-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--cf-ext-accent);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 140ms ease, transform 90ms ease;
+}
+
+#cf-ext-panel .cf-ext-update-badge:hover {
+  background: var(--cf-ext-accent-hover);
+}
+
+#cf-ext-panel .cf-ext-update-badge:focus-visible {
+  outline: 2px solid var(--cf-ext-accent-hover);
+  outline-offset: 2px;
+}
+
+#cf-ext-panel .cf-ext-btn--update {
+  background: rgba(15, 118, 110, 0.14);
+  border-color: var(--cf-ext-accent);
+  color: var(--cf-ext-accent);
+  font-weight: 600;
+}
+
+#cf-ext-panel .cf-ext-btn--update:hover {
+  background: rgba(15, 118, 110, 0.22);
+  border-color: var(--cf-ext-accent-hover);
+}
+
 #cf-ext-panel .cf-ext-toggles {
   display: flex;
   flex-direction: column;

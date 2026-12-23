@@ -92,6 +92,7 @@ function splitTopLevelSegments(rawText) {
 
     if (src[i] === ':' && src[i + 1] === ':') {
       if (!inNumeric) {
+        const hasClosingDd = src.indexOf('::', i + 2) !== -1;
         const trimmedBuf = buf.trim();
         if (trimmedBuf && !/^-?\d+(?:\.\d+)?$/.test(trimmedBuf)) {
           const splitMatch = /^([\s\S]*?)(\s*-?\d+(?:\.\d+)?)$/.exec(buf);
@@ -103,8 +104,12 @@ function splitTopLevelSegments(rawText) {
             buf = '';
           }
         }
-        inNumeric = true;
-        buf += '::';
+        if (hasClosingDd) {
+          inNumeric = true;
+          buf += '::';
+        } else if (trimmedBuf && /^-?\d+(?:\.\d+)?$/.test(trimmedBuf)) {
+          buf += '::';
+        }
         i += 2;
         continue;
       }
@@ -306,6 +311,16 @@ function dedupeCommaTags(rawText = '') {
 
 const SWEAT_POS_RE = /\b(?:sweat|sweaty|sweating|sweatdrop|sweat beads|perspiration)\b/i;
 const BLUSH_POS_RE = /\b(?:blush|blushing|flushed|ear blush|full-face blush|body blush)\b/i;
+const DISEMBODIED_NEGATIVE_CONFLICTS = new Set([
+  'disconnected limbs',
+  'disconnected limb',
+  'disembodied limb',
+  'disembodied limbs',
+  'disembodied hand',
+  'disembodied hands',
+  'floating limbs',
+  'floating limb',
+]);
 
 function filterNegativeConflictsForRating(rawNegative = '', { rating = 'S', positiveText = '' } = {}) {
   const src = String(rawNegative || '').trim();
@@ -313,19 +328,23 @@ function filterNegativeConflictsForRating(rawNegative = '', { rating = 'S', posi
   const r = String(rating || 'S').trim().toUpperCase();
   const pos = String(positiveText || '');
   const isRx = r === 'R' || r === 'X' || /\brating:(?:sensitive|explicit)\b|\b(?:nsfw|explicit)\b/i.test(pos);
-  if (!isRx) return dedupeCommaTags(src);
+  const hasDisembodied = /\bdisembodied\b/i.test(pos.replace(/_/g, ' '));
+  if (!isRx && !hasDisembodied) return dedupeCommaTags(src);
 
-  const hasSweat = SWEAT_POS_RE.test(pos);
-  const hasBlush = BLUSH_POS_RE.test(pos);
+  const hasSweat = isRx && SWEAT_POS_RE.test(pos);
+  const hasBlush = isRx && BLUSH_POS_RE.test(pos);
   const parts = splitTopLevelSegments(src.replace(/[;；|]/g, ','));
   const kept = [];
   for (const part of parts) {
     const clean = String(part || '').trim();
     if (!clean) continue;
     const bare = bareTag(clean);
-    if (bare === 'nsfw' || bare === 'explicit') continue;
-    if (hasSweat && (bare === 'sweat' || bare === 'sweatdrop')) continue;
-    if (hasBlush && (bare === 'blush' || bare === 'shy')) continue;
+    if (isRx) {
+      if (bare === 'nsfw' || bare === 'explicit') continue;
+      if (hasSweat && (bare === 'sweat' || bare === 'sweatdrop')) continue;
+      if (hasBlush && (bare === 'blush' || bare === 'shy')) continue;
+    }
+    if (hasDisembodied && DISEMBODIED_NEGATIVE_CONFLICTS.has(bare)) continue;
     kept.push(clean);
   }
   return dedupeCommaTags(kept.join(', '));
@@ -680,6 +699,9 @@ function resolveCompileSize(f, engineCfg = {}, maxDim = 2048) {
     return [clampSnap64(w, 512, maxDim, 832), clampSnap64(h, 512, maxDim, 1216)];
   }
   const sizeMode = String(f._sizeModeOverride || engineCfg.sizeMode || 'auto').trim().toLowerCase();
+  if (sizeMode === 'landscape') return [1216, 832];
+  if (sizeMode === 'portrait') return [832, 1216];
+  if (sizeMode === 'square') return [1024, 1024];
   if (sizeMode === 'custom') {
     return [
       clampSnap64(pickFiniteNum(f._customWidthOverride, engineCfg.width, 832), 512, maxDim, 832),
@@ -766,22 +788,25 @@ function compileForNai(frame, rawChain, naiOrImageCfg = {}, maybeImageCfg = null
     { rating, positiveText: allPosText },
   );
 
-  const parsedTracks = rawChars.map((ch, idx) => {
+  const nonEmptyChars = rawChars.filter((ch) => String(ch?.prompt || ch?.char_caption || ch?.caption || '').trim().length > 0);
+  const parsedTracks = nonEmptyChars.map((ch, idx) => {
     const posText = String(ch.prompt || ch.char_caption || ch.caption || '').trim();
-    const negText = filterNegativeConflictsForRating(String(ch.uc || ch.negative || '').trim(), {
+    const rawNegText = filterNegativeConflictsForRating(String(ch.uc || ch.negative || '').trim(), {
       rating,
       positiveText: [baseCaption, posText].filter(Boolean).join(', '),
     });
+    const trackPosHairEyeSet = collectPositiveHairEyeSet(posText, [ch]);
+    const negText = stripConflictingHairEyeUc(rawNegText, trackPosHairEyeSet);
     const rawCenterInput = ch.center !== undefined ? ch.center : ch.centers;
-    const { explicit, point } = normalizeTrackCenter(rawCenterInput, idx, rawChars.length || 1);
-    return { idx, posText, negText, explicit, point };
+    const { explicit, point } = normalizeTrackCenter(rawCenterInput, idx, nonEmptyChars.length || 1);
+    return { idx, posText, negText, explicit, point, rawChar: ch };
   });
 
   const allowCoords = naiCfg.useCoords !== false;
   const hasExplicitCoords = parsedTracks.some((t) => t.explicit);
   const xs = parsedTracks.map((t) => t.point.x);
   const spanX = xs.length >= 2 ? (Math.max(...xs) - Math.min(...xs)) : 0;
-  const useCoords = allowCoords && rawChars.length >= 2 && hasExplicitCoords && spanX >= 0.08;
+  const useCoords = allowCoords && parsedTracks.length >= 2 && hasExplicitCoords && spanX >= 0.08;
   const orderedTracks = useCoords
     ? [...parsedTracks].sort((a, b) => (a.point.x - b.point.x) || (a.idx - b.idx))
     : parsedTracks;
@@ -810,7 +835,7 @@ function compileForNai(frame, rawChain, naiOrImageCfg = {}, maybeImageCfg = null
 
   const frameSeed = pickFiniteNum(f.seed);
   const cfgSeed = pickFiniteNum(naiCfg.seed);
-  const seed = (frameSeed != null && frameSeed > 0)
+  const seed = (frameSeed != null && frameSeed >= 0)
     ? Math.floor(frameSeed)
     : ((cfgSeed != null && cfgSeed > 0)
       ? Math.floor(cfgSeed)
@@ -828,7 +853,7 @@ function compileForNai(frame, rawChain, naiOrImageCfg = {}, maybeImageCfg = null
 
   if (isV3Model) {
     finalPositive = joinCommaSegments([baseCaption, ...charCaptions.map((c) => c.char_caption)]);
-    const posHairEyeSet = collectPositiveHairEyeSet(finalPositive, rawChars);
+    const posHairEyeSet = collectPositiveHairEyeSet(finalPositive, nonEmptyChars);
     finalNegative = stripConflictingHairEyeUc(
       filterNegativeConflictsForRating(
         joinCommaSegments([baseNegative, ...negCaptions.map((c) => c.char_caption)]),
@@ -860,6 +885,8 @@ function compileForNai(frame, rawChain, naiOrImageCfg = {}, maybeImageCfg = null
       },
     };
   } else {
+    const allPosHairEyeSet = collectPositiveHairEyeSet(allPosText, nonEmptyChars);
+    finalNegative = stripConflictingHairEyeUc(baseNegative, allPosHairEyeSet);
     rawPayload = {
       input: baseCaption,
       model,
@@ -880,7 +907,7 @@ function compileForNai(frame, rawChain, naiOrImageCfg = {}, maybeImageCfg = null
         ucPresetId: UC_PRESET_IDS[playerUcPreset] || 'none',
         qualityToggle: playerQualityToggle,
         qualityPresetId: playerQualityToggle ? 'default' : 'none',
-        negative_prompt: baseNegative,
+        negative_prompt: finalNegative,
         v4_prompt: {
           caption: {
             base_caption: baseCaption,
@@ -891,7 +918,7 @@ function compileForNai(frame, rawChain, naiOrImageCfg = {}, maybeImageCfg = null
         },
         v4_negative_prompt: {
           caption: {
-            base_caption: baseNegative,
+            base_caption: finalNegative,
             char_captions: negCaptions,
           },
           legacy_uc: false,

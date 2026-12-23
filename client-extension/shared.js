@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) 前端共享常量、API 封装、预设解析器与无障碍原语
  */
 
-export const CLIENT_VERSION = '2.1.4';
+export const CLIENT_VERSION = '2.1.6';
 export const MODULE_NAME = 'st-cineframe';
 export const API_BASE = '/api/plugins/cineframe';
 export const PREF_STORAGE_KEY = 'cf_client_prefs_v1';
@@ -374,12 +374,66 @@ export const LLM_PROVIDER_PRESETS = [
   },
 ];
 
+export const CHARACTER_SCOPE_OPTIONS = [
+  { value: 'all', label: '不限（人物与空境皆可）' },
+  { value: 'characters_only', label: '仅有人物登场时' },
+  { value: 'female_only', label: '仅含女性角色登场时' },
+  { value: 'male_only', label: '仅含男性角色登场时' },
+  { value: 'wb_enabled_solo', label: '仅限世界书已勾选角色（纯净立绘）' },
+  { value: 'wb_enabled_focus', label: '以世界书已勾选角色为主角（允许同框配角）' },
+];
+
+export const GENERAL_CHARACTER_SCOPES = new Set([
+  'all',
+  'characters_only',
+  'female_only',
+  'male_only',
+]);
+
+export const WB_CHARACTER_SCOPES = new Set([
+  'wb_enabled_solo',
+  'wb_enabled_focus',
+]);
+
+export function normalizeCharacterScope(raw, fallback = 'all') {
+  const s = String(raw == null ? '' : raw).trim().toLowerCase();
+  if (s === 'characters_only') return 'characters_only';
+  if (s === 'female_only' || s === 'female_present') return 'female_only';
+  if (s === 'male_only' || s === 'male_present') return 'male_only';
+  if (s === 'wb_enabled_solo') return 'wb_enabled_solo';
+  if (s === 'wb_enabled_focus') return 'wb_enabled_focus';
+  if (s === 'all') return 'all';
+  return fallback;
+}
+
+export function normalizeGeneralCharacterScope(raw, fallback = 'all') {
+  const norm = normalizeCharacterScope(raw, fallback);
+  return GENERAL_CHARACTER_SCOPES.has(norm) ? norm : fallback;
+}
+
+export function normalizeWbCharacterScope(raw, fallback = 'wb_enabled_solo') {
+  const norm = normalizeCharacterScope(raw, fallback);
+  return WB_CHARACTER_SCOPES.has(norm) ? norm : fallback;
+}
+
+export function isWbCharacterScope(raw) {
+  return WB_CHARACTER_SCOPES.has(normalizeCharacterScope(raw, 'all'));
+}
+
+export function normalizeMaxFrames(raw, fallback = 1) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(1, Math.min(4, Math.round(n)));
+}
+
 export const DEFAULT_LOCAL_PREFS = {
   autoIllustrate: false,
   showFloatingDock: true,
   themeMode: 'auto', // 'auto' | 'light' | 'dark'
   insertPosition: 'anchor', // 'anchor' | 'bottom'
-  characterScope: 'all', // 'all' | 'characters_only' | 'female_only' | 'male_only'
+  characterScope: 'all', // 'all' | 'characters_only' | 'female_only' | 'male_only' | 'wb_enabled_solo' | 'wb_enabled_focus'
+  prevGeneralCharacterScope: 'all',
+  prevWbCharacterScope: 'wb_enabled_solo',
   pauseMode: 'none', // 'none' | 'after_step2' | 'after_step3'
   maxFrames: 1,
   contextFloors: 4,
@@ -391,6 +445,7 @@ export const DEFAULT_LOCAL_PREFS = {
   sizeMode: 'auto',
   customWidth: 832,
   customHeight: 1216,
+  dismissedUpdateVersion: '',
 };
 
 export function getCtx() {
@@ -409,15 +464,46 @@ export function getHostMvuObj() {
   return null;
 }
 
-function getHostTavernHelperObj() {
+export function getHostTavernHelperObj() {
   try {
+    if (typeof globalThis !== 'undefined' && globalThis.TavernHelper) return globalThis.TavernHelper;
     if (typeof window === 'undefined') return null;
     if (window.TavernHelper) return window.TavernHelper;
     if (window.parent && window.parent !== window && window.parent.TavernHelper) return window.parent.TavernHelper;
+    if (window.top && window.top !== window && window.top.TavernHelper) return window.top.TavernHelper;
   } catch {
     /* ignore */
   }
   return null;
+}
+
+export const AUTO_ANON_SLOT_PREFIX = 'slot__auto_';
+
+export function isFloorDefaultSlotGroupId(slotOrId) {
+  if (slotOrId && typeof slotOrId === 'object') {
+    if (slotOrId.slotKind === 'named' || slotOrId.isDefaultSlot === false) return false;
+    if (slotOrId.slotKind === 'default' || slotOrId.isDefaultSlot === true) return true;
+    if (slotOrId.legacySource === 'legacy_fd') return true;
+    const rawId = String(slotOrId.slotGroupId || slotOrId.id || '').trim();
+    return isFloorDefaultSlotGroupId(rawId);
+  }
+  const gid = String(slotOrId || '').trim();
+  if (!gid || gid === 'slot_main') return true;
+  if (/^slot__auto_/i.test(gid)) return true;
+  // 兼容旧版自动生成的合成时间戳匿名槽 (slot_<timestamp>_<idx>_<rand>) 与 legacy_fd_ 派生 ID
+  if (/^slot_\d{10,}_\d+_[a-z0-9]+$/i.test(gid)) return true;
+  if (/^legacy_fd_/i.test(gid)) return true;
+  return false;
+}
+
+export function slotMatchesGroupId(slot, targetSlotGroupId) {
+  const actual = String(slot?.slotGroupId || '').trim();
+  const target = String(targetSlotGroupId || '').trim();
+  if (target === '' || target === 'slot_main') {
+    if (actual === '') return true;
+    return isFloorDefaultSlotGroupId(slot && typeof slot === 'object' ? slot : actual);
+  }
+  return actual === target;
 }
 
 export function isHostMvuExtraAnalysisRunning() {
@@ -899,7 +985,10 @@ export function applyAtomicTheme(nextTheme, hosts = []) {
 
 function resolveDefaultApiTimeoutMs(subPath) {
   const pathOnly = String(subPath || '').split('?')[0];
-  if (/^\/(?:jobs\/run|worldbooks\/writer(?:\/|$)|gallery\/prune|comfy\/inspect|worldbooks\/import)(?:\/|$)/.test(pathOnly)) {
+  if (/^\/jobs\/run(?:\/|$)/.test(pathOnly)) {
+    return 900000;
+  }
+  if (/^\/(?:worldbooks\/writer(?:\/|$)|gallery\/prune|comfy\/inspect|worldbooks\/import)(?:\/|$)/.test(pathOnly)) {
     return 260000;
   }
   if (/^\/(?:llm\/test|llm\/models|nai\/test)(?:\/|$)/.test(pathOnly)) {
@@ -911,17 +1000,69 @@ function resolveDefaultApiTimeoutMs(subPath) {
 let runtimeMode = 'unknown'; // 'unknown' | 'server' | 'standalone'
 let runtimeDetectPromise = null;
 let cachedServerBootstrap = null;
+let runtimeVersionMismatch = null; // { clientVersion, serverVersion } | null
 let localBackendModPromise = null;
 let loadedLocalBackendMod = null;
 
+export function parseSemver(raw) {
+  const clean = String(raw || '').trim().replace(/^v/i, '');
+  const m = clean.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split('.') : [],
+    raw: clean,
+  };
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia) ? Number(ia) : null;
+    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (ia !== ib) {
+      return ia > ib ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
 export function getRuntimeMode() {
   return runtimeMode;
+}
+
+export function getRuntimeVersionMismatch() {
+  return runtimeVersionMismatch ? { ...runtimeVersionMismatch } : null;
 }
 
 export function resetRuntimeModeForTests() {
   runtimeMode = 'unknown';
   runtimeDetectPromise = null;
   cachedServerBootstrap = null;
+  runtimeVersionMismatch = null;
   loadedLocalBackendMod?.resetLocalBackendForTests?.();
   loadedLocalBackendMod = null;
   localBackendModPromise = null;
@@ -929,7 +1070,7 @@ export function resetRuntimeModeForTests() {
 
 async function loadLocalBackendModule() {
   if (!localBackendModPromise) {
-    localBackendModPromise = import('./local-backend.js?v=2.1.4').then(async (mod) => {
+    localBackendModPromise = import('./local-backend.js?v=2.1.6').then(async (mod) => {
       loadedLocalBackendMod = mod;
       await mod.initLocalBackend();
       return mod;
@@ -974,9 +1115,21 @@ export async function ensureRuntimeMode() {
           }
         }
         if (parsed && typeof parsed === 'object' && (parsed.ok === true || Boolean(parsed.config))) {
-          cachedServerBootstrap = parsed;
-          runtimeMode = 'server';
-          return runtimeMode;
+          const srvVer = String(parsed.serverVersion || parsed.plugin?.version || '').trim();
+          if (srvVer && parseSemver(srvVer) && parseSemver(CLIENT_VERSION) && compareSemver(CLIENT_VERSION, srvVer) > 0) {
+            runtimeVersionMismatch = {
+              clientVersion: CLIENT_VERSION,
+              serverVersion: srvVer,
+            };
+            console.warn(
+              `[CineFrame] 前端版本 (v${CLIENT_VERSION}) 高于服务端插件版本 (v${srvVer})，已自动切换至直装新核运行，请同步更新服务端插件 plugins/cineframe。`,
+            );
+          } else {
+            runtimeVersionMismatch = null;
+            cachedServerBootstrap = parsed;
+            runtimeMode = 'server';
+            return runtimeMode;
+          }
         }
       }
     } catch {
@@ -1058,6 +1211,32 @@ export async function apiFetch(subPath, opts = {}) {
     combinedSignal = timeoutCtrl.signal;
   }
 
+  const attachErrorJobPayload = (err, src) => {
+    if (!err || !src || typeof src !== 'object') return err;
+    const imgs = Array.isArray(src.images)
+      ? src.images
+      : (Array.isArray(src.details?.images)
+        ? src.details.images
+        : (Array.isArray(src.data?.images) ? src.data.images : null));
+    const jobObj = src.job ?? src.details?.job ?? src.data?.job ?? null;
+    const jId = src.jobId ?? src.details?.jobId ?? src.data?.jobId ?? jobObj?.id ?? '';
+    if (imgs) err.images = imgs;
+    if (jobObj) err.job = jobObj;
+    if (jId) err.jobId = jId;
+    return err;
+  };
+
+  const assignTimeoutContext = (timeoutErr, origErr) => {
+    if (!origErr || typeof origErr !== 'object') return timeoutErr;
+    if (origErr.name !== 'AbortError') {
+      if (origErr.status !== undefined) timeoutErr.status = origErr.status;
+      if (origErr.details !== undefined) timeoutErr.details = origErr.details;
+      attachErrorJobPayload(timeoutErr, origErr);
+      timeoutErr.cause = origErr;
+    }
+    return timeoutErr;
+  };
+
   if (mode === 'standalone') {
     try {
       const backend = await loadLocalBackendModule();
@@ -1071,6 +1250,7 @@ export async function apiFetch(subPath, opts = {}) {
         err.status = data?.status || 400;
         err.code = data?.code || 'API_ERROR';
         err.details = data?.details || null;
+        attachErrorJobPayload(err, data);
         throw err;
       }
       return data;
@@ -1079,10 +1259,11 @@ export async function apiFetch(subPath, opts = {}) {
         const timeoutErr = new Error(`请求超时 (${Math.round(effectiveTimeoutMs / 1000)}s): ${subPath}`);
         timeoutErr.name = 'TimeoutError';
         timeoutErr.code = 'TIMEOUT';
-        throw timeoutErr;
+        throw assignTimeoutContext(timeoutErr, err);
       }
       if (!err.status && err.statusCode) err.status = err.statusCode;
       if (!err.code) err.code = 'API_ERROR';
+      attachErrorJobPayload(err, err);
       throw err;
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -1129,13 +1310,46 @@ export async function apiFetch(subPath, opts = {}) {
     res = await fetch(`${API_BASE}${subPath}`, fetchOpts);
     const ct = res.headers.get('content-type') || '';
     if (ct.includes('application/json')) {
-      data = await res.json().catch(() => null);
+      const rawText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          if (res.ok) {
+            const parseErr = new Error(`服务端响应 JSON 解析失败 (HTTP ${res.status})`);
+            parseErr.status = res.status;
+            parseErr.code = 'ERR_INVALID_JSON';
+            throw parseErr;
+          }
+          data = { ok: false, error: rawText || res.statusText };
+        }
+      } else if (typeof res.json === 'function') {
+        try {
+          data = await res.json();
+        } catch {
+          if (res.ok) {
+            const parseErr = new Error(`服务端响应 JSON 解析失败 (HTTP ${res.status})`);
+            parseErr.status = res.status;
+            parseErr.code = 'ERR_INVALID_JSON';
+            throw parseErr;
+          }
+          data = { ok: false, error: res.statusText || 'JSON 解析失败' };
+        }
+      } else {
+        data = null;
+      }
     } else {
       const text = await res.text().catch(() => '');
       try {
         data = JSON.parse(text);
       } catch {
-        data = { ok: res.ok, error: text || res.statusText };
+        if (res.ok) {
+          const nonJsonErr = new Error(`服务端返回非 JSON 响应（可能为代理或回退页，HTTP ${res.status}）`);
+          nonJsonErr.status = res.status;
+          nonJsonErr.code = 'ERR_NON_JSON_RESPONSE';
+          throw nonJsonErr;
+        }
+        data = { ok: false, error: text || res.statusText };
       }
     }
   } catch (err) {
@@ -1143,7 +1357,7 @@ export async function apiFetch(subPath, opts = {}) {
       const timeoutErr = new Error(`请求超时 (${Math.round(effectiveTimeoutMs / 1000)}s): ${subPath}`);
       timeoutErr.name = 'TimeoutError';
       timeoutErr.code = 'TIMEOUT';
-      throw timeoutErr;
+      throw assignTimeoutContext(timeoutErr, err);
     }
     throw err;
   } finally {
@@ -1156,6 +1370,7 @@ export async function apiFetch(subPath, opts = {}) {
     err.status = res.status;
     err.code = data?.code || 'API_ERROR';
     err.details = data?.details || null;
+    attachErrorJobPayload(err, data);
     throw err;
   }
   return data;
@@ -1168,7 +1383,8 @@ export function resetDialogLightDismiss(dialog) {
     dialog._cfLightDismissTimer = null;
   }
   if (dialog._cfLightDismissRaf) {
-    cancelAnimationFrame(dialog._cfLightDismissRaf);
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(dialog._cfLightDismissRaf);
+    else clearTimeout(dialog._cfLightDismissRaf);
     dialog._cfLightDismissRaf = null;
   }
   if (dialog._cfMenuRestoreTimer) {
@@ -1245,7 +1461,7 @@ export function wireLightDismissFallback(dialog) {
   if (!dialog || dialog.dataset.cfLightDismissWired === '1') return;
   dialog.dataset.cfLightDismissWired = '1';
 
-  const supportsNativeClosedBy = 'closedBy' in HTMLDialogElement.prototype;
+  const supportsNativeClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
 
   const isOutside = (e) => {
     const r = dialog.getBoundingClientRect();

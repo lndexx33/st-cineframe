@@ -82,6 +82,16 @@ function fnv1aHash(str) {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
+const CARD_VERSION_SUFFIX_RE = /(?:[_\-\s]*\(|[_\-\s]+)v?\d+(?:\.\d+)+(?:[-_][a-z0-9]+)?\)?$/i;
+
+function stripCardVersionSuffix(rawName) {
+  const raw = String(rawName == null ? '' : rawName).trim();
+  if (!raw) return '';
+  const withoutExt = raw.replace(/\.(png|json|webp|jpe?g)$/i, '').trim();
+  const stripped = withoutExt.replace(CARD_VERSION_SUFFIX_RE, '').replace(/[_\-\s]+$/g, '').trim();
+  return stripped || withoutExt;
+}
+
 function slugifyCardName(rawName) {
   const raw = String(rawName == null ? '' : rawName).trim();
   if (!raw) return 'default_card';
@@ -455,6 +465,7 @@ async function runStep1Recognize({
 }
 
 module.exports = {
+  stripCardVersionSuffix,
   slugifyCardName,
   prescreenWorldbookEntries,
   computeCardHash,

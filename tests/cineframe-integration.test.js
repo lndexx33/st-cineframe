@@ -17,9 +17,15 @@ const {
   expandChineseVisualSynonyms,
   formatStructuredVaultReference,
 } = require('../server-plugin/core/vault-matcher');
-const { parseStep1Output, saveCardArchive, readCardArchiveSync } = require('../server-plugin/core/step1-card-recognizer');
+const {
+  stripCardVersionSuffix,
+  parseStep1Output,
+  saveCardArchive,
+  readCardArchiveSync,
+} = require('../server-plugin/core/step1-card-recognizer');
 const { parseStep2Output, buildStep2PromptPayload } = require('../server-plugin/core/step2-storyboard');
 const {
+  pickBestOutfitForCharacter,
   buildStep3PromptPayload,
   collectMatchedDnaRecords,
   parseStep3Output,
@@ -27,6 +33,7 @@ const {
 const {
   listChains,
   findChainById,
+  filterNegativeConflictsForRating,
   translateNaiToSdxl,
   compileForNai,
   compileForComfyUi,
@@ -37,6 +44,8 @@ const {
   normalizeConfig,
   mergeIncomingConfig,
   parseExternalArtistChain,
+  resolveEffectiveCharacterScope,
+  enforceStoryboardCharacterScope,
 } = require('../server-plugin/core/schema-guard');
 const {
   BUILTIN_WRITER_KNOWLEDGE_MODULES,
@@ -533,8 +542,10 @@ test('prompts & schema-guard: v8 写书提示词与知识书、v1~v7 旧版自�
   assert.ok(LEGACY_PROMPT_HASHES.writer.includes('3dbd909b3428c05ce89f376964eef15f71b0b2a43aca5dd07be2e8f8521c364c'));
   assert.ok(LEGACY_PROMPT_HASHES.writer.includes('9f7208000cf2cb8fc337c0c007e6d7c8050ca930b8140aaca2d1c34c81121ca4'));
   assert.ok(LEGACY_PROMPT_HASHES.writer.includes('472c6ba678e2dfa1bc85e189594d0cb6384314c989364397b115bab56ea95e3a'));
-  assert.equal(LEGACY_PROMPT_HASHES.step2.length, 5);
+  assert.equal(LEGACY_PROMPT_HASHES.step2.length, 7);
   assert.ok(LEGACY_PROMPT_HASHES.step2.includes('c14dd00f1ea3d5215ce62b44ea7695c43616ca1e49e18ad99ecdd85745dc7919'));
+  assert.ok(LEGACY_PROMPT_HASHES.step2.includes('6134a4106b67dee3b8539d4a12e651252ec41af26ea80173118fbfa4a2094b2b'));
+  assert.ok(LEGACY_PROMPT_HASHES.step2.includes('fe5e0050d304732440af0ef7ba378ef62fbf2eb7b462093c0cb260228c249a58'));
   assert.equal(LEGACY_PROMPT_HASHES.step3.length, 4);
 
   assert.equal(BUILTIN_WRITER_PRESETS.length, 2);
@@ -4411,7 +4422,7 @@ test('NAI V5 全链路枚举、载荷契约、T5 精修与原子主题切换回�
   assert.equal(defCfg.nai.model, 'nai-diffusion-5-full');
 
   const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.4');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.6');
   assert.equal(sharedMod.NAI_MODELS[0].value, 'nai-diffusion-5-full');
   assert.equal(sharedMod.NAI_MODELS[1].value, 'nai-diffusion-5-curated');
 
@@ -5278,10 +5289,16 @@ test('v2.0.7 回归：写世界书视觉转译知识书归一化、按分册组�
   assert.equal(payloadDisabled.systemPrompt, DEFAULT_WORLDBOOK_WRITER_PROMPT);
 
   // 3. v7 默认提示词通过 isLegacyDefaultPrompt 识别升级至 v8 验证
-  const v7Step2Snapshot = DEFAULT_STEP2_PLAN_PROMPT.replace(
-    '\n     - 结合角色 `appearance_cn` 中的身材量感特征，在俯身、倚靠、侧卧、手臂交叠或转身迈步等动作中，自然补全胸臀软组织的重力垂坠、接触挤压形变或衣料紧绷动态。',
-    '',
-  );
+  const v7Step2Snapshot = DEFAULT_STEP2_PLAN_PROMPT
+    .replace('输出 1~4 帧（严格不超过控制参数中的最大帧数上限）', '输出 1~2 帧')
+    .replace(
+      '\n     - 结合角色 `appearance_cn` 中的身材量感特征，在俯身、倚靠、侧卧、手臂交叠或转身迈步等动作中，自然补全胸臀软组织的重力垂坠、接触挤压形变或衣料紧绷动态。',
+      '',
+    )
+    .replace(
+      '（**最高优先级豁免**：当【导演控制参数】存在角色白名单、禁画黑名单或玩家 `hidden` 禁入约束时，严格优先服从限制，不为受限角色建 `featured` 槽或单独拆帧）',
+      '',
+    );
   assert.equal(isLegacyDefaultPrompt('step2', v7Step2Snapshot), true, 'v7 step2 原文必须被识别为旧版默认提示词');
   const migratedV7Cfg = normalizeConfig({ prompts: { step2: v7Step2Snapshot } });
   assert.equal(migratedV7Cfg.prompts.step2, '', 'v7 step2 默认提示词应自动清空升级至 v8');
@@ -5632,7 +5649,7 @@ test('v2.0.9 回归：思考等级配置归一化、三层优先级解析、全�
   assert.equal(resolveEffectiveReasoningEffort(mergedCfg, 'step2', profAuto), 'auto', '均未指定时保底 auto');
 
   // 前端 shared.js 同步一致
-  assert.equal(sharedMod.CLIENT_VERSION, '2.1.4');
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.6');
   assert.equal(sharedMod.normalizeReasoningEffort('MEDIUM'), 'medium');
   assert.equal(sharedMod.formatReasoningEffortBadge('high'), '思考: 高');
   assert.equal(sharedMod.formatReasoningEffortBadge('auto'), '');
@@ -6144,6 +6161,7 @@ function createMiniDomHarness() {
     }
     setAttribute(k, v) { this._attrs.set(String(k), String(v)); }
     getAttribute(k) { return this._attrs.has(String(k)) ? this._attrs.get(String(k)) : null; }
+    hasAttribute(k) { return this._attrs.has(String(k)); }
     removeAttribute(k) { this._attrs.delete(String(k)); }
     addEventListener(type, fn) {
       const arr = this._listeners.get(type) || [];
@@ -6299,6 +6317,9 @@ test('v2.0.10 回归：Bug A 尾部前端状态栏防吃掉、锚点排除与幂
   const chatEl = doc.createElement('div');
   chatEl.id = 'chat';
   doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
   const extPanelContainer = doc.createElement('div');
   extPanelContainer.id = 'extensions_settings2';
   doc.body.appendChild(extPanelContainer);
@@ -6757,6 +6778,9 @@ test('v2.0.11 回归：body.xiaobaix-active 祖先边界隔离、正文美化容
   const chatEl = doc.createElement('div');
   chatEl.id = 'chat';
   doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
   const extPanelContainer = doc.createElement('div');
   extPanelContainer.id = 'extensions_settings2';
   doc.body.appendChild(extPanelContainer);
@@ -6897,9 +6921,9 @@ test('v2.1.2 免后端纯前端直装模式 (Standalone Mode) 端到端全链路
   const rootManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../manifest.json'), 'utf8'));
   const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
   const srvPkg = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../server-plugin/package.json'), 'utf8'));
-  assert.equal(rootManifest.version, '2.1.4');
-  assert.equal(extManifest.version, '2.1.4');
-  assert.equal(srvPkg.version, '2.1.4');
+  assert.equal(rootManifest.version, '2.1.6');
+  assert.equal(extManifest.version, '2.1.6');
+  assert.equal(srvPkg.version, '2.1.6');
   assert.equal(rootManifest.loading_order, 150);
   assert.equal(extManifest.loading_order, 150);
   assert.equal(rootManifest.js, 'index.js');
@@ -7588,6 +7612,9 @@ test('v2.1.2 回归：悬浮球全步进进度胶囊自动显隐、总控在线�
   const chatEl = doc.createElement('div');
   chatEl.id = 'chat';
   doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
   const extPanelContainer = doc.createElement('div');
   extPanelContainer.id = 'extensions_settings2';
   doc.body.appendChild(extPanelContainer);
@@ -7901,8 +7928,8 @@ test('v2.1.3 回归：loading_order 150、礼让 MVU 先结算（异步起跑观
   const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
   assert.equal(rootManifest.loading_order, 150);
   assert.equal(extManifest.loading_order, 150);
-  assert.equal(rootManifest.version, '2.1.4');
-  assert.equal(extManifest.version, '2.1.4');
+  assert.equal(rootManifest.version, '2.1.6');
+  assert.equal(extManifest.version, '2.1.6');
 
   const { doc } = createMiniDomHarness();
   const prevDoc = globalThis.document;
@@ -7987,6 +8014,9 @@ test('v2.1.3 回归：loading_order 150、礼让 MVU 先结算（异步起跑观
   const chatEl = doc.createElement('div');
   chatEl.id = 'chat';
   doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
   const extPanelContainer = doc.createElement('div');
   extPanelContainer.id = 'extensions_settings2';
   doc.body.appendChild(extPanelContainer);
@@ -8330,5 +8360,6106 @@ test('v2.1.4 回归：local-backend 已知无 CORS 外部 LLM 域名记忆缓存
   assert.equal(directExternalCalls, 2, '缓存自愈清除后，下次请求应重新尝试浏览器直连');
   assert.equal(stProxyCalls, 4, '直连恢复可用后不应再走 ST 代理');
 });
+
+test('v2.1.5 集成：data-cf-slot-portal 定点内嵌挂载、防抽离回退、同楼多槽并存与 window.CineFrame.drawSlot 公开接口', async (t) => {
+  const stylesMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/styles.js')).href);
+  assert.match(stylesMod.CARD_SHADOW_CSS, /:host\(\[data-cf-variant="embedded"\]\)/);
+  assert.match(stylesMod.CARD_SHADOW_CSS, /border-radius:\s*inherit/);
+
+  const floorMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/floor-card-ui.js')).href);
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevElProto = globalThis.Element;
+  const prevFetch = globalThis.fetch;
+  const prevRAF = globalThis.requestAnimationFrame;
+
+  // 验证防误插选择器已覆盖论坛与弹幕标识
+  const forumEl = doc.createElement('div');
+  forumEl.setAttribute('data-zb-forum', '1');
+  const dmBoardEl = doc.createElement('div');
+  dmBoardEl.setAttribute('data-zb-dm-board', '1');
+  const dmBandEl = doc.createElement('div');
+  dmBandEl.setAttribute('data-zb-dm-band', '1');
+  const portalSampleEl = doc.createElement('div');
+  portalSampleEl.setAttribute('data-cf-slot-portal', 'zb_forum_cover');
+  assert.equal(forumEl.matches(floorMod.ANCHOR_EXCLUDE_SELECTOR), true);
+  assert.equal(dmBoardEl.matches(floorMod.ANCHOR_EXCLUDE_SELECTOR), true);
+  assert.equal(dmBandEl.matches(floorMod.ANCHOR_EXCLUDE_SELECTOR), true);
+  assert.equal(portalSampleEl.matches(floorMod.ANCHOR_EXCLUDE_SELECTOR), true);
+
+  const eventHandlers = new Map();
+  const eventSource = {
+    on(evt, fn) {
+      const arr = eventHandlers.get(evt) || [];
+      arr.push(fn);
+      eventHandlers.set(evt, arr);
+    },
+    removeListener(evt, fn) {
+      const arr = eventHandlers.get(evt) || [];
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    emit(evt, ...args) {
+      for (const fn of [...(eventHandlers.get(evt) || [])]) fn(...args);
+    },
+  };
+
+  const curChatId = 'chat_v215_portal_multislot';
+  const chatMessages = [
+    { is_user: true, mes: '打开星海论坛看看置顶帖。', swipe_id: 0 },
+    {
+      is_user: false,
+      is_system: false,
+      mes: '她们靠在露台栏杆旁小声交谈。',
+      swipe_id: 0,
+      swipes: ['她们靠在露台栏杆旁小声交谈。', '另一条分支：客厅沙发上的对谈。'],
+    },
+  ];
+
+  const extensionSettings = {
+    'st-cineframe': {
+      autoIllustrate: false,
+      showFloatingDock: false,
+      insertPosition: 'anchor',
+      engineOverride: 'comfyui',
+      pauseMode: 'none',
+    },
+    disabledExtensions: [],
+  };
+
+  const stObj = {
+    getContext: () => ({
+      chat: chatMessages,
+      chatId: curChatId,
+      name1: '玩家',
+      name2: '双姝',
+      characters: [{ name: '双姝', description: '双女主设定' }],
+      characterId: 0,
+      getCurrentChatId: () => curChatId,
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'v215-csrf' }),
+      saveChat: async () => {},
+      extensionSettings,
+      eventSource,
+      eventTypes: {
+        MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+        CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+        USER_MESSAGE_RENDERED: 'USER_MESSAGE_RENDERED',
+        MESSAGE_UPDATED: 'MESSAGE_UPDATED',
+        MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+        MESSAGE_DELETED: 'MESSAGE_DELETED',
+        CHAT_CHANGED: 'CHAT_CHANGED',
+      },
+    }),
+  };
+
+  const chatEl = doc.createElement('div');
+  chatEl.id = 'chat';
+  doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
+  const extPanelContainer = doc.createElement('div');
+  extPanelContainer.id = 'extensions_settings2';
+  doc.body.appendChild(extPanelContainer);
+
+  const mesEl1 = doc.createElement('div');
+  mesEl1.className = 'mes';
+  mesEl1.setAttribute('mesid', '1');
+  const mesBtns1 = doc.createElement('div');
+  mesBtns1.className = 'mes_buttons';
+  mesEl1.appendChild(mesBtns1);
+  const mesTextEl1 = doc.createElement('div');
+  mesTextEl1.className = 'mes_text';
+  const pStory1 = doc.createElement('p');
+  pStory1.textContent = '她们靠在露台栏杆旁小声交谈。';
+  mesTextEl1.appendChild(pStory1);
+  const zbForum = doc.createElement('div');
+  zbForum.setAttribute('data-zb-forum', '1');
+  const zbPortal = doc.createElement('div');
+  zbPortal.setAttribute('data-cf-slot-portal', 'zb_forum_cover');
+  zbForum.appendChild(zbPortal);
+  mesTextEl1.appendChild(zbForum);
+  mesEl1.appendChild(mesTextEl1);
+  chatEl.appendChild(mesEl1);
+
+  const jobRunPayloads = [];
+  const deferredResponses = [];
+  const mockFetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    if (urlStr === '/api/plugins/cineframe/bootstrap') {
+      return new Response(JSON.stringify({
+        ok: true,
+        config: {
+          activeEngine: 'comfyui',
+          nai: { sizeMode: 'auto', width: 832, height: 1216 },
+          comfyui: { baseUrl: 'http://127.0.0.1:8188', sizeMode: 'auto', width: 832, height: 1216 },
+          llm: { slots: { writer: 'mock', step1: 'mock', step2: 'mock', step3: 'mock' } },
+        },
+        chains: [{ id: '2.5d串', name: '2.5d串' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/jobs/run') {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      jobRunPayloads.push(body);
+      const seq = jobRunPayloads.length;
+      const slotId = body.slotGroupId || '';
+      return new Promise((resolve) => {
+        deferredResponses.push({
+          slotGroupId: slotId,
+          finish: () => resolve(new Response(JSON.stringify({
+            ok: true,
+            completed: true,
+            jobId: `srv_v215_${seq}`,
+            storyboard: {
+              frames: [{
+                frame_id: 'f1',
+                title: slotId === 'zb_forum_cover' ? '论坛封面' : '主线剧情',
+                anchor_quote: slotId === 'zb_forum_cover' ? '' : '她们靠在露台栏杆旁小声交谈。',
+              }],
+            },
+            expandedFrames: [{
+              frame_id: 'f1',
+              base_caption: slotId === 'zb_forum_cover' ? '2girls, forum cover' : '2girls, balcony, night',
+              char_captions: [],
+              negative_prompt: 'lowres',
+            }],
+            images: [{
+              id: `cf_v215_${slotId || 'main'}_${seq}`,
+              imageId: `cf_v215_${slotId || 'main'}_${seq}`,
+              cardSlug: 'shuangzhu_card',
+              imageUrl: `/user/images/cineframe/shuangzhu_card/cf_v215_${slotId || 'main'}_${seq}.png`,
+              engine: 'comfyui',
+              seed: 215000 + seq,
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } })),
+        });
+      });
+    }
+    if (urlStr.includes('/ack')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const parentWinMock = { SillyTavern: stObj };
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.fetch = mockFetch;
+  globalThis.SillyTavern = stObj;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 1);
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: true }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: stObj,
+    parent: parentWinMock,
+    top: parentWinMock,
+  };
+
+  const bridgeCode = await fsp.readFile(path.resolve(__dirname, '../universal-script/cf-universal-bridge.js'), 'utf8');
+  new Function(bridgeCode)();
+  // 注册一个测试 Adapter，验证 drawSlot 时照常触发 Adapter.enrichContext 拿到 mvuStateSummary
+  parentWinMock.CineFrame.registerCardAdapter({
+    id: 'v215_test_adapter',
+    match: () => true,
+    enrichContext: (bundle) => ({
+      ...bundle,
+      mvuStateSummary: '角色A身穿礼服、角色B身穿风衣',
+    }),
+  });
+  globalThis.window.CineFrame = parentWinMock.CineFrame;
+
+  t.after(async () => {
+    for (const d of deferredResponses) {
+      try { d.finish(); } catch { /* ignore */ }
+    }
+    for (const jid of Array.from(idxMod.state.activeJobs.keys())) {
+      await idxMod.cancelJobById(jid);
+    }
+    idxMod.teardownFloatingDock();
+    idxMod.state.activeJobs.clear();
+    idxMod.state.inlineErrors.clear();
+    idxMod.state.autoDrawnKeys.clear();
+    idxMod.state.eventsWired = false;
+    idxMod.state.initialized = false;
+    await new Promise((r) => setTimeout(r, 30));
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.Element = prevElProto;
+    globalThis.fetch = prevFetch;
+    globalThis.requestAnimationFrame = prevRAF;
+  });
+
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  sharedMod.resetRuntimeModeForTests();
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  idxMod.resetRuntimeModeForTests();
+
+  idxMod.state.activeJobs.clear();
+  idxMod.state.inlineErrors.clear();
+  idxMod.state.autoDrawnKeys.clear();
+  idxMod.state.eventsWired = false;
+  idxMod.state.initialized = false;
+  await idxMod.bootstrap();
+
+  // 1. 公开 API 必须挂载到 window.CineFrame 与 topWin.CineFrame
+  assert.equal(typeof globalThis.window.CineFrame?.drawSlot, 'function');
+  assert.equal(typeof globalThis.window.CineFrame?.hasSlotImage, 'function');
+  assert.equal(typeof globalThis.window.CineFrame?.isSlotRunning, 'function');
+  assert.equal(typeof parentWinMock.CineFrame?.drawSlot, 'function');
+
+  assert.equal(globalThis.window.CineFrame.hasSlotImage(1, 0, ''), false);
+  assert.equal(globalThis.window.CineFrame.hasSlotImage(1, 0, 'zb_forum_cover'), false);
+
+  // 2. 同楼并发：先触发默认主线槽 ''，运行期间再触发 'zb_forum_cover' 槽（不互锁）
+  const mainDrawPromise = globalThis.window.CineFrame.drawSlot({ mesId: 1, swipeId: 0, slotGroupId: '' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(globalThis.window.CineFrame.isSlotRunning(1, 0, ''), true);
+  assert.equal(globalThis.window.CineFrame.isSlotRunning(1, 0, 'zb_forum_cover'), false, '主线槽运行中不应阻塞具名封面槽');
+
+  const coverDrawPromise = globalThis.window.CineFrame.drawSlot({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'zb_forum_cover',
+    targetTextOverride: '星海论坛置顶帖封面：双姝夜间海边合影',
+    sizeModeOverride: 'custom',
+    widthOverride: 1216,
+    heightOverride: 832,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(globalThis.window.CineFrame.isSlotRunning(1, 0, 'zb_forum_cover'), true);
+  assert.equal(jobRunPayloads.length, 2, '同一楼默认槽与封面槽必须能独立并行进入管线');
+
+  // 再次对运行中的 'zb_forum_cover' 触发必须返回 duplicate: true
+  const dupRes = await globalThis.window.CineFrame.drawSlot({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'zb_forum_cover',
+  });
+  assert.deepEqual(dupRes, { ok: false, duplicate: true });
+
+  // 核验封面槽请求参数覆写 & Adapter 保留 & 全局配置零污染
+  const coverPayload = jobRunPayloads.find((p) => p.slotGroupId === 'zb_forum_cover');
+  assert.ok(coverPayload);
+  assert.equal(coverPayload.targetText, '星海论坛置顶帖封面：双姝夜间海边合影');
+  assert.equal(coverPayload.mvuStateSummary, '角色A身穿礼服、角色B身穿风衣', 'Adapter.enrichContext 必须照常触发');
+  assert.equal(coverPayload.sizeMode, 'custom');
+  assert.equal(coverPayload.width, 1216);
+  assert.equal(coverPayload.height, 832);
+  assert.equal(idxMod.state.serverConfig.nai.sizeMode, 'auto', '局部覆盖尺寸不得修改用户全局 serverConfig');
+
+  // 释放两路生图响应并等待落盘 + DOM reconcile
+  for (const d of deferredResponses) d.finish();
+  const [mainRes, coverRes] = await Promise.all([mainDrawPromise, coverDrawPromise]);
+  assert.equal(mainRes.ok, true);
+  assert.equal(coverRes.ok, true);
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 3. 验证 hasSlotImage 与多槽位共存
+  assert.equal(globalThis.window.CineFrame.hasSlotImage(1, 0, ''), true);
+  assert.equal(globalThis.window.CineFrame.hasSlotImage(1, 0, 'zb_forum_cover'), true);
+  assert.equal(chatMessages[1].extra.cineframe.swipes['0'].slots.length, 2, '同楼必须同时保留主线槽与封面槽');
+
+  // 4. 验证 isAuto 缓存命中
+  const cachedRes = await globalThis.window.CineFrame.drawSlot({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'zb_forum_cover',
+    isAuto: true,
+  });
+  assert.deepEqual(cachedRes, { ok: true, cached: true });
+  assert.equal(jobRunPayloads.length, 2, 'isAuto 命中缓存后不得再发起请求');
+
+  // 5. 验证 Portal 定点挂载、data-cf-portal-filled="1" 及防抽离
+  const portalHost = zbPortal.querySelector('.cf-illust-host[data-cf-kind="slot"]');
+  assert.ok(portalHost, 'zb_forum_cover 槽必须精准挂入 [data-cf-slot-portal="zb_forum_cover"] 内部');
+  assert.equal(portalHost.dataset.cfSlotId, 'zb_forum_cover');
+  assert.equal(portalHost.dataset.cfMountMode, 'portal');
+  assert.equal(portalHost.dataset.cfVariant, 'embedded');
+  assert.equal(zbPortal.getAttribute('data-cf-portal-filled'), '1');
+
+  // 主线槽必须在论坛外侧，绝不掉进论坛或被论坛吞掉
+  const allMesHosts = mesTextEl1.querySelectorAll('.cf-illust-host[data-cf-kind="slot"]');
+  assert.equal(allMesHosts.length, 2);
+  const mainHost = allMesHosts.find((h) => h.dataset.cfSlotId !== 'zb_forum_cover');
+  assert.ok(mainHost);
+  assert.equal(zbForum.contains(mainHost), false, '主线正文插图不得误插进论坛内部');
+
+  // 多次 reconcile 后，portalHost 仍稳留在 zbPortal 内（防抽离）
+  idxMod.scheduleReconcile();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(portalHost.parentElement, zbPortal, 'ensureHostClearOfTrailingFrontend 不得将 portal 内画框抽离');
+  assert.equal(zbPortal.getAttribute('data-cf-portal-filled'), '1');
+
+  // 6. 验证切换 Swipe 到尚无图的 Swipe 1 时，清理 host 并自动移除 data-cf-portal-filled
+  chatMessages[1].swipe_id = 1;
+  eventSource.emit('MESSAGE_SWIPED', 1);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(zbPortal.querySelector('.cf-illust-host[data-cf-kind="slot"]'), null);
+  assert.equal(zbPortal.getAttribute('data-cf-portal-filled'), null, '无图 Swipe 时必须移除 data-cf-portal-filled 以回退拟态占位层');
+
+  // 切回 Swipe 0 后恢复挂载
+  chatMessages[1].swipe_id = 0;
+  eventSource.emit('MESSAGE_SWIPED', 1);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(zbPortal.querySelector('.cf-illust-host[data-cf-kind="slot"]'));
+  assert.equal(zbPortal.getAttribute('data-cf-portal-filled'), '1');
+
+  // 7. 验证 compileForNai 支持 landscape 关键词编译为 1216x832
+  const { compileForNai } = await import(pathToFileURL(path.resolve(__dirname, '../server-plugin/core/dialect-compiler.js')).href);
+  const compiledLandscape = compileForNai(
+    { frame_id: 'f_land', rating: 'S', base_caption: '2girls, sea', _sizeModeOverride: 'landscape' },
+    null,
+    { sizeMode: 'auto', width: 832, height: 1216 },
+  );
+  assert.equal(compiledLandscape.width, 1216);
+  assert.equal(compiledLandscape.height, 832);
+});
+
+test('v2.1.5 Phase 1 回归：认卡去版本后缀 / 伴随媒介清洗与槽位隔离 / 重跑持久化与Portal清理 / Polisher群像与非人隔离 / Step3外部换装豁免', async (t) => {
+  // 1. 认卡与世界书绑定支持剥离版本号后缀兜底匹配
+  assert.equal(stripCardVersionSuffix('星海双姝录_v2.2.0.png'), '星海双姝录');
+  assert.equal(stripCardVersionSuffix('星海双姝录 (v2.2.0)'), '星海双姝录');
+  assert.equal(stripCardVersionSuffix('星海双姝录-2.2.0-beta'), '星海双姝录');
+  assert.equal(stripCardVersionSuffix('绿皮车37小时'), '绿皮车37小时');
+
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-p1-wb-'));
+  t.after(async () => {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  });
+  const wbDir = path.join(tmpRoot, 'worldbooks');
+  await fsp.mkdir(wbDir, { recursive: true });
+  const userDirs = { cineframeDir: tmpRoot };
+
+  await fsp.writeFile(
+    path.join(wbDir, 'wb_star_base.json'),
+    JSON.stringify({
+      id: 'wb_star_base',
+      name: '星海双姝录 · 绘图世界书',
+      boundCards: ['星海双姝录'],
+      cardAliases: [],
+      entries: [],
+    }),
+    'utf8',
+  );
+  await fsp.writeFile(
+    path.join(wbDir, 'wb_star_alias.json'),
+    JSON.stringify({
+      id: 'wb_star_alias',
+      name: '别名测试书',
+      boundCards: [],
+      cardAliases: ['月海交响'],
+      entries: [],
+    }),
+    'utf8',
+  );
+  await fsp.writeFile(
+    path.join(wbDir, 'wb_star_exact.json'),
+    JSON.stringify({
+      id: 'wb_star_exact',
+      name: '星海双姝录_v2.2.0 专属书',
+      boundCards: [],
+      cardAliases: [],
+      entries: [],
+    }),
+    'utf8',
+  );
+
+  // 1a. 精确未命中时通过剥离版本后缀命中 boundCards: ["星海双姝录"]
+  const resBoundVer = resolveWorldbooksForCard({
+    cardSlug: '星海双姝录_v2.2.0',
+    cardName: '星海双姝录_v2.2.0',
+    cfg: {},
+    userDirs,
+  });
+  assert.equal(resBoundVer.primaryBook?.id, 'wb_star_base');
+  assert.equal(resBoundVer.matchReason, 'bound_card');
+
+  const resBoundBaseName = resolveWorldbooksForCard({
+    cardSlug: '星海双姝录_v2.2.0',
+    cardName: '星海双姝录',
+    cfg: {},
+    userDirs,
+  });
+  assert.equal(resBoundBaseName.primaryBook?.id, 'wb_star_base');
+  assert.equal(resBoundBaseName.matchReason, 'bound_card');
+
+  // 1a-2. cardAliases 剥离版本后缀命中 alias_match
+  const resAliasVer = resolveWorldbooksForCard({
+    cardSlug: '月海交响_v3.0.1',
+    cardName: '月海交响_v3.0.1',
+    cfg: {},
+    userDirs,
+  });
+  assert.equal(resAliasVer.primaryBook?.id, 'wb_star_alias');
+  assert.equal(resAliasVer.matchReason, 'alias_match');
+
+  // 1b. 精确映射第一优先级高于去版本兜底
+  const resExactMap = resolveWorldbooksForCard({
+    cardSlug: '星海双姝录_v2.2.0',
+    cardName: '星海双姝录_v2.2.0',
+    cfg: { cardWorldbookMap: { '星海双姝录_v2.2.0': 'wb_star_exact', '星海双姝录': 'wb_star_base' } },
+    userDirs,
+  });
+  assert.equal(resExactMap.primaryBook?.id, 'wb_star_exact');
+  assert.equal(resExactMap.matchReason, 'explicit_bind');
+
+  // 1c. 显式解绑 __none__ 不被去版本兜底覆盖
+  const resUnbound = resolveWorldbooksForCard({
+    cardSlug: '星海双姝录_v2.2.0',
+    cardName: '星海双姝录',
+    cfg: { cardWorldbookMap: { '星海双姝录_v2.2.0': '__none__' } },
+    userDirs,
+  });
+  assert.equal(resUnbound.primaryBook, null);
+  assert.equal(resUnbound.matchReason, 'unbound_explicit');
+
+  // 1d. 基名映射兜底命中 explicit_bind
+  const resBaseMap = resolveWorldbooksForCard({
+    cardSlug: '星海双姝录_v2.2.0',
+    cardName: '星海双姝录_v2.2.0',
+    cfg: { cardWorldbookMap: { '星海双姝录': 'wb_star_exact' } },
+    userDirs,
+  });
+  assert.equal(resBaseMap.primaryBook?.id, 'wb_star_exact');
+  assert.equal(resBaseMap.matchReason, 'explicit_bind');
+
+  // 2 & 3. stripNoiseText / collectTurnContext / executePipeline 隔离 / 重跑持久化 / Portal 清理
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevElProto = globalThis.Element;
+  const prevFetch = globalThis.fetch;
+  const prevRAF = globalThis.requestAnimationFrame;
+
+  const { doc } = createMiniDomHarness();
+  const origCreateElement = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'innerHTML');
+    Object.defineProperty(el, 'innerHTML', {
+      configurable: true,
+      get() {
+        return desc.get.call(this);
+      },
+      set(v) {
+        desc.set.call(this, v);
+        const html = String(v ?? '');
+        if (html.includes('cf-card-mount') || html.includes('data-cf-act="reroll-seed"') || html.includes('data-cf-act="submit-patch"')) {
+          this.children = [];
+        }
+        if (html.includes('cf-card-mount')) {
+          const mount = doc.createElement('div');
+          mount.className = 'cf-card-mount';
+          this.appendChild(mount);
+        }
+        if (html.includes('data-cf-act="reroll-seed"')) {
+          const rerollBtn = doc.createElement('button');
+          rerollBtn.setAttribute('data-cf-act', 'reroll-seed');
+          this.appendChild(rerollBtn);
+          const togglePatchBtn = doc.createElement('button');
+          togglePatchBtn.setAttribute('data-cf-act', 'toggle-patch');
+          this.appendChild(togglePatchBtn);
+        }
+        if (html.includes('data-cf-act="submit-patch"')) {
+          const patchInp = doc.createElement('input');
+          patchInp.setAttribute('data-cf-patch-input', '');
+          patchInp.value = '';
+          this.appendChild(patchInp);
+          const submitPatchBtn = doc.createElement('button');
+          submitPatchBtn.setAttribute('data-cf-act', 'submit-patch');
+          this.appendChild(submitPatchBtn);
+        }
+      },
+    });
+    el.click = function clickMock() {
+      const list = this._listeners?.get('click') || [];
+      for (const fn of [...list]) {
+        fn({ type: 'click', target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} });
+      }
+    };
+    el.focus = function focusMock() {};
+    return el;
+  };
+  const eventHandlers = new Map();
+  const eventSource = {
+    on(evt, fn) {
+      if (!eventHandlers.has(evt)) eventHandlers.set(evt, []);
+      eventHandlers.get(evt).push(fn);
+    },
+    emit(evt, ...args) {
+      for (const fn of [...(eventHandlers.get(evt) || [])]) fn(...args);
+    },
+  };
+
+  const curChatId = 'chat_v215_p1_isolation';
+  const chatMessages = [
+    { is_user: false, mes: '前情提要：她们在雨夜老宅客厅喝热茶。', swipe_id: 0 },
+    {
+      is_user: false,
+      is_system: false,
+      mes: '她们在舞台后台整理琴谱。\n```论坛\n【置顶帖】网友热烈讨论\n```\n<div data-zb-forum="1">论坛HTML噪音</div>',
+      swipe_id: 0,
+      extra: {
+        cineframe: {
+          swipes: {
+            0: {
+              slots: [
+                {
+                  slotGroupId: '',
+                  activeVersionId: 'v_prev',
+                  versions: [{
+                    id: 'v_prev',
+                    imageUrl: '/user/images/prev_main.png',
+                    storyboard: { frames: [{ frame_id: 'f0', title: '前情客厅喝茶', shot_size: 'medium shot' }] },
+                  }],
+                },
+              ],
+            },
+          },
+        },
+      },
+    },
+  ];
+
+  const extensionSettings = {
+    'st-cineframe': {
+      autoIllustrate: false,
+      showFloatingDock: false,
+      insertPosition: 'anchor',
+      engineOverride: 'comfyui',
+      pauseMode: 'none',
+    },
+    disabledExtensions: [],
+  };
+
+  const stObj = {
+    getContext: () => ({
+      chat: chatMessages,
+      chatId: curChatId,
+      name1: '玩家',
+      name2: '双姝',
+      characters: [{ name: '双姝', description: '双女主设定' }],
+      characterId: 0,
+      getCurrentChatId: () => curChatId,
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'p1-csrf' }),
+      saveChat: async () => {},
+      extensionSettings,
+      eventSource,
+      eventTypes: {
+        MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+        CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+        USER_MESSAGE_RENDERED: 'USER_MESSAGE_RENDERED',
+        MESSAGE_UPDATED: 'MESSAGE_UPDATED',
+        MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+        MESSAGE_DELETED: 'MESSAGE_DELETED',
+        CHAT_CHANGED: 'CHAT_CHANGED',
+      },
+    }),
+  };
+
+  const chatEl = doc.createElement('div');
+  chatEl.id = 'chat';
+  doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
+  const extPanelContainer = doc.createElement('div');
+  extPanelContainer.id = 'extensions_settings2';
+  doc.body.appendChild(extPanelContainer);
+
+  const mesEl1 = doc.createElement('div');
+  mesEl1.className = 'mes';
+  mesEl1.setAttribute('mesid', '1');
+  const mesBtns1 = doc.createElement('div');
+  mesBtns1.className = 'mes_buttons';
+  mesEl1.appendChild(mesBtns1);
+  const mesTextEl1 = doc.createElement('div');
+  mesTextEl1.className = 'mes_text';
+  const pStory1 = doc.createElement('p');
+  pStory1.textContent = '她们在舞台后台整理琴谱。';
+  mesTextEl1.appendChild(pStory1);
+  const zbForum = doc.createElement('div');
+  zbForum.setAttribute('data-zb-forum', '1');
+  const zbPortal = doc.createElement('div');
+  zbPortal.setAttribute('data-cf-slot-portal', 'zb_forum_cover');
+  const fallbackImg = doc.createElement('img');
+  fallbackImg.setAttribute('src', 'fallback_temp.png');
+  zbPortal.appendChild(fallbackImg);
+  zbForum.appendChild(zbPortal);
+  mesTextEl1.appendChild(zbForum);
+  mesEl1.appendChild(mesTextEl1);
+  chatEl.appendChild(mesEl1);
+
+  const jobRunPayloads = [];
+  let seqCounter = 0;
+  const mockFetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    if (urlStr === '/api/plugins/cineframe/bootstrap') {
+      return new Response(JSON.stringify({
+        ok: true,
+        config: {
+          activeEngine: 'comfyui',
+          nai: { sizeMode: 'auto', width: 832, height: 1216 },
+          comfyui: { baseUrl: 'http://127.0.0.1:8188', sizeMode: 'auto', width: 832, height: 1216 },
+          llm: { slots: { writer: 'mock', step1: 'mock', step2: 'mock', step3: 'mock' } },
+        },
+        chains: [{ id: '2.5d串', name: '2.5d串' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/jobs/run') {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      jobRunPayloads.push(body);
+      seqCounter += 1;
+      return new Response(JSON.stringify({
+        ok: true,
+        completed: true,
+        jobId: `srv_p1_${seqCounter}`,
+        storyboard: { frames: [{ frame_id: 'f1', title: '论坛封面', anchor_quote: '' }] },
+        expandedFrames: [{ frame_id: 'f1', base_caption: '2girls, forum cover', char_captions: [], negative_prompt: 'lowres' }],
+        images: [{
+          id: `cf_p1_${seqCounter}`,
+          imageId: `cf_p1_${seqCounter}`,
+          cardSlug: 'star_card',
+          imageUrl: `/user/images/cineframe/star_card/cf_p1_${seqCounter}.png`,
+          engine: 'comfyui',
+          seed: 315000 + seqCounter,
+        }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const parentWinMock = { SillyTavern: stObj };
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.fetch = mockFetch;
+  globalThis.SillyTavern = stObj;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 1);
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: true }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: stObj,
+    parent: parentWinMock,
+    top: parentWinMock,
+  };
+
+  const bridgeCode = await fsp.readFile(path.resolve(__dirname, '../universal-script/cf-universal-bridge.js'), 'utf8');
+  new Function(bridgeCode)();
+
+  const adapterReceivedBundles = [];
+  let adapterKeepHistory = false;
+  parentWinMock.CineFrame.registerCardAdapter({
+    id: 'p1_test_adapter',
+    match: () => true,
+    enrichContext: (bundle) => {
+      adapterReceivedBundles.push({
+        slotGroupId: bundle.slotGroupId,
+        targetTextOverride: bundle.targetTextOverride,
+        isOverrideSlot: bundle.isOverrideSlot,
+      });
+      return {
+        ...bundle,
+        mvuStateSummary: '角色A礼服、角色B风衣',
+        ...(adapterKeepHistory ? { keepHistoryOnOverride: true } : {}),
+      };
+    },
+  });
+  globalThis.window.CineFrame = parentWinMock.CineFrame;
+
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  sharedMod.resetRuntimeModeForTests();
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  idxMod.resetRuntimeModeForTests();
+
+  t.after(async () => {
+    for (const jid of Array.from(idxMod.state.activeJobs.keys())) {
+      await idxMod.cancelJobById(jid);
+    }
+    idxMod.teardownFloatingDock();
+    idxMod.state.activeJobs.clear();
+    idxMod.state.inlineErrors.clear();
+    idxMod.state.autoDrawnKeys.clear();
+    idxMod.state.eventsWired = false;
+    idxMod.state.initialized = false;
+    await new Promise((r) => setTimeout(r, 30));
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.Element = prevElProto;
+    globalThis.fetch = prevFetch;
+    globalThis.requestAnimationFrame = prevRAF;
+  });
+
+  // 2a. 验证 stripNoiseText 剥离伴随媒介围栏代码块、随场飘屏与论坛/弹幕 HTML 容器
+  const noisySample = [
+    '主线前段：星野和月见走进后台。',
+    '```论坛\n【热帖】星海论坛热议\n楼层1：好漂亮\n```',
+    '```弹幕公屏\n弹幕公屏刷屏\n```',
+    '```弹幕\n弹幕测试\n```',
+    '```档案\n角色档案摘要\n```',
+    '  【飘屏·全服公告】欢迎来到演唱会现场',
+    '<div data-zb-forum="1"><p>论坛帖子DOM内容</p></div>',
+    '<section data-zb-dm-board="1"><div>弹幕墙DOM</div></section>',
+    '<aside data-zb-dm-band="1">飘屏带DOM</aside>',
+    '<div data-cf-slot-portal="zb_forum_cover"><img src="x.png" /></div>',
+    '主线后段：灯光暗了下来。',
+  ].join('\n');
+  const cleanedText = globalThis.window.CineFrame.stripNoiseText(noisySample);
+  assert.ok(cleanedText.includes('主线前段：星野和月见走进后台。'));
+  assert.ok(cleanedText.includes('主线后段：灯光暗了下来。'));
+  for (const leak of ['热帖', '弹幕公屏刷屏', '弹幕测试', '角色档案摘要', '飘屏·全服公告', '论坛帖子DOM内容', '弹幕墙DOM', '飘屏带DOM']) {
+    assert.ok(!cleanedText.includes(leak), `stripNoiseText 必须剥离伴随媒介文本: ${leak}`);
+  }
+
+  idxMod.state.activeJobs.clear();
+  idxMod.state.inlineErrors.clear();
+  idxMod.state.autoDrawnKeys.clear();
+  idxMod.state.eventsWired = false;
+  idxMod.state.initialized = false;
+  await idxMod.bootstrap();
+
+  // 2b. drawSlot 触发具名覆写槽：验证 Adapter 上下文透传 + historyText/recentShots 隔离 + Portal 临时 img 清理 + slot 持久化
+  const coverRes = await globalThis.window.CineFrame.drawSlot({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'zb_forum_cover',
+    targetTextOverride: '星海论坛置顶帖：双姝排练室合影',
+    sizeModeOverride: 'landscape',
+    widthOverride: 1216,
+    heightOverride: 832,
+    characterScopeOverride: 'wb_enabled_focus',
+  });
+  assert.equal(coverRes.ok, true);
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.deepEqual(adapterReceivedBundles[0], {
+    slotGroupId: 'zb_forum_cover',
+    targetTextOverride: '星海论坛置顶帖：双姝排练室合影',
+    isOverrideSlot: true,
+  });
+  assert.equal(jobRunPayloads[0].targetText, '星海论坛置顶帖：双姝排练室合影');
+  assert.equal(jobRunPayloads[0].characterScope, 'wb_enabled_focus');
+  assert.equal(jobRunPayloads[0].isSlotOverride, true);
+  assert.equal(jobRunPayloads[0].historyText, '', '覆写槽默认不得注入前序主线历史');
+  assert.deepEqual(jobRunPayloads[0].recentShots, [], '覆写槽不得继承主线前两镜 recentShots');
+  assert.equal(jobRunPayloads[0].mvuStateSummary, '角色A礼服、角色B风衣', 'Adapter.enrichContext 必须保留透传');
+
+  const coverSlot = chatMessages[1].extra.cineframe.swipes['0'].slots.find((s) => s.slotGroupId === 'zb_forum_cover');
+  assert.ok(coverSlot);
+  assert.equal(coverSlot.targetTextOverride, '星海论坛置顶帖：双姝排练室合影');
+  assert.equal(coverSlot.sizeModeOverride, 'landscape');
+  assert.equal(coverSlot.widthOverride, 1216);
+  assert.equal(coverSlot.heightOverride, 832);
+  assert.equal(coverSlot.characterScopeOverride, 'wb_enabled_focus');
+
+  // Portal 临时回显 <img> 必须已被移除，只留 Shadow Host
+  const nonHostImgs = zbPortal.children.filter((el) => el.tagName === 'IMG' && !el.classList.contains('cf-illust-host'));
+  assert.equal(nonHostImgs.length, 0, '挂载 Shadow Host 后必须移除 portal 内临时 <img>');
+  const portalHost = zbPortal.querySelector('.cf-illust-host[data-cf-kind="slot"]');
+  assert.ok(portalHost);
+
+  // 3. 点击重绘/微调按钮时，必须保留 slotGroupId 与覆写参数（不退回整楼正文竖图）
+  const rerollBtn = portalHost.shadowRoot.querySelector('[data-cf-act="reroll-seed"]');
+  assert.ok(rerollBtn);
+  rerollBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(jobRunPayloads.length, 2);
+  assert.equal(jobRunPayloads[1].slotGroupId, 'zb_forum_cover');
+  assert.equal(jobRunPayloads[1].targetText, '星海论坛置顶帖：双姝排练室合影');
+  assert.equal(jobRunPayloads[1].sizeMode, 'landscape');
+  assert.equal(jobRunPayloads[1].width, 1216);
+  assert.equal(jobRunPayloads[1].height, 832);
+  assert.equal(jobRunPayloads[1].characterScope, 'wb_enabled_focus');
+  assert.equal(jobRunPayloads[1].historyText, '');
+  assert.deepEqual(jobRunPayloads[1].recentShots, []);
+
+  // Adapter 显式设置 keepHistoryOnOverride: true 时允许保留 historyText
+  adapterKeepHistory = true;
+  const liveHost = zbPortal.querySelector('.cf-illust-host[data-cf-kind="slot"]');
+  const togglePatchBtn = liveHost.shadowRoot.querySelector('[data-cf-act="toggle-patch"]');
+  togglePatchBtn.click();
+  const patchInp = liveHost.shadowRoot.querySelector('[data-cf-patch-input]');
+  patchInp.value = '增加舞台聚光灯';
+  const submitPatchBtn = liveHost.shadowRoot.querySelector('[data-cf-act="submit-patch"]');
+  submitPatchBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(jobRunPayloads.length, 3);
+  assert.equal(jobRunPayloads[2].slotGroupId, 'zb_forum_cover');
+  assert.equal(jobRunPayloads[2].targetText, '星海论坛置顶帖：双姝排练室合影');
+  assert.equal(jobRunPayloads[2].sizeMode, 'landscape');
+  assert.ok(jobRunPayloads[2].historyText.includes('雨夜老宅客厅'), 'keepHistoryOnOverride: true 时应保留 historyText');
+
+  // 4. Polisher：显式群像豁免单人删词 & 非人槽位跨轨 UC 隔离
+  const groupSinglePolished = polishExpandedFrame({
+    frame_id: 'p1_group_exempt',
+    rating: 'S',
+    base_caption: '1girl, 2boys, group, indoors',
+    negative_extra: 'lowres',
+    characters: [{ name: '白汐', prompt: 'girl, silver hair, blue eyes', uc: '' }],
+  }, {
+    cardArchive: { characters: [{ name: '白汐', gender: 'female', dna: 'silver hair, blue eyes' }] },
+    promptFormat: 'mixed',
+  });
+  assert.match(groupSinglePolished.base_caption, /\b2boys\b/, '显式男性群像时单人槽不得剥离 2boys');
+  assert.match(groupSinglePolished.base_caption, /\bgroup\b/, '显式男性群像时单人槽不得剥离 group');
+  assert.ok(!/\bduo\b|\b2people\b/i.test(groupSinglePolished.negative_extra), '显式群像时不得向 negative_extra 压入 duo/2people');
+
+  const pureSinglePolished = polishExpandedFrame({
+    frame_id: 'p1_pure_single',
+    rating: 'S',
+    base_caption: '1girl, duo, couple, cafe',
+    negative_extra: 'lowres',
+    characters: [{ name: '白汐', prompt: 'girl, silver hair, blue eyes', uc: '' }],
+  }, {
+    cardArchive: { characters: [{ name: '白汐', gender: 'female', dna: 'silver hair, blue eyes' }] },
+    promptFormat: 'mixed',
+  });
+  assert.ok(!/\bduo\b|\bcouple\b/i.test(pureSinglePolished.base_caption), '纯单人无群像信号时仍应剥离误加 duo/couple');
+  assert.match(pureSinglePolished.negative_extra, /\bduo\b/);
+  assert.match(pureSinglePolished.negative_extra, /\b2people\b/);
+
+  const nonHumanSlotPolished = polishExpandedFrame({
+    frame_id: 'p1_nonhuman',
+    rating: 'S',
+    base_caption: '2girls, horse, outdoors',
+    negative_extra: 'lowres',
+    characters: [
+      { name: '白汐', prompt: 'girl, silver hair, blue eyes', uc: '' },
+      { name: '墨璃', prompt: 'girl, black hair, red eyes', uc: '' },
+      { name: 'stallion', prompt: 'horse, brown fur, yellow eyes', uc: '' },
+    ],
+  }, {
+    cardArchive: {
+      characters: [
+        { name: '白汐', gender: 'female', dna: 'silver hair, blue eyes' },
+        { name: '墨璃', gender: 'female', dna: 'black hair, red eyes' },
+        { name: 'stallion', gender: 'other', dna: 'horse, yellow eyes' },
+      ],
+    },
+    promptFormat: 'mixed',
+  });
+  assert.match(nonHumanSlotPolished.characters[0].uc, /\bblack hair\b/);
+  assert.ok(!/\byellow eyes\b/i.test(nonHumanSlotPolished.characters[0].uc), '人类角色 UC 不得被注入非人槽瞳色');
+  assert.ok(!/\bsilver hair\b|\bblack hair\b|\bblue eyes\b|\bred eyes\b/i.test(nonHumanSlotPolished.characters[2].uc), '非人槽不得被注入人类角色发瞳色');
+
+  // 5. Step 3 外部换装豁免强塞 baseOutfits
+  const outfitArchive = {
+    characters: [
+      {
+        name: '林晚',
+        gender: 'female',
+        dna: 'black hair',
+        outfits: [{ name: '日常白衬衫', rating: 'S', scene_hint: '办公室日常', tags: 'white shirt, skirt' }],
+      },
+      {
+        name: '苏晴',
+        gender: 'female',
+        dna: 'blonde hair',
+        outfits: [{ name: '学院风毛衣', rating: 'S', scene_hint: '校园图书馆', tags: 'sweater, plaid skirt' }],
+      },
+    ],
+  };
+  const sbTwoChars = {
+    frames: [{
+      frame_id: 'f_ext',
+      rating: 'S',
+      environment: { location: '夜色天台', atmosphere: '微风' },
+      subjects: [
+        { name: '林晚', wardrobe_plan: '黑色舞台演出服' },
+        { name: '苏晴', wardrobe_plan: '浅色针织毛衣' },
+      ],
+    }],
+  };
+
+  // 5a. stateSummary 仅对林晚标明 [外部专属换装] 时，林晚豁免，苏晴仍匹配 baseOutfits
+  const matchedStateExternal = collectMatchedDnaRecords(sbTwoChars, outfitArchive, 'X', {
+    stateSummary: '林晚: [外部专属换装] 英文穿搭: black stage dress\n苏晴: 常规校服',
+  });
+  assert.equal(matchedStateExternal[0].matched_outfit, undefined, '林晚处于 [外部专属换装] 状态时不应强塞常服');
+  assert.equal(matchedStateExternal[1].matched_outfit?.name, '学院风毛衣', '未穿外部换装的苏晴应正常匹配常服');
+
+  // 5b. bestKeywordScore <= 0 且本轮 step3LoreBlock 已激活外部 outfit 词条时返回 null
+  const matchedLoreExternal = collectMatchedDnaRecords(
+    {
+      frames: [{
+        frame_id: 'f_lore',
+        rating: 'S',
+        environment: { location: '游轮甲板' },
+        subjects: [{ name: '林晚', wardrobe_plan: '定制晚宴礼服' }],
+      }],
+    },
+    outfitArchive,
+    'X',
+    {
+      worldbookCtx: {
+        step3LoreBlock: '[晚宴高定礼服] evening gown, velvet dress',
+        activeSummary: {
+          activatedLore: [{ id: 'l1', title: '晚宴高定礼服', category: 'outfit', injectStep3: true }],
+        },
+      },
+    },
+  );
+  assert.equal(matchedLoreExternal[0].matched_outfit, undefined, '外部 outfit 词条已激活且未命中任何常服关键词时不应强塞 baseOutfits');
+
+  // 5c. 常规无外部换装激活时，老卡仍照常返回默认首套常服兜底
+  const matchedDefaultFallback = collectMatchedDnaRecords(
+    {
+      frames: [{
+        frame_id: 'f_default',
+        rating: 'S',
+        environment: { location: '陌生场景' },
+        subjects: [{ name: '林晚', wardrobe_plan: '随性便装' }],
+      }],
+    },
+    outfitArchive,
+    'X',
+  );
+  assert.equal(matchedDefaultFallback[0].matched_outfit?.name, '日常白衬衫', '常规无外部换装时必须保留默认常服兜底');
+});
+
+test('v2.1.6 专项：世界书已勾选白名单 + 取消勾选黑名单 + 双端联动 + Post-Step 2 硬守门 + 直装同步', async (t) => {
+  // 1. 世界书名单提取、跨书同名保护与 isSmallRosterFallback 元数据
+  const primaryBook = {
+    id: 'wb_roster_main',
+    name: '三姝演武',
+    boundCards: ['tri_heroines'],
+    playerEntry: {
+      enabled: true,
+      name: '陈默',
+      gender: 'male',
+      framePreference: 'auto',
+      appearanceCn: '黑发青年',
+      dnaTags: 'short black hair',
+    },
+    entries: [
+      {
+        id: 'c_qinghan',
+        kind: 'character',
+        enabled: true,
+        name: '苏清寒',
+        aliases: ['师尊', '清寒'],
+        gender: 'female',
+        triggerMode: 'character_present',
+        appearanceCn: '银白长发，冷清凤眸',
+        dnaTags: 'long silver hair, blue eyes, 1girl',
+        baseOutfits: [{ label: '月白道袍', sceneHint: '日常', tagsEn: 'white hanfu', rating: 'S' }],
+      },
+      {
+        id: 'c_linwan',
+        kind: 'character',
+        enabled: false,
+        name: '林晚',
+        aliases: ['晚晚', '师尊'], // 故意含与已启用角色苏清寒撞名的别名「师尊」
+        gender: 'female',
+        triggerMode: 'character_present',
+        appearanceCn: '栗色长卷发',
+        dnaTags: 'long brown hair, amber eyes, 1girl',
+        baseOutfits: [],
+      },
+      {
+        id: 'c_shenmo',
+        kind: 'character',
+        enabled: false,
+        name: '沈墨',
+        aliases: ['少主'],
+        gender: 'male',
+        triggerMode: 'character_present',
+        appearanceCn: '黑发少年',
+        dnaTags: 'black hair, 1boy',
+        baseOutfits: [],
+      },
+    ],
+  };
+  const globalSameNameBook = {
+    id: 'wb_global_collide',
+    name: '全局撞名防护书',
+    isGlobal: true,
+    entries: [
+      {
+        id: 'g_qinghan_disabled',
+        kind: 'character',
+        enabled: false,
+        name: '苏清寒',
+        aliases: ['寒月仙子'],
+        gender: 'female',
+        triggerMode: 'character_present',
+        dnaTags: 'silver hair',
+      },
+      {
+        id: 'g_qinghan_dup_enabled',
+        kind: 'character',
+        enabled: true,
+        name: '苏清寒',
+        aliases: ['寒剑仙'],
+        gender: 'female',
+        triggerMode: 'character_present',
+        dnaTags: 'silver hair',
+      },
+    ],
+  };
+
+  const wbCtxSmallFallback = activateWorldbookContext({
+    primaryBook,
+    globalBooks: [globalSameNameBook],
+    matchReason: 'explicit_bind',
+    input: {
+      cardSlug: 'tri_heroines',
+      cardName: '三姝演武',
+      targetText: '庭院之中，晚辈们正在演练基础剑式，无人唤出师长姓名。',
+    },
+  });
+  assert.equal(wbCtxSmallFallback.enabledRoster.length, 1);
+  assert.equal(wbCtxSmallFallback.enabledRoster[0].name, '苏清寒');
+  assert.ok(wbCtxSmallFallback.enabledRoster[0].aliases.includes('师尊'));
+  assert.ok(wbCtxSmallFallback.enabledRoster[0].aliases.includes('寒剑仙'), '跨书同名启用应合并别名');
+  assert.equal(wbCtxSmallFallback.disabledRoster.length, 2, '已启用的苏清寒在全局书中禁用条目不得进入 disabledRoster');
+  const linwanDisabled = wbCtxSmallFallback.disabledRoster.find((r) => r.name === '林晚');
+  assert.ok(linwanDisabled);
+  assert.ok(!linwanDisabled.aliases.includes('师尊'), '与已启用角色撞名的别名「师尊」必须从禁用角色别名中剥离');
+  assert.ok(linwanDisabled.aliases.includes('晚晚'));
+  assert.equal(wbCtxSmallFallback.isSmallRosterFallback, true);
+  assert.deepEqual(wbCtxSmallFallback.directMatchedCharacterNames, []);
+
+  // 2. Step 2 Prompt 制导校验（白名单/黑名单/宁缺毋滥/isSmallRosterFallback）
+  const s2SoloPrompt = buildStep2PromptPayload(
+    {
+      messageText: '长廊上苏清寒独自立于梅树下，不远处林晚与沈墨正在低声交谈。',
+      triggerScope: 'wb_enabled_solo',
+      maxFrames: 2,
+    },
+    wbCtxSmallFallback.resolvedArchive,
+    {},
+    '',
+    wbCtxSmallFallback,
+  );
+  assert.match(s2SoloPrompt.userPrompt, /triggerScope: "wb_enabled_solo"/);
+  assert.match(s2SoloPrompt.userPrompt, /出图角色白名单（纯净立绘档）: 苏清寒/);
+  assert.match(s2SoloPrompt.userPrompt, /禁画角色黑名单（世界书已手动取消勾选）: 林晚\(别名:晚晚\)、沈墨\(别名:少主\)/);
+  assert.match(s2SoloPrompt.userPrompt, /最大帧数\(2\)是上限而非定额/);
+  assert.match(s2SoloPrompt.userPrompt, /在场真值预警/);
+  assert.match(s2SoloPrompt.userPrompt, /自动收敛为镜头外第一人称或无脸局部 pov_ambient/);
+
+  // 3. 双档差异验证（wb_enabled_solo vs wb_enabled_focus）与括号后缀/别名对齐
+  const soloMultiFrame = enforceStoryboardCharacterScope(
+    {
+      skipped: false,
+      frames: [
+        {
+          frame_id: 'f1',
+          title: '梅下抚剑与旁人同框',
+          subjects: [
+            { name: '苏清寒（师尊）', gender: 'female', presence_mode: 'featured' },
+            { name: '陈默', gender: 'male', presence_mode: 'featured' },
+            { name: '路人师妹', gender: 'female', presence_mode: 'featured' },
+            { name: '林晚', gender: 'female', presence_mode: 'featured' },
+          ],
+        },
+        {
+          frame_id: 'f2',
+          title: '玩家单人思考特写',
+          subjects: [
+            { name: '陈默', gender: 'male', presence_mode: 'featured' },
+          ],
+        },
+      ],
+    },
+    {
+      triggerScope: 'wb_enabled_solo',
+      worldbookCtx: wbCtxSmallFallback,
+      cardArchive: wbCtxSmallFallback.resolvedArchive,
+    },
+  );
+  assert.equal(soloMultiFrame.skipped, false);
+  assert.equal(soloMultiFrame.frames.length, 1, 'wb_enabled_solo 必须整帧砍掉无白名单主角的 F2');
+  assert.equal(soloMultiFrame.frames[0].frame_id, 'F1');
+  assert.deepEqual(
+    soloMultiFrame.frames[0].subjects.map((s) => `${s.name}:${s.presence_mode}`),
+    ['苏清寒（师尊）:featured', '陈默:pov_ambient'],
+    'wb_enabled_solo 必须剥离禁用角色与非白名单 featured 路人，并将 auto 玩家降为 pov_ambient',
+  );
+
+  // 验证留下带括号后缀的「苏清寒（师尊）」可在 Step 3 顺畅匹配 DNA
+  const s3DnaMatched = collectMatchedDnaRecords(soloMultiFrame, wbCtxSmallFallback.resolvedArchive, 'X');
+  assert.equal(s3DnaMatched.length, 2);
+  assert.equal(s3DnaMatched[0].name, '苏清寒');
+  assert.match(s3DnaMatched[0].dna, /long silver hair/);
+
+  // 玩家设为 featured 且与白名单主角同框时允许保留，但无主角单人帧仍被砍
+  const archivePlayerFeatured = {
+    ...wbCtxSmallFallback.resolvedArchive,
+    player: { ...wbCtxSmallFallback.resolvedArchive.player, framePreference: 'featured' },
+    user_persona: { ...wbCtxSmallFallback.resolvedArchive.user_persona, default_mode: 'featured' },
+  };
+  const soloPlayerFeatured = enforceStoryboardCharacterScope(
+    {
+      skipped: false,
+      frames: [
+        {
+          frame_id: 'f1',
+          subjects: [
+            { name: '苏清寒', gender: 'female', presence_mode: 'featured' },
+            { name: '陈默', gender: 'male', presence_mode: 'featured' },
+          ],
+        },
+        {
+          frame_id: 'f2',
+          subjects: [{ name: '陈默', gender: 'male', presence_mode: 'featured' }],
+        },
+      ],
+    },
+    { triggerScope: 'wb_enabled_solo', worldbookCtx: wbCtxSmallFallback, cardArchive: archivePlayerFeatured },
+  );
+  assert.equal(soloPlayerFeatured.frames.length, 1);
+  assert.equal(soloPlayerFeatured.frames[0].subjects[1].presence_mode, 'featured');
+
+  // wb_enabled_focus：允许非拉黑配角同框，但依然剔除 disabledRoster 并砍掉配角独立单人帧
+  const focusRes = enforceStoryboardCharacterScope(
+    {
+      skipped: false,
+      frames: [
+        {
+          frame_id: 'f1',
+          subjects: [
+            { name: '苏清寒', gender: 'female', presence_mode: 'featured' },
+            { name: '路人师妹', gender: 'female', presence_mode: 'featured' },
+            { name: '晚晚', gender: 'female', presence_mode: 'featured' }, // 林晚别名（禁用）
+          ],
+        },
+        {
+          frame_id: 'f2',
+          subjects: [{ name: '路人师妹', gender: 'female', presence_mode: 'featured' }],
+        },
+      ],
+    },
+    { triggerScope: 'wb_enabled_focus', worldbookCtx: wbCtxSmallFallback, cardArchive: wbCtxSmallFallback.resolvedArchive },
+  );
+  assert.equal(focusRes.frames.length, 1);
+  assert.deepEqual(
+    focusRes.frames[0].subjects.map((s) => s.name),
+    ['苏清寒', '路人师妹'],
+    'wb_enabled_focus 应保留非拉黑同框配角，同时剔除禁用角色林晚别名',
+  );
+
+  // 4. 默认模式 all 下：黑名单（含括号后缀与别名）精确拦截，但书外新登场野生角色放行
+  const defaultAllRes = enforceStoryboardCharacterScope(
+    {
+      skipped: false,
+      frames: [
+        {
+          frame_id: 'f1',
+          subjects: [{ name: '林晚（反派）', gender: 'female', presence_mode: 'featured' }],
+        },
+        {
+          frame_id: 'f2',
+          subjects: [{ name: '山野剑客', gender: 'male', presence_mode: 'featured' }],
+        },
+      ],
+    },
+    { triggerScope: 'all', worldbookCtx: wbCtxSmallFallback, cardArchive: wbCtxSmallFallback.resolvedArchive },
+  );
+  assert.equal(defaultAllRes.skipped, false);
+  assert.equal(defaultAllRes.frames.length, 1, '默认模式应砍掉仅含禁用角色的 F1，保留书外野生角色 F2');
+  assert.equal(defaultAllRes.frames[0].frame_id, 'F1');
+  assert.equal(defaultAllRes.frames[0].subjects[0].name, '山野剑客');
+
+  // 5. 未登场过滤后 0 帧自动翻转为 skipped: true；无书/0启用角色平滑回退 characters_only
+  const allFilteredSkipped = enforceStoryboardCharacterScope(
+    {
+      skipped: false,
+      frames: [
+        { frame_id: 'f1', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] },
+        { frame_id: 'f2', subjects: [{ name: '路人甲', gender: 'male', presence_mode: 'featured' }] },
+      ],
+    },
+    { triggerScope: 'wb_enabled_solo', worldbookCtx: wbCtxSmallFallback, cardArchive: wbCtxSmallFallback.resolvedArchive },
+  );
+  assert.equal(allFilteredSkipped.skipped, true);
+  assert.deepEqual(allFilteredSkipped.frames, []);
+  assert.match(allFilteredSkipped.skip_reason, /自动跳过/);
+
+  const rawCardScope = resolveEffectiveCharacterScope('wb_enabled_solo', { fallbackMode: 'raw_card', enabledRoster: [] });
+  assert.equal(rawCardScope.effectiveScope, 'characters_only');
+  assert.equal(rawCardScope.fallbackFromWbScope, true);
+
+  const allDisabledBook = {
+    id: 'wb_all_off',
+    name: '全取消勾选书',
+    entries: primaryBook.entries.map((e) => ({ ...e, enabled: false })),
+  };
+  const allDisabledCtx = activateWorldbookContext({
+    primaryBook: allDisabledBook,
+    globalBooks: [],
+    matchReason: 'explicit_bind',
+    input: { cardSlug: 'tri_off', cardName: '全关测试', targetText: '苏清寒与山野剑客在廊下擦肩。' },
+  });
+  const allDisabledScope = resolveEffectiveCharacterScope('wb_enabled_solo', allDisabledCtx);
+  assert.equal(allDisabledScope.effectiveScope, 'characters_only');
+  assert.equal(allDisabledScope.fallbackFromWbScope, true);
+  const allDisabledEnforced = enforceStoryboardCharacterScope(
+    {
+      skipped: false,
+      frames: [
+        { frame_id: 'f1', subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }] },
+        { frame_id: 'f2', subjects: [{ name: '山野剑客', gender: 'male', presence_mode: 'featured' }] },
+      ],
+    },
+    { triggerScope: 'wb_enabled_solo', worldbookCtx: allDisabledCtx, cardArchive: allDisabledCtx.resolvedArchive },
+  );
+  assert.equal(allDisabledEnforced.frames.length, 1);
+  assert.equal(allDisabledEnforced.frames[0].subjects[0].name, '山野剑客', '全员取消勾选回退 characters_only 后黑名单依然生效');
+
+  // 6. Orchestrator 全管线短路（3人仅启1人 + maxFrames=2 -> 砍掉F2仅出1图；全过滤 -> skipped=true 零Step3/4调用）+ pause_step2 + parseStageOutput
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-wb-gate-'));
+  const stRoot = path.join(tmpDir, 'st');
+  const cineDir = path.join(stRoot, 'cineframe');
+  await fsp.mkdir(path.join(cineDir, 'worldbooks'), { recursive: true });
+  await fsp.writeFile(
+    path.join(cineDir, 'worldbooks', 'wb_roster_main.json'),
+    JSON.stringify(primaryBook, null, 2),
+    'utf8',
+  );
+
+  let step2Count = 0;
+  let step3Count = 0;
+  let comfyCount = 0;
+  let step2UserPromptSeen = '';
+  let mockStep2Frames = [];
+
+  const mockServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    if (req.url === '/llm/v1/chat/completions') {
+      const parsed = JSON.parse(bodyText);
+      const allMsgs = (parsed.messages || []).map((m) => String(m?.content || '')).join('\n');
+      if (allMsgs.includes('Visual Storyboard Director')) {
+        step2Count += 1;
+        step2UserPromptSeen = String(parsed.messages?.[parsed.messages.length - 1]?.content || '');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({ skipped: false, skip_reason: '', frames: mockStep2Frames }),
+            },
+          }],
+        }));
+        return;
+      }
+      step3Count += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              frames: [{
+                frame_id: 'F1',
+                rating: 'S',
+                size: '832x1216',
+                base_caption: 'rating:general, 1girl, solo, upper body, courtyard',
+                characters: [{ name: '苏清寒', gender: 'female', prompt: 'girl, long silver hair, blue eyes, white hanfu' }],
+                negative_extra: 'lowres',
+              }],
+            }),
+          },
+        }],
+      }));
+      return;
+    }
+    if (req.url === '/comfy/object_info/CheckpointLoaderSimple') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ CheckpointLoaderSimple: { input: { required: { ckpt_name: [['NoobAI-XL-v1.1.safetensors']] } } } }));
+      return;
+    }
+    if (req.url === '/comfy/object_info/KSampler') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ KSampler: { input: { required: { sampler_name: [['euler_ancestral']], scheduler: [['normal', 'karras']] } } } }));
+      return;
+    }
+    if (req.url === '/comfy/queue') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ queue_running: [], queue_pending: [] }));
+      return;
+    }
+    if (req.url === '/comfy/prompt') {
+      comfyCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ prompt_id: `p_${comfyCount}` }));
+      return;
+    }
+    if (req.url.startsWith('/comfy/history/')) {
+      const pid = req.url.split('/').pop();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        [pid]: {
+          status: { status_str: 'success', completed: true },
+          outputs: { 9: { images: [{ filename: 'out.png', subfolder: '', type: 'output' }] } },
+        },
+      }));
+      return;
+    }
+    if (req.url.startsWith('/comfy/view')) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(createValidPngBuffer(64, 64));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const port = mockServer.address().port;
+
+  const userDirs = {
+    userRoot: stRoot,
+    cineframeDir: cineDir,
+    imagesBaseDir: path.join(stRoot, 'images', 'cineframe'),
+  };
+  const baseCfg = {
+    schemaVersion: 4,
+    activeEngine: 'comfyui',
+    triggerScope: 'wb_enabled_solo',
+    cardWorldbookMap: { tri_heroines: 'wb_roster_main' },
+    comfyui: { baseUrl: `http://127.0.0.1:${port}/comfy`, workflowMode: 'builtin', steps: 20, cfg: 6 },
+    llm: {
+      activeProfileId: 'mock_llm',
+      profiles: [{ id: 'mock_llm', name: 'Mock', providerId: 'openai_compat', protocol: 'openai', baseUrl: `http://127.0.0.1:${port}/llm/v1`, apiKey: 'k', model: 'm' }],
+      slots: { step1: 'mock_llm', writer: 'mock_llm', step2: 'mock_llm', step3: 'mock_llm' },
+    },
+  };
+  await fsp.writeFile(path.join(cineDir, 'config.json'), JSON.stringify(baseCfg, null, 2), 'utf8');
+
+  const { router, server: appServer } = createMiniExpressRouter(userDirs);
+  await plugin.init(router);
+  const appBase = await startServer(appServer);
+
+  t.after(async () => {
+    await plugin.exit();
+    appServer.closeAllConnections?.();
+    mockServer.closeAllConnections?.();
+    await Promise.all([
+      new Promise((resolve) => appServer.close(resolve)),
+      new Promise((resolve) => mockServer.close(resolve)),
+    ]);
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const api = async (subPath, opts = {}) => {
+    const res = await fetch(`${appBase}/api/plugins/cineframe${subPath}`, {
+      method: opts.method || 'GET',
+      headers: opts.body ? { 'Content-Type': 'application/json' } : undefined,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    return { statusCode: res.status, data: await res.json() };
+  };
+
+  // 6a. 2帧输入（F1 苏清寒，F2 未勾选的林晚） -> 确定性砍掉 F2，仅 1 帧进入 Step 3/4
+  mockStep2Frames = [
+    {
+      frame_id: 'f1',
+      title: '清寒立于廊下',
+      anchor_quote: '苏清寒站在檐下。',
+      rating: 'S',
+      size: '832x1216',
+      subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }],
+    },
+    {
+      frame_id: 'f2',
+      title: '林晚在院中练剑',
+      anchor_quote: '林晚独自在院中练剑。',
+      rating: 'S',
+      size: '832x1216',
+      subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }],
+    },
+  ];
+  const run1 = await api('/jobs/run', {
+    method: 'POST',
+    body: {
+      cardSlug: 'tri_heroines',
+      cardName: '三姝演武',
+      targetText: '苏清寒站在檐下。林晚独自在院中练剑。',
+      maxFrames: 2,
+      characterScope: 'wb_enabled_solo',
+      wait: true,
+    },
+  });
+  assert.equal(run1.statusCode, 200);
+  assert.equal(run1.data.completed, true);
+  assert.equal(run1.data.storyboard.frames.length, 1);
+  assert.equal(run1.data.storyboard.frames[0].frame_id, 'F1');
+  assert.equal(step2Count, 1);
+  assert.equal(step3Count, 1);
+  assert.equal(comfyCount, 1, '被砍掉的 F2 绝不进入 Step 4 生图');
+  assert.match(step2UserPromptSeen, /出图角色白名单（纯净立绘档）: 苏清寒/);
+
+  // 6b. 仅非选中角色登场 -> 0 帧后整楼 skipped: true 且零 Step 3 / Step 4 消耗
+  step3Count = 0;
+  comfyCount = 0;
+  mockStep2Frames = [
+    {
+      frame_id: 'f1',
+      title: '林晚与沈墨交谈',
+      anchor_quote: '林晚与沈墨低声商议。',
+      rating: 'S',
+      size: '832x1216',
+      subjects: [
+        { name: '林晚', gender: 'female', presence_mode: 'featured' },
+        { name: '沈墨', gender: 'male', presence_mode: 'featured' },
+      ],
+    },
+  ];
+  const runSkip = await api('/jobs/run', {
+    method: 'POST',
+    body: {
+      cardSlug: 'tri_heroines',
+      cardName: '三姝演武',
+      targetText: '林晚与沈墨低声商议。',
+      maxFrames: 2,
+      characterScope: 'wb_enabled_solo',
+      wait: true,
+    },
+  });
+  assert.equal(runSkip.statusCode, 200);
+  assert.equal(runSkip.data.skipped, true);
+  assert.equal(runSkip.data.storyboard.frames.length, 0);
+  assert.equal(step3Count, 0, '硬守门转 skipped 后绝不调用 Step 3');
+  assert.equal(comfyCount, 0, '硬守门转 skipped 后绝不调用 Step 4');
+
+  // 6c. pauseMode === 'after_step2' 审片面板收到的也是洗净后的分镜单
+  mockStep2Frames = [
+    {
+      frame_id: 'f1',
+      title: '清寒独坐',
+      anchor_quote: '苏清寒独坐石阶。',
+      rating: 'S',
+      size: '832x1216',
+      subjects: [
+        { name: '苏清寒', gender: 'female', presence_mode: 'featured' },
+        { name: '林晚', gender: 'female', presence_mode: 'featured' },
+      ],
+    },
+    {
+      frame_id: 'f2',
+      title: '沈墨背影',
+      anchor_quote: '沈墨转身离去。',
+      rating: 'S',
+      size: '832x1216',
+      subjects: [{ name: '沈墨', gender: 'male', presence_mode: 'featured' }],
+    },
+  ];
+  const runPaused = await api('/jobs/run', {
+    method: 'POST',
+    body: {
+      cardSlug: 'tri_heroines',
+      cardName: '三姝演武',
+      targetText: '苏清寒独坐石阶。沈墨转身离去。',
+      stopAfterStep: 2,
+      characterScope: 'wb_enabled_solo',
+      wait: true,
+    },
+  });
+  assert.equal(runPaused.data.status, 'paused');
+  assert.equal(runPaused.data.storyboard.frames.length, 1);
+  assert.deepEqual(runPaused.data.storyboard.frames[0].subjects.map((s) => s.name), ['苏清寒']);
+
+  // 6d. /stages/parse-output (tavern_host Step 2 API) 同样过硬守门
+  const parsedStage2 = await api('/stages/parse-output', {
+    method: 'POST',
+    body: {
+      stage: 2,
+      cardSlug: 'tri_heroines',
+      cardName: '三姝演武',
+      targetText: '林晚独自练剑。',
+      characterScope: 'wb_enabled_solo',
+      rawOutput: JSON.stringify({
+        skipped: false,
+        frames: [{ frame_id: 'f1', anchor_quote: '林晚独自练剑。', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] }],
+      }),
+    },
+  });
+  assert.equal(parsedStage2.statusCode, 200);
+  assert.equal(parsedStage2.data.skipped, true);
+  assert.equal(parsedStage2.data.storyboard.frames.length, 0);
+
+  // 7. 直装端 local-backend + cineframe-core.bundle.js 同步验证
+  const stFiles = new Map();
+  const mockLocalFetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    const method = String(init?.method || 'GET').toUpperCase();
+    if (urlStr.startsWith('file://')) {
+      const buf = await fsp.readFile(new URL(urlStr));
+      return new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    }
+    if (urlStr === '/api/files/upload' && method === 'POST') {
+      const body = JSON.parse(init.body);
+      stFiles.set(body.name, Buffer.from(body.data, 'base64').toString('utf8'));
+      return new Response(JSON.stringify({ path: `user/files/${body.name}` }), { status: 200 });
+    }
+    if (urlStr.startsWith('/user/files/') && method === 'GET') {
+      const name = urlStr.slice('/user/files/'.length).split('?')[0];
+      if (!stFiles.has(name)) return new Response('Not Found', { status: 404 });
+      return new Response(stFiles.get(name), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+  const { createLocalBackend } = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/local-backend.js')).href);
+  const localBackend = createLocalBackend({ fetchImpl: mockLocalFetch });
+  await localBackend.initLocalBackend();
+  await localBackend.dispatchApiRequest('/config', {
+    method: 'POST',
+    body: { triggerScope: 'wb_enabled_solo', cardWorldbookMap: { tri_heroines: 'wb_roster_main' } },
+  });
+  const localCfg = await localBackend.dispatchApiRequest('/config', { method: 'GET' });
+  assert.equal(localCfg.config.triggerScope, 'wb_enabled_solo', 'bundle 与 local-backend 必须保留新枚举 wb_enabled_solo');
+  await localBackend.dispatchApiRequest('/worldbooks', { method: 'POST', body: primaryBook });
+  await localBackend.dispatchApiRequest('/worldbooks/bind', {
+    method: 'POST',
+    body: { cardSlug: 'tri_heroines', cardName: '三姝演武', bookId: 'wb_roster_main', action: 'bind' },
+  });
+  const localStage2 = await localBackend.dispatchApiRequest('/stages/parse-output', {
+    method: 'POST',
+    body: {
+      stage: 2,
+      cardSlug: 'tri_heroines',
+      cardName: '三姝演武',
+      targetText: '林晚在院中练剑。',
+      characterScope: 'wb_enabled_solo',
+      rawOutput: JSON.stringify({
+        skipped: false,
+        frames: [
+          { frame_id: 'f1', anchor_quote: '林晚在院中练剑。', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] },
+          { frame_id: 'f2', anchor_quote: '苏清寒站在廊下。', subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }] },
+        ],
+      }),
+    },
+  });
+  assert.equal(localStage2.skipped, false);
+  assert.equal(localStage2.storyboard.frames.length, 1);
+  assert.equal(localStage2.storyboard.frames[0].subjects[0].name, '苏清寒');
+
+  // 8. 前端 shared.js / tab-director.js / tab-worldbook.js 双端联动与零 Emoji 校验
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  const dirMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-director.js')).href);
+  const wbMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-worldbook.js')).href);
+
+  assert.equal(sharedMod.CHARACTER_SCOPE_OPTIONS.length, 6);
+  assert.equal(sharedMod.DEFAULT_LOCAL_PREFS.prevGeneralCharacterScope, 'all');
+  assert.equal(sharedMod.normalizeCharacterScope('female_present'), 'female_only');
+  assert.equal(sharedMod.normalizeCharacterScope('wb_enabled_focus'), 'wb_enabled_focus');
+
+  let savePrefsCount = 0;
+  let renderCount = 0;
+  const prefsState = { ...sharedMod.DEFAULT_LOCAL_PREFS, characterScope: 'female_only', prevGeneralCharacterScope: 'female_only' };
+  const fakeUiCtx = {
+    deps: {},
+    getState: () => ({
+      activeJobs: new Map(),
+      inlineErrors: new Map(),
+      worldbooks: [primaryBook],
+      editingWorldbook: primaryBook,
+      activeWorldbook: primaryBook,
+      activeWorldbookMatchReason: 'explicit_bind',
+      currentCardBundle: { cardSlug: 'tri_heroines', cardName: '三姝演武', worldbookEntries: [] },
+      writerKnowledgeModules: [],
+    }),
+    getPrefs: () => prefsState,
+    savePrefs: () => { savePrefsCount += 1; },
+    getServerConfig: () => ({ activeEngine: 'nai', chains: [], nai: {}, comfyui: {}, llm: { profiles: [], slots: {} } }),
+    saveServerConfig: async () => ({ ok: true }),
+    getActiveEngine: () => 'nai',
+    getAllChains: () => [],
+    getActiveChain: () => ({ id: '2.5d串', name: '2.5D' }),
+    getActiveChain: () => ({ id: 'none', name: '不使用画师串' }),
+    getWriterPresetsAll: () => [{ id: 'builtin_writer_standard', name: '标准', builtin: true }],
+    getActiveWriterPreset: () => ({ id: 'builtin_writer_standard', name: '标准', builtin: true }),
+    resolveSlotLabel: () => '酒馆主接口',
+    resolveSizeLabel: () => '智能随分镜',
+    showToast: () => {},
+    announce: () => {},
+    render: () => { renderCount += 1; },
+    syncHeader: () => {},
+  };
+
+  const dirTab = dirMod.createDirectorTab(fakeUiCtx);
+  const wbTab = wbMod.createWorldbookTab(fakeUiCtx);
+  const dirHtmlOff = dirTab.render();
+  assert.match(dirHtmlOff, /value="wb_enabled_solo"/);
+  assert.match(dirHtmlOff, /value="wb_enabled_focus"/);
+  const wbHtmlOff = wbTab.render();
+  assert.match(wbHtmlOff, /仅绘制已勾选角色/);
+  assert.ok(!wbHtmlOff.includes('data-cf-wb-scope-mode'), '关闭开关时不显示两档分段按钮');
+
+  // 通过真实 wire() 交互验证双端联动与 prevGeneralCharacterScope 保存/恢复
+  const makeMiniNode = (dataset = {}, initProps = {}) => {
+    const listeners = new Map();
+    return {
+      dataset,
+      ...initProps,
+      addEventListener(evt, fn) {
+        if (!listeners.has(evt)) listeners.set(evt, []);
+        listeners.get(evt).push(fn);
+      },
+      trigger(evt, extra = {}) {
+        for (const fn of (listeners.get(evt) || [])) {
+          fn({ target: this, currentTarget: this, preventDefault() {}, ...extra });
+        }
+      },
+    };
+  };
+  const toggleNode = makeMiniNode({}, { checked: false });
+  const soloBtnNode = makeMiniNode({ cfWbScopeMode: 'wb_enabled_solo' });
+  const focusBtnNode = makeMiniNode({ cfWbScopeMode: 'wb_enabled_focus' });
+  const wbRootStub = {
+    querySelector(sel) {
+      if (sel === '[data-cf-wb-scope-toggle]') return toggleNode;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === '[data-cf-wb-scope-mode]') return [soloBtnNode, focusBtnNode];
+      return [];
+    },
+  };
+  wbTab.wire(wbRootStub);
+
+  // 开启世界书开关 -> 保存 female_only 到 prevGeneralCharacterScope，切到 wb_enabled_solo
+  toggleNode.checked = true;
+  toggleNode.trigger('change');
+  assert.equal(prefsState.prevGeneralCharacterScope, 'female_only');
+  assert.equal(prefsState.characterScope, 'wb_enabled_solo');
+  assert.equal(savePrefsCount, 1);
+  assert.equal(renderCount, 1);
+
+  const wbHtmlOn = wbTab.render();
+  assert.match(wbHtmlOn, /data-cf-wb-scope-mode="wb_enabled_solo" aria-pressed="true"/);
+  assert.match(wbHtmlOn, /data-cf-wb-scope-mode="wb_enabled_focus" aria-pressed="false"/);
+  assert.match(wbHtmlOn, /当前仅绘制已勾选的 1\/3 名角色/);
+  const dirHtmlOn = dirTab.render();
+  assert.match(dirHtmlOn, /<option value="wb_enabled_solo" selected>/, '切回总控页签时下拉框自动同步为 wb_enabled_solo');
+
+  // 切换到允许同框分段按钮 -> wb_enabled_focus
+  focusBtnNode.trigger('click');
+  assert.equal(prefsState.characterScope, 'wb_enabled_focus');
+  assert.equal(savePrefsCount, 2);
+  assert.equal(renderCount, 2);
+  assert.match(dirTab.render(), /<option value="wb_enabled_focus" selected>/);
+
+  // 关闭世界书开关 -> 恢复此前常规范围 female_only
+  toggleNode.checked = false;
+  toggleNode.trigger('change');
+  assert.equal(prefsState.characterScope, 'female_only');
+  assert.equal(savePrefsCount, 3);
+  assert.equal(renderCount, 3);
+  assert.match(dirTab.render(), /<option value="female_only" selected>/, '关闭世界书开关后应恢复此前常规范围');
+
+  // 在总控页签切换常规选项 -> 同步更新 prevGeneralCharacterScope
+  const dirSelectNode = makeMiniNode({ cfDirPref: 'characterScope' }, { value: 'male_only' });
+  const dirRootStub = {
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      if (sel === '[data-cf-dir-pref]') return [dirSelectNode];
+      return [];
+    },
+  };
+  dirTab.wire(dirRootStub);
+  dirSelectNode.trigger('change');
+  assert.equal(prefsState.characterScope, 'male_only');
+  assert.equal(prefsState.prevGeneralCharacterScope, 'male_only');
+
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+  assert.ok(!emojiRe.test(wbHtmlOn), '世界书新增联动 UI 严禁出现 Emoji');
+  assert.ok(!emojiRe.test(dirHtmlOn), '总控页签新增选项严禁出现 Emoji');
+});
+
+test('disembodied 局部构图：负面冲突豁免与单女主群像交互保真', () => {
+  const sampleNeg = 'lowres, nsfw, explicit, disconnected limbs, disconnected limb, disembodied limb, disembodied limbs, disembodied hand, disembodied hands, floating limbs, floating limb, bad anatomy';
+
+  // 1. 正向无 disembodied 且为 S 级：保留 disconnected limbs 与 nsfw
+  const negNormalS = filterNegativeConflictsForRating(sampleNeg, {
+    rating: 'S',
+    positiveText: '1girl, solo, holding camera, indoors',
+  });
+  assert.match(negNormalS, /\bdisconnected limbs\b/);
+  assert.match(negNormalS, /\bnsfw\b/);
+
+  // 2. 正向含 disembodied hand（S 级）：精准剥离断连肢体拦截词，同时保留 nsfw/explicit
+  const negDisembodiedS = filterNegativeConflictsForRating(sampleNeg, {
+    rating: 'S',
+    positiveText: '1girl, disembodied hand, holding camera, indoors',
+  });
+  assert.ok(!/\b(?:disconnected limbs?|disembodied limbs?|disembodied hands?|floating limbs?)\b/i.test(negDisembodiedS));
+  assert.match(negDisembodiedS, /\bnsfw\b/);
+  assert.match(negDisembodiedS, /\bexplicit\b/);
+  assert.match(negDisembodiedS, /\blowres\b/);
+
+  // 3. 正向含 disembodied hand（X 级）：剥离断连肢体拦截词的同时叠加剥离 nsfw/explicit
+  const negDisembodiedX = filterNegativeConflictsForRating(sampleNeg, {
+    rating: 'X',
+    positiveText: '1girl, disembodied hand, indoors',
+  });
+  assert.ok(!/\b(?:disconnected limbs?|disembodied limbs?|disembodied hands?|floating limbs?)\b/i.test(negDisembodiedX));
+  assert.ok(!/\b(?:nsfw|explicit)\b/i.test(negDisembodiedX));
+  assert.match(negDisembodiedX, /\blowres\b/);
+
+  // 4. Polisher：单角色槽搭配 disembodied hand/limb 与 crowd/silhouette 时完整保留且不误塞 duo/2people
+  const disembodiedPolished = polishExpandedFrame({
+    frame_id: 'disembodied_single_slot',
+    rating: 'X',
+    base_caption: '1girl, disembodied hand, disembodied limb, crowd, silhouette, indoors',
+    negative_extra: 'lowres',
+    characters: [{ name: '白汐', prompt: 'girl, silver hair, blue eyes', uc: '' }],
+  }, {
+    cardArchive: { characters: [{ name: '白汐', gender: 'female', dna: 'silver hair, blue eyes' }] },
+    promptFormat: 'mixed',
+  });
+  assert.match(disembodiedPolished.base_caption, /\bdisembodied hand\b/);
+  assert.match(disembodiedPolished.base_caption, /\bdisembodied limb\b/);
+  assert.match(disembodiedPolished.base_caption, /\bcrowd\b/);
+  assert.match(disembodiedPolished.base_caption, /\bsilhouette\b/);
+  assert.ok(!/\bduo\b|\b2people\b/i.test(disembodiedPolished.negative_extra));
+
+  // 5. Polisher：单角色槽搭配 surrounded by 与 threesome 时同样识别为显式群像语境
+  const surroundedPolished = polishExpandedFrame({
+    frame_id: 'surrounded_single_slot',
+    rating: 'X',
+    base_caption: '1girl, surrounded by silhouette, threesome, indoors',
+    negative_extra: 'lowres',
+    characters: [{ name: '白汐', prompt: 'girl, silver hair, blue eyes', uc: '' }],
+  }, {
+    cardArchive: { characters: [{ name: '白汐', gender: 'female', dna: 'silver hair, blue eyes' }] },
+    promptFormat: 'mixed',
+  });
+  assert.match(surroundedPolished.base_caption, /\bsurrounded by silhouette\b/);
+  assert.match(surroundedPolished.base_caption, /\bthreesome\b/);
+  assert.ok(!/\bduo\b|\b2people\b/i.test(surroundedPolished.negative_extra));
+});
+
+test('单楼上限 1~4 张全链路验证（UI 四档分段 + 偏好清洗 + Step2/Step3 max_tokens 保底 + 4 帧出图与过滤）', async (t) => {
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  const dirMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-director.js')).href);
+
+  // 1. normalizeMaxFrames 清洗与 tab-director 四档按钮渲染交互
+  assert.equal(sharedMod.normalizeMaxFrames(undefined, 1), 1);
+  assert.equal(sharedMod.normalizeMaxFrames(0, 1), 1);
+  assert.equal(sharedMod.normalizeMaxFrames(3, 1), 3);
+  assert.equal(sharedMod.normalizeMaxFrames(4, 1), 4);
+  assert.equal(sharedMod.normalizeMaxFrames(9, 1), 4);
+
+  const prefsState = { ...sharedMod.DEFAULT_LOCAL_PREFS, maxFrames: 1 };
+  let saveCalls = 0;
+  const dirTab = dirMod.createDirectorTab({
+    deps: {},
+    getState: () => ({ activeJobs: new Map(), inlineErrors: new Map() }),
+    getPrefs: () => prefsState,
+    savePrefs: () => { saveCalls += 1; },
+    getServerConfig: () => ({ activeEngine: 'nai', chains: [], nai: {}, comfyui: {}, llm: { profiles: [], slots: {} } }),
+    saveServerConfig: async () => ({ ok: true }),
+    getActiveEngine: () => 'nai',
+    getAllChains: () => [],
+    getActiveChain: () => ({ id: '2.5d串', name: '2.5D' }),
+    getActiveChain: () => ({ id: 'none', name: '不使用画师串' }),
+    resolveSlotLabel: () => '酒馆主接口',
+    resolveSizeLabel: () => '智能随分镜',
+    showToast: () => {},
+    announce: () => {},
+    render: () => {},
+    syncHeader: () => {},
+  });
+
+  const html1 = dirTab.render();
+  for (const n of [1, 2, 3, 4]) {
+    assert.match(html1, new RegExp(`data-cf-dir-seg="maxFrames" data-val="${n}"`));
+  }
+  const makeBtn = (val) => {
+    const ls = [];
+    return {
+      dataset: { cfDirSeg: 'maxFrames', val: String(val) },
+      addEventListener(evt, fn) { if (evt === 'click') ls.push(fn); },
+      click() { ls.forEach((fn) => fn({ currentTarget: this })); },
+    };
+  };
+  const btn3 = makeBtn(3);
+  const btn4 = makeBtn(4);
+  dirTab.wire({
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === '[data-cf-dir-seg]' ? [btn3, btn4] : []),
+  });
+  btn3.click();
+  assert.equal(prefsState.maxFrames, 3);
+  assert.equal(saveCalls, 1);
+  assert.match(dirTab.render(), /data-cf-dir-seg="maxFrames" data-val="3" aria-pressed="true"/);
+  btn4.click();
+  assert.equal(prefsState.maxFrames, 4);
+  assert.equal(saveCalls, 2);
+  assert.match(dirTab.render(), /data-cf-dir-seg="maxFrames" data-val="4" aria-pressed="true"/);
+
+  // 2. 服务端 normalizeConfig / normalizeStoryboardPlan 放开 1~4 帧
+  const normCfg4 = normalizeConfig({ runtime: { maxImagesPerTurn: 4 } });
+  assert.equal(normCfg4.runtime.maxImagesPerTurn, 4);
+  const normCfgClamp = normalizeConfig({ runtime: { maxImagesPerTurn: 8 } });
+  assert.equal(normCfgClamp.runtime.maxImagesPerTurn, 4);
+
+  // 3. 端到端 4 帧管线 + max_tokens 动态保底验证 + 4 帧砍 2 帧保 2 帧
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-max4-'));
+  const stRoot = path.join(tmpDir, 'st');
+  const cineDir = path.join(stRoot, 'cineframe');
+  await fsp.mkdir(path.join(cineDir, 'worldbooks'), { recursive: true });
+
+  const book4 = {
+    id: 'wb_max4',
+    name: '四帧测试书',
+    boundCards: ['quad_card'],
+    entries: [
+      {
+        id: 'c_su',
+        kind: 'character',
+        enabled: true,
+        name: '苏清寒',
+        gender: 'female',
+        triggerMode: 'keyword',
+        dnaTags: 'long silver hair, blue eyes',
+        defaultUc: 'short hair',
+      },
+      {
+        id: 'c_lin',
+        kind: 'character',
+        enabled: false,
+        name: '林晚',
+        gender: 'female',
+        triggerMode: 'keyword',
+        dnaTags: 'short black hair, red eyes',
+        defaultUc: 'long hair',
+      },
+    ],
+  };
+  await fsp.writeFile(path.join(cineDir, 'worldbooks', 'wb_max4.json'), JSON.stringify(book4, null, 2), 'utf8');
+
+  const step2MaxTokensSeen = [];
+  const step3MaxTokensSeen = [];
+  let comfyPromptCount = 0;
+  let mockSbFrames = [];
+  let mockExpFrames = [];
+
+  const mockSrv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    if (req.url === '/llm/v1/chat/completions') {
+      const parsed = JSON.parse(bodyText);
+      const msgsText = (parsed.messages || []).map((m) => String(m?.content || '')).join('\n');
+      if (msgsText.includes('Visual Storyboard Director')) {
+        step2MaxTokensSeen.push(parsed.max_tokens);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ skipped: false, frames: mockSbFrames }) } }],
+        }));
+        return;
+      }
+      step3MaxTokensSeen.push(parsed.max_tokens);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ frames: mockExpFrames }) } }],
+      }));
+      return;
+    }
+    if (req.url === '/comfy/object_info/CheckpointLoaderSimple') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ CheckpointLoaderSimple: { input: { required: { ckpt_name: [['NoobAI-XL-v1.1.safetensors']] } } } }));
+      return;
+    }
+    if (req.url === '/comfy/object_info/KSampler') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ KSampler: { input: { required: { sampler_name: [['euler_ancestral']], scheduler: [['normal']] } } } }));
+      return;
+    }
+    if (req.url === '/comfy/queue') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ queue_running: [], queue_pending: [] }));
+      return;
+    }
+    if (req.url === '/comfy/prompt') {
+      comfyPromptCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ prompt_id: `q_${comfyPromptCount}` }));
+      return;
+    }
+    if (req.url.startsWith('/comfy/history/')) {
+      const pid = req.url.split('/').pop();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        [pid]: {
+          status: { status_str: 'success', completed: true },
+          outputs: { 9: { images: [{ filename: `${pid}.png`, subfolder: '', type: 'output' }] } },
+        },
+      }));
+      return;
+    }
+    if (req.url.startsWith('/comfy/view')) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(createValidPngBuffer(64, 64));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const port = mockSrv.address().port;
+  const userDirs = {
+    userRoot: stRoot,
+    cineframeDir: cineDir,
+    imagesBaseDir: path.join(stRoot, 'images', 'cineframe'),
+  };
+  await fsp.writeFile(path.join(cineDir, 'config.json'), JSON.stringify({
+    schemaVersion: 4,
+    activeEngine: 'comfyui',
+    triggerScope: 'wb_enabled_solo',
+    cardWorldbookMap: { quad_card: 'wb_max4' },
+    comfyui: { baseUrl: `http://127.0.0.1:${port}/comfy`, workflowMode: 'builtin', steps: 20, cfg: 6 },
+    llm: {
+      activeProfileId: 'mock_llm',
+      profiles: [{
+        id: 'mock_llm',
+        name: 'Mock',
+        providerId: 'openai_compat',
+        protocol: 'openai',
+        baseUrl: `http://127.0.0.1:${port}/llm/v1`,
+        apiKey: 'k',
+        model: 'gpt-4.1',
+        maxTokens: 2400,
+        lockMaxTokens: false,
+      }],
+      slots: { step1: 'mock_llm', writer: 'mock_llm', step2: 'mock_llm', step3: 'mock_llm' },
+    },
+  }, null, 2), 'utf8');
+
+  const { router, server: appSrv } = createMiniExpressRouter(userDirs);
+  await plugin.init(router);
+  const appBase = await startServer(appSrv);
+  t.after(async () => {
+    await plugin.exit();
+    appSrv.closeAllConnections?.();
+    mockSrv.closeAllConnections?.();
+    await Promise.all([
+      new Promise((resolve) => appSrv.close(resolve)),
+      new Promise((resolve) => mockSrv.close(resolve)),
+    ]);
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const api = async (subPath, body) => {
+    const res = await fetch(`${appBase}/api/plugins/cineframe${subPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { statusCode: res.status, data: await res.json() };
+  };
+
+  // 3a. 4 帧全部合法 -> 完整输出 4 帧且 max_tokens >= 6144 保底
+  mockSbFrames = [1, 2, 3, 4].map((i) => ({
+    frame_id: `f${i}`,
+    title: `镜头 ${i}`,
+    anchor_quote: `第${i}句正文。`,
+    rating: 'S',
+    size: '832x1216',
+    subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }],
+  }));
+  mockExpFrames = [1, 2, 3, 4].map((i) => ({
+    frame_id: `F${i}`,
+    base_caption: 'rating:general, 1girl, solo, indoors',
+    characters: [{ name: '苏清寒', gender: 'female', prompt: 'girl, long silver hair, blue eyes' }],
+    negative_extra: 'lowres',
+  }));
+  const run4 = await api('/jobs/run', {
+    cardSlug: 'quad_card',
+    cardName: '四帧卡',
+    targetText: '第1句正文。第2句正文。第3句正文。第4句正文。',
+    maxFrames: 4,
+    characterScope: 'wb_enabled_solo',
+    wait: true,
+  });
+  assert.equal(run4.statusCode, 200);
+  assert.equal(run4.data.completed, true);
+  assert.equal(run4.data.storyboard.frames.length, 4);
+  assert.equal(run4.data.images.length, 4, '单楼 4 帧应完整出 4 张图');
+  assert.equal(comfyPromptCount, 4);
+  assert.ok(step2MaxTokensSeen[0] >= 6144, `4帧 Step 2 max_tokens 应保底 >= 6144，实际 ${step2MaxTokensSeen[0]}`);
+  assert.ok(step3MaxTokensSeen[0] >= 6144, `4帧 Step 3 max_tokens 应保底 >= 6144，实际 ${step3MaxTokensSeen[0]}`);
+
+  // 3b. maxFrames=3 时保底 >= 4096；4 帧含 2 帧违规林晚 -> 砍 2 帧仅留 F1/F2 出 2 图
+  comfyPromptCount = 0;
+  mockSbFrames = [
+    { frame_id: 'f1', title: '苏1', anchor_quote: '第1句正文。', subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }] },
+    { frame_id: 'f2', title: '林2', anchor_quote: '第2句正文。', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] },
+    { frame_id: 'f3', title: '苏3', anchor_quote: '第3句正文。', subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }] },
+    { frame_id: 'f4', title: '林4', anchor_quote: '第4句正文。', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] },
+  ];
+  mockExpFrames = [1, 2].map((i) => ({
+    frame_id: `F${i}`,
+    base_caption: 'rating:general, 1girl, solo, indoors',
+    characters: [{ name: '苏清寒', gender: 'female', prompt: 'girl, long silver hair, blue eyes' }],
+    negative_extra: 'lowres',
+  }));
+  const run3Filter = await api('/jobs/run', {
+    cardSlug: 'quad_card',
+    cardName: '四帧卡',
+    targetText: '第1句正文。第2句正文。第3句正文。第4句正文。',
+    maxFrames: 4,
+    characterScope: 'wb_enabled_solo',
+    wait: true,
+  });
+  assert.equal(run3Filter.data.completed, true);
+  assert.equal(run3Filter.data.storyboard.frames.length, 2);
+  assert.deepEqual(run3Filter.data.storyboard.frames.map((f) => f.frame_id), ['F1', 'F2']);
+  assert.equal(run3Filter.data.images.length, 2);
+
+  // maxFrames=3 验证 >= 4096 保底
+  step2MaxTokensSeen.length = 0;
+  step3MaxTokensSeen.length = 0;
+  mockSbFrames = [1, 2, 3].map((i) => ({
+    frame_id: `f${i}`,
+    title: `苏${i}`,
+    anchor_quote: `第${i}句正文。`,
+    subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }],
+  }));
+  mockExpFrames = [1, 2, 3].map((i) => ({
+    frame_id: `F${i}`,
+    base_caption: 'rating:general, 1girl, solo, indoors',
+    characters: [{ name: '苏清寒', gender: 'female', prompt: 'girl, long silver hair, blue eyes' }],
+    negative_extra: 'lowres',
+  }));
+  const run3 = await api('/jobs/run', {
+    cardSlug: 'quad_card',
+    cardName: '四帧卡',
+    targetText: '第1句正文。第2句正文。第3句正文。',
+    maxFrames: 3,
+    characterScope: 'wb_enabled_solo',
+    wait: true,
+  });
+  assert.equal(run3.data.images.length, 3);
+  assert.ok(step2MaxTokensSeen[0] >= 4096, `3帧 Step 2 max_tokens 应保底 >= 4096，实际 ${step2MaxTokensSeen[0]}`);
+  assert.ok(step3MaxTokensSeen[0] >= 4096, `3帧 Step 3 max_tokens 应保底 >= 4096，实际 ${step3MaxTokensSeen[0]}`);
+});
+
+test('首轮3路捉虫全量回归：防借尸还魂 / 审片台覆写 & isSlotOverride / startStep>=3 守门 / 玩家宏与防覆盖 / 跨书别名与多层括号 / 常规空境性别与UI细节', async (t) => {
+  const {
+    extractCharacterNameKeys,
+    enforceStoryboardCharacterScope,
+    normalizeExpandedPrompt,
+  } = require('../server-plugin/core/schema-guard');
+  const { buildStep3PromptPayload, parseStep3Output, collectMatchedDnaRecords } = require('../server-plugin/core/step3-prompt-expander');
+  const { activateWorldbookContext, convertWorldbookToCardArchive } = require('../server-plugin/core/worldbook-engine');
+  const { polishExpandedFrame } = require('../server-plugin/core/prompt-polisher');
+  const orchestrator = require('../server-plugin/core/orchestrator');
+
+  // --- Bug 5a: extractCharacterNameKeys 多层及嵌套括号 + 不拆括号内文字 ---
+  assert.ok(extractCharacterNameKeys('苏清寒（常服）(Alter)').includes('苏清寒'));
+  assert.ok(extractCharacterNameKeys('Alice (Alter (Summer))').includes('alice'));
+  const assassinKeys = extractCharacterNameKeys('暗中窥视的刺客（盯着苏清寒）');
+  assert.ok(!assassinKeys.includes('苏清寒'), '括号内部文字绝不可拆成独立 key');
+  assert.ok(assassinKeys.includes('暗中窥视的刺客'));
+
+  // --- Bug 5b: Polisher 括号后缀槽名命中 DNA / default_uc / characterGuards ---
+  const bracketArchive = {
+    characters: [{
+      name: '苏清寒',
+      aliases: ['清寒'],
+      gender: 'female',
+      dna: 'long silver hair, amber eyes',
+      default_uc: 'short hair, blue eyes',
+    }],
+  };
+  const polishedBracket = polishExpandedFrame({
+    frame_id: 'F1',
+    base_caption: 'rating:general, 1girl, solo, indoors',
+    characters: [{ name: '苏清寒（师尊）', prompt: 'girl, white hanfu', uc: '' }],
+  }, {
+    cardArchive: bracketArchive,
+    storyboardFrame: { subjects: [{ name: '苏清寒（师尊）', gender: 'female', presence_mode: 'featured', explicit_locks: '持长剑(sword)' }] },
+    worldbookGuards: {
+      characterGuards: {
+        '苏清寒': { protectedTags: ['long silver hair'], stripUcTags: ['blue eyes'] },
+      },
+    },
+  });
+  assert.match(polishedBracket.characters[0].prompt, /long silver hair/);
+  assert.match(polishedBracket.characters[0].prompt, /amber eyes/);
+  assert.match(polishedBracket.characters[0].uc, /short hair/);
+  assert.ok(!/\bblue eyes\b/.test(polishedBracket.characters[0].uc), 'characterGuards.stripUcTags 应精确剥离对应角色 UC');
+
+  // --- Bug 4a & 5c: 空白默认 playerEntry 放行全局书/常规玩家 vs 主书显式 hidden/禁用配置锁死全局覆盖 + 跨书同名别名合并 + 空名角色跳过 ---
+  const primaryHiddenEmpty = {
+    id: 'wb_p_blank',
+    name: '空白主书',
+    playerEntry: { enabled: false, name: '', dnaTags: '', appearanceCn: '', framePreference: 'auto' },
+    entries: [
+      { id: 'e_empty', kind: 'character', enabled: true, name: '', aliases: [] },
+      { id: 'e_su', kind: 'character', enabled: true, name: '苏清寒', aliases: ['清寒'], gender: 'female', dnaTags: 'long silver hair', defaultUc: 'short hair' },
+      { id: 'e_lin', kind: 'character', enabled: false, name: '林晚', aliases: ['晚晚'], gender: 'female', dnaTags: 'short black hair' },
+    ],
+  };
+  const primaryExplicitHidden = {
+    ...primaryHiddenEmpty,
+    id: 'wb_p',
+    name: '主书',
+    playerEntry: { enabled: false, name: '陈默', dnaTags: 'short black hair', framePreference: 'auto' },
+  };
+  const globalWithPlayerAndAlias = {
+    id: 'wb_g',
+    name: '全局书',
+    playerEntry: { enabled: true, name: 'GlobalHero', dnaTags: 'blonde hair, green eyes', framePreference: 'featured' },
+    entries: [
+      { id: 'e_su_g', kind: 'character', enabled: true, name: '苏清寒', aliases: ['师尊'], gender: 'female', dnaTags: 'long silver hair' },
+    ],
+  };
+  const wbCtxBlankPassGlobal = activateWorldbookContext({
+    primaryBook: primaryHiddenEmpty,
+    globalBooks: [globalWithPlayerAndAlias],
+    input: { targetText: '师尊正在院中等候玩家。', userPersonaName: '陈默' },
+  });
+  assert.equal(wbCtxBlankPassGlobal.resolvedArchive.player.enabled, true, '未配置空白默认主书 playerEntry 不得锁死玩家');
+  assert.equal(wbCtxBlankPassGlobal.resolvedArchive.player.name, 'GlobalHero', '空白默认主书应放行全局附加书 playerEntry');
+  assert.equal(wbCtxBlankPassGlobal.resolvedArchive.player.framePreference, 'featured');
+
+  const wbCtxBlankAlone = activateWorldbookContext({
+    primaryBook: primaryHiddenEmpty,
+    globalBooks: [],
+    input: { targetText: '苏清寒看着陈默。', userPersonaName: '陈默' },
+  });
+  assert.equal(wbCtxBlankAlone.resolvedArchive.player.enabled, true);
+  assert.equal(wbCtxBlankAlone.resolvedArchive.player.framePreference, 'auto');
+
+  const wbCtxMerged = activateWorldbookContext({
+    primaryBook: primaryExplicitHidden,
+    globalBooks: [globalWithPlayerAndAlias],
+    input: { targetText: '师尊正在院中等候玩家。', userPersonaName: '陈默' },
+  });
+  assert.equal(wbCtxMerged.enabledRoster.length, 1, '空名角色条目绝不可进入 enabledRoster');
+  assert.ok(wbCtxMerged.enabledRoster[0].aliases.includes('师尊'));
+  const suArchiveChar = wbCtxMerged.resolvedArchive.characters.find((c) => c.name === '苏清寒');
+  assert.ok(suArchiveChar?.aliases?.includes('师尊'), '跨书同名合并别名必须同步进 resolvedArchive.characters');
+  assert.equal(wbCtxMerged.resolvedArchive.player.enabled, false, '主书已填写玩家且显式禁用(enabled=false)绝不可被全局书覆盖');
+  assert.equal(wbCtxMerged.resolvedArchive.player.framePreference, 'hidden');
+
+  const convHidden = convertWorldbookToCardArchive({
+    id: 'wb_conv_hidden',
+    name: '测试',
+    playerEntry: { enabled: true, name: '', dnaTags: '', framePreference: 'hidden' },
+    entries: [],
+  });
+  assert.equal(convHidden.player.enabled, false);
+  assert.equal(convHidden.player.framePreference, 'hidden');
+
+  // {{user}} 宏回退与通用代称识别
+  const wbUserMacro = activateWorldbookContext({
+    primaryBook: {
+      id: 'wb_macro',
+      name: '宏测试',
+      playerEntry: { enabled: true, name: '{{user}}', dnaTags: 'short black hair, brown eyes', framePreference: 'featured' },
+      entries: [
+        { id: 'e_su', kind: 'character', enabled: true, name: '苏清寒', gender: 'female', dnaTags: 'long silver hair' },
+      ],
+    },
+    input: { targetText: '苏清寒看着陈默。', userPersonaName: '陈默' },
+  });
+  assert.equal(wbUserMacro.resolvedArchive.player.name, '陈默');
+  const matchedPlayerDna = collectMatchedDnaRecords({
+    frames: [{ frame_id: 'F1', subjects: [{ name: '玩家', gender: 'male', presence_mode: 'featured' }] }],
+  }, wbUserMacro.resolvedArchive);
+  assert.ok(matchedPlayerDna.some((c) => c.dna.includes('short black hair')), '玩家未写明真名代称 "玩家" 也必须匹配到 player DNA');
+
+  // --- Bug 1 & Bug 5d: 合写名拦截 + 防借尸还魂（Step 3 强对齐与 base_caption 剥离双人词） ---
+  const rawSbMixed = {
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      anchor_quote: '苏清寒与林晚并肩站在窗前。',
+      camera: { shot: 'cowboy shot', composition: '双人并立构图，苏清寒与林晚同框' },
+      interaction_desc: '苏清寒牵着林晚的手',
+      vault_queries: { pose: '苏清寒站姿, 林晚牵手', expression: '林晚微笑', camera_lighting: '暖光', wardrobe_scene: '窗边' },
+      subjects: [
+        { name: '苏清寒/林晚', gender: 'female', presence_mode: 'featured' },
+        { name: '林晚', gender: 'female', presence_mode: 'featured' },
+        { name: '玩家', gender: 'male', presence_mode: 'featured' },
+      ],
+    }],
+  };
+  const scopedSb = enforceStoryboardCharacterScope(rawSbMixed, {
+    triggerScope: 'wb_enabled_solo',
+    worldbookCtx: wbCtxMerged,
+    cardArchive: wbCtxMerged.resolvedArchive,
+  });
+  assert.equal(scopedSb.skipped, false);
+  assert.deepEqual(scopedSb.frames[0].subjects.map((s) => s.name), ['苏清寒'], '合写名 "苏清寒/林晚" 应清洗为 "苏清寒"，且 hidden 玩家 "玩家" 与黑名单 "林晚" 均被剔除');
+  assert.ok(scopedSb.frames[0]._strippedSubjects.includes('林晚'));
+  assert.ok(!scopedSb.frames[0].vault_queries.pose.includes('林晚'));
+
+  const s3PromptSpec = buildStep3PromptPayload(scopedSb, wbCtxMerged.resolvedArchive, {}, '', {
+    worldbookCtx: wbCtxMerged,
+    triggerScope: 'wb_enabled_solo',
+  });
+  assert.match(s3PromptSpec.userPrompt, /角色入轨严格守则/);
+  assert.match(s3PromptSpec.userPrompt, /林晚/);
+
+  // 模拟 Step 3 LLM 擅自复活林晚并在 base_caption 残留 2girls, duo, two girls
+  const parsedS3 = parseStep3Output(JSON.stringify({
+    frames: [{
+      frame_id: 'F1',
+      base_caption: 'rating:general, 2girls, duo, two girls, cowboy shot, indoors',
+      characters: [
+        { name: '林晚', gender: 'female', prompt: 'girl, short black hair, red eyes' },
+        { name: '苏清寒', gender: 'female', prompt: 'girl, white hanfu' },
+      ],
+      negative_extra: 'lowres',
+    }],
+  }), scopedSb, wbCtxMerged.resolvedArchive, {
+    worldbookCtx: wbCtxMerged,
+    triggerScope: 'wb_enabled_solo',
+  });
+  assert.equal(parsedS3.frames[0].characters.length, 1, 'Step 3 复活的林晚轨必须被强制裁除');
+  assert.equal(parsedS3.frames[0].characters[0].name, '苏清寒');
+  assert.ok(!/\b(?:2girls|duo|two girls)\b/i.test(parsedS3.frames[0].base_caption), `base_caption 不可残留双人词: ${parsedS3.frames[0].base_caption}`);
+  assert.match(parsedS3.frames[0].base_caption, /\b1girl\b/);
+  assert.match(parsedS3.frames[0].base_caption, /\bsolo\b/);
+
+  // --- Bug 6a: characters_only 空境拦截 & female_only/male_only 性别拦截 ---
+  const emptyScenerySb = { skipped: false, frames: [{ frame_id: 'f1', subjects: [] }] };
+  assert.equal(enforceStoryboardCharacterScope(emptyScenerySb, { triggerScope: 'characters_only' }).skipped, true);
+  assert.equal(enforceStoryboardCharacterScope(emptyScenerySb, { triggerScope: 'female_only' }).skipped, true);
+  const maleOnlyInFemaleScope = {
+    skipped: false,
+    frames: [{ frame_id: 'f1', subjects: [{ name: '沈墨', gender: 'male', presence_mode: 'featured' }] }],
+  };
+  assert.equal(enforceStoryboardCharacterScope(maleOnlyInFemaleScope, { triggerScope: 'female_only' }).skipped, true);
+  assert.equal(enforceStoryboardCharacterScope(maleOnlyInFemaleScope, { triggerScope: 'male_only' }).skipped, false);
+
+  // --- Bug 2b: isSlotOverride 豁免语义 ---
+  const propSlotRes = enforceStoryboardCharacterScope(emptyScenerySb, {
+    triggerScope: 'wb_enabled_solo',
+    worldbookCtx: wbCtxMerged,
+    cardArchive: wbCtxMerged.resolvedArchive,
+    isSlotOverride: true,
+    hasExplicitScopeOverride: false,
+  });
+  assert.equal(propSlotRes.skipped, false, '具名覆写槽未显式指定范围时，空境道具特写不被全局 wb_enabled_solo 误杀');
+  const propSlotExplicitRes = enforceStoryboardCharacterScope(emptyScenerySb, {
+    triggerScope: 'wb_enabled_solo',
+    worldbookCtx: wbCtxMerged,
+    cardArchive: wbCtxMerged.resolvedArchive,
+    isSlotOverride: true,
+    hasExplicitScopeOverride: true,
+  });
+  assert.equal(propSlotExplicitRes.skipped, true, '具名覆写槽显式指定 wb_enabled_solo 时严格执行');
+
+  // --- Bug 3: startStep: 3 / buildStagePrompt / parseStageOutput(3) / recordRecentShots 隔离 ---
+  const tmpOrchDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-bug3-'));
+  const orchCine = path.join(tmpOrchDir, 'cineframe');
+  await fsp.mkdir(path.join(orchCine, 'worldbooks'), { recursive: true });
+  await fsp.writeFile(path.join(orchCine, 'worldbooks', 'wb_p.json'), JSON.stringify(primaryHiddenEmpty, null, 2), 'utf8');
+  await fsp.writeFile(path.join(orchCine, 'config.json'), JSON.stringify({
+    schemaVersion: 4,
+    triggerScope: 'wb_enabled_solo',
+    cardWorldbookMap: { bug3_card: 'wb_p' },
+  }, null, 2), 'utf8');
+  const orchUserDirs = { userRoot: tmpOrchDir, cineframeDir: orchCine, imagesBaseDir: path.join(tmpOrchDir, 'images') };
+  t.after(async () => fsp.rm(tmpOrchDir, { recursive: true, force: true }));
+
+  const emptyTargetPrompt = orchestrator.buildStagePrompt({
+    step: 2,
+    payload: { cardSlug: 'bug3_card', targetText: '   ' },
+    userDirs: orchUserDirs,
+  });
+  assert.equal(emptyTargetPrompt.skip, true);
+  assert.equal(emptyTargetPrompt.skipped, true);
+
+  const s3SkipPrompt = orchestrator.buildStagePrompt({
+    step: 3,
+    payload: {
+      cardSlug: 'bug3_card',
+      characterScope: 'wb_enabled_solo',
+      storyboard: {
+        skipped: false,
+        frames: [{ frame_id: 'f1', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] }],
+      },
+    },
+    userDirs: orchUserDirs,
+  });
+  assert.equal(s3SkipPrompt.skip, true);
+  assert.equal(s3SkipPrompt.skipped, true);
+
+  const s3ParseRes = await orchestrator.parseStageOutput({
+    step: 3,
+    rawOutput: JSON.stringify({
+      frames: [{
+        frame_id: 'F1',
+        base_caption: 'rating:general, 2girls, duo, indoors',
+        characters: [
+          { name: '林晚', gender: 'female', prompt: 'girl, short black hair' },
+          { name: '苏清寒', gender: 'female', prompt: 'girl, long silver hair' },
+        ],
+      }],
+    }),
+    payload: {
+      cardSlug: 'bug3_card',
+      characterScope: 'wb_enabled_solo',
+      storyboard: {
+        skipped: false,
+        frames: [{
+          frame_id: 'f1',
+          subjects: [
+            { name: '苏清寒', gender: 'female', presence_mode: 'featured' },
+            { name: '林晚', gender: 'female', presence_mode: 'featured' },
+          ],
+        }],
+      },
+    },
+    userDirs: orchUserDirs,
+  });
+  assert.equal(s3ParseRes.skipped, false);
+  assert.equal(s3ParseRes.expandedFrames[0].characters.length, 1);
+  assert.equal(s3ParseRes.expandedFrames[0].characters[0].name, '苏清寒');
+
+  const start3Job = orchestrator.startJob({
+    cardSlug: 'bug3_card',
+    startStep: 3,
+    stopAfterStep: 4,
+    characterScope: 'wb_enabled_solo',
+    storyboard: {
+      skipped: false,
+      frames: [{ frame_id: 'f1', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] }],
+    },
+  }, orchUserDirs);
+  const finishedStart3 = await orchestrator.waitForJob(start3Job.id);
+  assert.equal(finishedStart3.status, 'skipped');
+  assert.equal(finishedStart3.skipped, true);
+
+  // after_step2 暂停前不得污染 sessionRecentShots（暂停确认前再建 Step2 提示词不应含未确认镜头的近期已用镜头记录）
+  const tmpPauseDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-pause-recent-'));
+  const pauseCine = path.join(tmpPauseDir, 'cineframe');
+  await fsp.mkdir(path.join(pauseCine, 'worldbooks'), { recursive: true });
+  await fsp.writeFile(path.join(pauseCine, 'worldbooks', 'wb_p.json'), JSON.stringify(primaryHiddenEmpty, null, 2), 'utf8');
+  const mockPauseSrv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            skipped: false,
+            frames: [{
+              frame_id: 'f1',
+              anchor_quote: '苏清寒独坐窗边。',
+              camera: { shot: 'extreme close-up', angle: 'dutch angle' },
+              subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }],
+            }],
+          }),
+        },
+      }],
+    }));
+  });
+  await new Promise((resolve) => mockPauseSrv.listen(0, '127.0.0.1', resolve));
+  const pausePort = mockPauseSrv.address().port;
+  t.after(async () => {
+    mockPauseSrv.closeAllConnections?.();
+    await new Promise((resolve) => mockPauseSrv.close(resolve));
+    await fsp.rm(tmpPauseDir, { recursive: true, force: true });
+  });
+  await fsp.writeFile(path.join(pauseCine, 'config.json'), JSON.stringify({
+    schemaVersion: 4,
+    reviewPauseStage: 'after_step2',
+    cardWorldbookMap: { pause_recent_card: 'wb_p' },
+    llm: {
+      activeProfileId: 'p_mock',
+      profiles: [{ id: 'p_mock', name: 'Mock', providerId: 'openai_compat', protocol: 'openai', baseUrl: `http://127.0.0.1:${pausePort}/v1`, apiKey: 'k', model: 'm' }],
+      slots: { step2: 'p_mock' },
+    },
+  }, null, 2), 'utf8');
+  const pauseDirs = { userRoot: tmpPauseDir, cineframeDir: pauseCine, imagesBaseDir: path.join(tmpPauseDir, 'images') };
+  const pauseJob = orchestrator.startJob({
+    cardSlug: 'pause_recent_card',
+    targetText: '苏清寒独坐窗边。',
+    startStep: 1,
+    stopAfterStep: 4,
+    chatId: 'chat_pause_test',
+  }, pauseDirs);
+  const pausedDone = await orchestrator.waitForJob(pauseJob.id);
+  assert.equal(pausedDone.status, 'paused');
+  const nextStep2Spec = orchestrator.buildStagePrompt({
+    step: 2,
+    payload: { cardSlug: 'pause_recent_card', targetText: '苏清寒抬头看过来。', chatId: 'chat_pause_test' },
+    userDirs: pauseDirs,
+  });
+  assert.ok(!nextStep2Spec.promptSpec.userPrompt.includes('近期已用镜头记录'), 'after_step2 审片未确认前不得污染 sessionRecentShots');
+
+  // --- Bug 2a & 3b: 前端 workbenchMgr 保留 slotOverrides + tavern_host 0帧 skipped 端到端闭环 ---
+  const clientMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  const { resetRuntimeModeForTests, bootstrap, state } = clientMod;
+  resetRuntimeModeForTests();
+
+  const savedWin = globalThis.window;
+  const savedDoc = globalThis.document;
+  const savedLocalStorage = globalThis.localStorage;
+  t.after(() => {
+    resetRuntimeModeForTests();
+    if (savedWin === undefined) delete globalThis.window;
+    else globalThis.window = savedWin;
+    if (savedDoc === undefined) delete globalThis.document;
+    else globalThis.document = savedDoc;
+    if (savedLocalStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = savedLocalStorage;
+  });
+
+  const lsMap = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => { lsMap.set(k, String(v)); },
+    removeItem: (k) => { lsMap.delete(k); },
+  };
+  const chatArr = [
+    { is_user: true, mes: '你好' },
+    {
+      is_user: false,
+      mes: '林晚独自在院中练剑。',
+      swipe_id: 0,
+      extra: {
+        cineframe: {
+          __uid: 'uid_m1',
+          swipes: {
+            0: {
+              slots: [{
+                slotGroupId: 'forum_pin',
+                targetTextOverride: '定制置顶插槽正文',
+                sizeModeOverride: '1216x832',
+                characterScopeOverride: 'wb_enabled_focus',
+                versions: [],
+              }],
+            },
+          },
+        },
+      },
+    },
+  ];
+  const mockStCtx = {
+    chatId: 'chat_bug2_bug3',
+    chat: chatArr,
+    characters: [{ name: '测试卡', avatar: 'test_card.png' }],
+    this_chid: 0,
+    extensionSettings: {
+      cineframe: {
+        characterScope: 'wb_enabled_solo',
+        pauseMode: 'none',
+        maxFrames: 2,
+      },
+    },
+    saveSettingsDebounced: () => {},
+    saveChat: async () => {},
+    eventSource: { on: () => {} },
+    event_types: { MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', CHAT_CHANGED: 'CHAT_CHANGED' },
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'test-token' }),
+  };
+  let generateRawCalls = 0;
+  mockStCtx.generateRaw = async () => {
+    generateRawCalls += 1;
+    return JSON.stringify({
+      skipped: false,
+      frames: [{ frame_id: 'f1', anchor_quote: '林晚独自在院中练剑。', subjects: [{ name: '林晚', gender: 'female', presence_mode: 'featured' }] }],
+    });
+  };
+  const noopEl = () => ({
+    id: '',
+    className: '',
+    style: { setProperty() {} },
+    dataset: {},
+    children: [],
+    isConnected: false,
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild() {},
+    insertBefore() {},
+    replaceChildren() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 36, height: 36 }),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    remove() {},
+  });
+  globalThis.document = {
+    readyState: 'complete',
+    body: noopEl(),
+    getElementById: () => null,
+    createElement: () => {
+      const el = noopEl();
+      el.attachShadow = () => noopEl();
+      return el;
+    },
+    addEventListener() {},
+    querySelectorAll: () => [],
+  };
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    SillyTavern: { getContext: () => mockStCtx },
+    TavernHelper: { generateRaw: mockStCtx.generateRaw },
+    CineFrame: {
+      collectCardBundle: async () => ({
+        cardSlug: 'bug2_card',
+        cardName: '测试卡',
+        worldbookEntries: [],
+      }),
+      collectTurnContext: async ({ mesId: mId, swipeId: sId }) => ({
+        mesId: mId,
+        swipeId: sId ?? 0,
+        chatId: 'chat_bug2_bug3',
+        targetText: '林晚独自在院中练剑。',
+        historyText: '',
+        stateVars: {},
+        mvuStateSummary: '',
+        userDemand: '',
+        cardBundle: {
+          cardSlug: 'bug2_card',
+          cardName: '测试卡',
+          worldbookEntries: [],
+        },
+      }),
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  };
+
+  // 使用直接测试 tab-worldbook UI 的 switch 属性与 hint 文案
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  const wbMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-worldbook.js')).href);
+  const wbPrefs = { ...sharedMod.DEFAULT_LOCAL_PREFS, characterScope: 'wb_enabled_solo' };
+  const bookZeroEnabled = {
+    id: 'wb_zero',
+    name: '零勾选书',
+    entries: [{ id: 'c1', kind: 'character', enabled: false, name: '苏清寒', gender: 'female' }],
+  };
+  const wbStateObj = {
+    activeJobs: new Map(),
+    inlineErrors: new Map(),
+    worldbooks: [bookZeroEnabled],
+    editingWorldbook: bookZeroEnabled,
+    activeWorldbook: bookZeroEnabled,
+    currentCardBundle: { cardSlug: 'bug2_card', cardName: '测试卡' },
+    writerKnowledgeModules: [],
+    wbDirty: false,
+  };
+  const wbTabTest = wbMod.createWorldbookTab({
+    deps: {},
+    getState: () => wbStateObj,
+    getPrefs: () => wbPrefs,
+    savePrefs: () => {},
+    getServerConfig: () => ({ activeEngine: 'nai', chains: [], nai: {}, comfyui: {}, llm: { profiles: [], slots: {} } }),
+    saveServerConfig: async () => ({ ok: true }),
+    getWriterPresetsAll: () => [],
+    getActiveWriterPreset: () => null,
+    getAllChains: () => [],
+    showToast: () => {},
+    announce: () => {},
+    render: () => {},
+    syncHeader: () => {},
+  });
+  const wbZeroHtml = wbTabTest.render();
+  assert.ok(!/<input id="cf-wb-scope-switch"[^>]*\s+switch(?=\s|>)/i.test(wbZeroHtml), '#cf-wb-scope-switch 不得携带 bare switch 属性');
+  assert.match(wbZeroHtml, /<input id="cf-wb-scope-switch"[^>]*role="switch"/);
+  assert.match(wbZeroHtml, /当前无已勾选角色，出图时将自动回退为仅有人物登场时/);
+  wbStateObj.wbDirty = true;
+  const wbDirtyHtml = wbTabTest.render();
+  assert.match(wbDirtyHtml, /勾选改动请保存世界书后生效/);
+
+  // 验证 index.js 中的 workbenchMgr 回调代码包含 resolveSlotOverrides
+  const indexSrc = await fsp.readFile(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')), 'utf8');
+  for (const cbName of ['onContinueFromStep2', 'onRerunStep2', 'onContinueFromStep3', 'onRerunStep3']) {
+    const idx = indexSrc.indexOf(`${cbName}:`);
+    assert.ok(idx > 0, `必须存在 ${cbName}`);
+    const block = indexSrc.slice(idx, idx + 360);
+    const ovPos = block.indexOf('resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId)');
+    const cancelPos = block.indexOf('cancelJobById(jobId)');
+    assert.ok(ovPos > 0 && cancelPos > ovPos, `${cbName} 必须在 cancelJobById 之前调用 resolveSlotOverrides`);
+    assert.ok(block.includes('...overrides'), `${cbName} 必须透传 ...overrides`);
+  }
+
+  // 端到端 tavern_host executePipeline 0 帧 skipped 闭环验证
+  const savedFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = savedFetch; });
+  const stHostFiles = new Map();
+  const { createLocalBackend } = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/local-backend.js')).href);
+  const hostLocalBackend = createLocalBackend({
+    fetchImpl: async (input, init = {}) => {
+      const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (urlStr.startsWith('file://')) {
+        const buf = await fsp.readFile(new URL(urlStr));
+        return new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+      }
+      if (urlStr === '/api/files/upload' && method === 'POST') {
+        const body = JSON.parse(init.body);
+        stHostFiles.set(body.name, Buffer.from(body.data, 'base64').toString('utf8'));
+        return new Response(JSON.stringify({ path: `user/files/${body.name}` }), { status: 200 });
+      }
+      if (urlStr.startsWith('/user/files/') && method === 'GET') {
+        const name = urlStr.slice('/user/files/'.length).split('?')[0];
+        if (!stHostFiles.has(name)) return new Response('Not Found', { status: 404 });
+        return new Response(stHostFiles.get(name), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+  await hostLocalBackend.initLocalBackend();
+  await hostLocalBackend.dispatchApiRequest('/worldbooks', {
+    method: 'POST',
+    body: { ...primaryHiddenEmpty, id: 'wb_p', boundCards: ['bug2_card'] },
+  });
+  await hostLocalBackend.dispatchApiRequest('/worldbooks/bind', {
+    method: 'POST',
+    body: { cardSlug: 'bug2_card', cardName: '测试卡', bookId: 'wb_p', action: 'bind' },
+  });
+
+  globalThis.fetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    if (urlStr === '/api/plugins/cineframe/health') {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (urlStr.startsWith('/api/plugins/cineframe/')) {
+      const subPath = urlStr.slice('/api/plugins/cineframe'.length);
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      const out = await hostLocalBackend.dispatchApiRequest(subPath, { method: init.method || 'GET', body });
+      return new Response(JSON.stringify(out), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  state.serverConfig.activeEngine = 'comfyui';
+  state.serverConfig.llm.slots = { writer: 'tavern_host', step1: 'tavern_host', step2: 'tavern_host', step3: 'tavern_host' };
+  const hostPipeRes = await clientMod.executePipeline({
+    mesId: 1,
+    swipeId: 0,
+    characterScope: 'wb_enabled_solo',
+    startStep: 1,
+    stopAfterStep: 4,
+    pauseModeOverride: 'none',
+  });
+  assert.equal(hostPipeRes.skipped, true, `tavern_host 全流程过滤为 0 帧后 executePipeline 必须 cleanly skipped，实际: ${JSON.stringify(hostPipeRes)}`);
+  assert.equal(generateRawCalls, 1, 'tavern_host Step 2 过滤为 0 帧后绝不触发 Step 3 generateRaw');
+  void bootstrap;
+});
+
+test('终审3项收口回归：drawSlot默认单帧 / Step4 i/N进度前缀与超时扩容 / 异性降单人1boy/1girl剥离与正则边界', async (t) => {
+  const {
+    enforceStoryboardCharacterScope,
+    normalizeExpandedPrompt,
+  } = require('../server-plugin/core/schema-guard');
+  const orchestrator = require('../server-plugin/core/orchestrator');
+
+  // 1. 异性双人降单人时异侧 1boy/1girl 剥离 & A-and-B / a couple of 正则边界
+  const mixedSb = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [
+        { name: '苏清寒', gender: 'female', presence_mode: 'featured' },
+        { name: '玩家', gender: 'male', presence_mode: 'featured' },
+      ],
+    }],
+  }, {
+    triggerScope: 'wb_enabled_solo',
+    worldbookCtx: { enabledRoster: [{ name: '苏清寒', aliases: [] }], disabledRoster: [] },
+    cardArchive: {
+      characters: [{ name: '苏清寒', gender: 'female', dna: 'long silver hair' }],
+      player: { enabled: false, name: '陈默', framePreference: 'hidden' },
+    },
+  });
+  const expFemaleOnly = normalizeExpandedPrompt({
+    frames: [{
+      frame_id: 'F1',
+      base_caption: 'rating:general, 1girl, 1boy, couple, woman holding a couple of books, indoors',
+      characters: [{ name: '苏清寒', gender: 'female', prompt: 'girl, white dress' }],
+    }],
+  }, mixedSb, { characters: [{ name: '苏清寒', gender: 'female', dna: 'long silver hair' }] });
+  assert.ok(!/\b1boy\b/i.test(expFemaleOnly.frames[0].base_caption), `女性单人帧不得残留 1boy: ${expFemaleOnly.frames[0].base_caption}`);
+  assert.match(expFemaleOnly.frames[0].base_caption, /\ba couple of books\b/, '不得误剥 a couple of books');
+  assert.ok(!/(?:^|,\s*)couple(?:\s*,|$)/i.test(expFemaleOnly.frames[0].base_caption), '独立 couple 词必须剥离');
+
+  const maleSb = {
+    skipped: false,
+    frames: [{ frame_id: 'F1', subjects: [{ name: '沈墨', gender: 'male', presence_mode: 'featured' }], _strippedSubjects: ['林晚'] }],
+  };
+  const expMaleOnly = normalizeExpandedPrompt({
+    frames: [{
+      frame_id: 'F1',
+      base_caption: 'rating:general, 1girl, 1boy, indoors',
+      characters: [{ name: '沈墨', gender: 'male', prompt: 'boy, black coat' }],
+    }],
+  }, maleSb, { characters: [{ name: '沈墨', gender: 'male', dna: 'short black hair' }] });
+  assert.ok(!/\b1girl\b/i.test(expMaleOnly.frames[0].base_caption), `男性单人帧不得残留 1girl: ${expMaleOnly.frames[0].base_caption}`);
+  assert.match(expMaleOnly.frames[0].base_caption, /\b1boy\b/);
+
+  // A-and-B 不被 \s+and\s+ 误拆
+  const hyphenNameRes = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [
+        { name: 'A-and-B', gender: 'female', presence_mode: 'featured' },
+        { name: '林晚', gender: 'female', presence_mode: 'featured' },
+      ],
+    }],
+  }, {
+    triggerScope: 'all',
+    worldbookCtx: { enabledRoster: [], disabledRoster: [{ name: '林晚', aliases: [] }] },
+  });
+  assert.deepEqual(hyphenNameRes.frames[0].subjects.map((s) => s.name), ['A-and-B']);
+
+  // 2. 服务端 normalizeStageInput：isSlotOverride 未显式传 maxFrames 时默认 1，显式传时尊重
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-closure-'));
+  const cineDir = path.join(tmpDir, 'cineframe');
+  await fsp.mkdir(path.join(cineDir, 'worldbooks'), { recursive: true });
+  await fsp.writeFile(path.join(cineDir, 'config.json'), JSON.stringify({
+    schemaVersion: 4,
+    runtime: { maxImagesPerTurn: 4 },
+    activeEngine: 'comfyui',
+  }, null, 2), 'utf8');
+  const uDirs = { userRoot: tmpDir, cineframeDir: cineDir, imagesBaseDir: path.join(tmpDir, 'images') };
+  t.after(async () => fsp.rm(tmpDir, { recursive: true, force: true }));
+
+  const s2DefaultOverride = orchestrator.buildStagePrompt({
+    step: 2,
+    payload: { cardSlug: 'c1', isSlotOverride: true, targetText: '道具特写正文', targetTextOverride: '道具特写正文' },
+    userDirs: uDirs,
+  });
+  assert.equal(s2DefaultOverride.promptSpec.maxFrames, 1, 'isSlotOverride 未显式指定 maxFrames 时默认锁定 1');
+
+  const s2ExplicitOverride = orchestrator.buildStagePrompt({
+    step: 2,
+    payload: { cardSlug: 'c1', isSlotOverride: true, targetText: '道具特写正文', targetTextOverride: '道具特写正文', maxFrames: 2 },
+    userDirs: uDirs,
+  });
+  assert.equal(s2ExplicitOverride.promptSpec.maxFrames, 2, 'isSlotOverride 显式指定 maxFrames=2 时尊重 2');
+
+  // 3. Step 4 多帧进度子事件必须保留 i/N 前缀供悬浮球显示
+  const mockComfySrv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    if (req.url === '/comfy/object_info/CheckpointLoaderSimple') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ CheckpointLoaderSimple: { input: { required: { ckpt_name: [['NoobAI-XL-v1.1.safetensors']] } } } }));
+      return;
+    }
+    if (req.url === '/comfy/object_info/KSampler') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ KSampler: { input: { required: { sampler_name: [['euler_ancestral']], scheduler: [['normal']] } } } }));
+      return;
+    }
+    if (req.url === '/comfy/queue') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ queue_running: [], queue_pending: [] }));
+      return;
+    }
+    if (req.url === '/comfy/prompt') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ prompt_id: `cp_${Math.random().toString(36).slice(2, 6)}` }));
+      return;
+    }
+    if (req.url.startsWith('/comfy/history/')) {
+      const pid = req.url.split('/').pop();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        [pid]: {
+          status: { status_str: 'success', completed: true },
+          outputs: { 9: { images: [{ filename: 'out.png', subfolder: '', type: 'output' }] } },
+        },
+      }));
+      return;
+    }
+    if (req.url.startsWith('/comfy/view')) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(createValidPngBuffer(64, 64));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockComfySrv.listen(0, '127.0.0.1', resolve));
+  const cPort = mockComfySrv.address().port;
+  t.after(async () => {
+    mockComfySrv.closeAllConnections?.();
+    await new Promise((resolve) => mockComfySrv.close(resolve));
+  });
+  await fsp.writeFile(path.join(cineDir, 'config.json'), JSON.stringify({
+    schemaVersion: 4,
+    activeEngine: 'comfyui',
+    comfyui: { baseUrl: `http://127.0.0.1:${cPort}/comfy`, workflowMode: 'builtin', steps: 20, cfg: 6 },
+  }, null, 2), 'utf8');
+
+  const step4Msgs = [];
+  const onProg = (evt) => {
+    if (evt?.event === 'job_progress' && evt?.data?.step === 4) {
+      step4Msgs.push(String(evt.data.progressText || evt.data.message || ''));
+    }
+  };
+  orchestrator.eventBus.on('sse', onProg);
+  t.after(() => orchestrator.eventBus.off('sse', onProg));
+
+  const j4 = orchestrator.startJob({
+    cardSlug: 'c_prog',
+    startStep: 4,
+    stopAfterStep: 4,
+    storyboard: {
+      skipped: false,
+      frames: [
+        { frame_id: 'F1', title: '一' },
+        { frame_id: 'F2', title: '二' },
+        { frame_id: 'F3', title: '三' },
+      ],
+    },
+    expandedFrames: [
+      { frame_id: 'F1', base_caption: '1girl, solo, indoors', characters: [{ name: 'A', prompt: 'girl' }] },
+      { frame_id: 'F2', base_caption: '1girl, solo, indoors', characters: [{ name: 'A', prompt: 'girl' }] },
+      { frame_id: 'F3', base_caption: '1girl, solo, indoors', characters: [{ name: 'A', prompt: 'girl' }] },
+    ],
+  }, uDirs);
+  const j4Res = await orchestrator.waitForJob(j4.id);
+  assert.equal(j4Res.status, 'completed');
+  assert.ok(step4Msgs.some((m) => m.includes('2/3') && !m.includes('正在绘制第 2/3 帧')), `Step 4 子引擎进度消息应保留 2/3 前缀: ${JSON.stringify(step4Msgs)}`);
+  assert.ok(step4Msgs.some((m) => m.includes('3/3')), `Step 4 进度消息应包含 3/3: ${JSON.stringify(step4Msgs)}`);
+
+  // 4. 前端 drawSlot 默认锁定 maxFrames=1（即便全局 prefs.maxFrames=4）+ shared.js /jobs/run 900000ms 超时 + waitForServerJobCompletion 源码心跳扩容
+  const clientMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  const { resetRuntimeModeForTests, drawSlot, state } = clientMod;
+  resetRuntimeModeForTests();
+
+  const savedWin = globalThis.window;
+  const savedDoc = globalThis.document;
+  const savedLs = globalThis.localStorage;
+  const savedFetch = globalThis.fetch;
+  t.after(() => {
+    resetRuntimeModeForTests();
+    globalThis.fetch = savedFetch;
+    if (savedWin === undefined) delete globalThis.window;
+    else globalThis.window = savedWin;
+    if (savedDoc === undefined) delete globalThis.document;
+    else globalThis.document = savedDoc;
+    if (savedLs === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = savedLs;
+  });
+
+  const ls = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+    setItem: (k, v) => ls.set(k, String(v)),
+    removeItem: (k) => ls.delete(k),
+  };
+  const chat = [
+    { is_user: true, mes: 'hi' },
+    { is_user: false, mes: '正文', swipe_id: 0, extra: {} },
+  ];
+  const stCtx = {
+    chatId: 'chat_drawslot_1',
+    chat,
+    characters: [{ name: '卡', avatar: 'c.png' }],
+    this_chid: 0,
+    extensionSettings: { cineframe: { maxFrames: 4, pauseMode: 'none' } },
+    saveSettingsDebounced: () => {},
+    saveChat: async () => {},
+    eventSource: { on: () => {} },
+    event_types: {},
+  };
+  const noopEl = () => ({
+    id: '', className: '', style: { setProperty() {} }, dataset: {}, children: [], isConnected: false,
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    appendChild() {}, insertBefore() {}, replaceChildren() {},
+    addEventListener() {}, removeEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 36, height: 36 }),
+    remove() {},
+  });
+  globalThis.document = {
+    readyState: 'complete',
+    body: noopEl(),
+    getElementById: () => null,
+    createElement: () => { const el = noopEl(); el.attachShadow = () => noopEl(); return el; },
+    addEventListener() {},
+    querySelectorAll: () => [],
+  };
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    SillyTavern: { getContext: () => stCtx },
+    CineFrame: {
+      collectCardBundle: async () => ({ cardSlug: 'slot_c', cardName: '卡', worldbookEntries: [] }),
+      collectTurnContext: async ({ mesId: mId, swipeId: sId }) => ({
+        mesId: mId, swipeId: sId ?? 0, chatId: 'chat_drawslot_1',
+        targetText: '正文', historyText: '', stateVars: {}, mvuStateSummary: '', userDemand: '',
+        cardBundle: { cardSlug: 'slot_c', cardName: '卡', worldbookEntries: [] },
+      }),
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  };
+
+  const seenRunBodies = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    if (urlStr === '/api/plugins/cineframe/bootstrap') {
+      return new Response(JSON.stringify({ ok: true, config: { activeEngine: 'comfyui', llm: { profiles: [], slots: { step1: 'p1', step2: 'p1', step3: 'p1' } } } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/jobs/run') {
+      const b = JSON.parse(init.body);
+      seenRunBodies.push(b);
+      return new Response(JSON.stringify({ ok: true, completed: true, skipped: true, reason: 'ok' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  state.serverConfig.activeEngine = 'comfyui';
+  state.serverConfig.llm.slots = { step1: 'p1', step2: 'p1', step3: 'p1' };
+
+  await drawSlot({ mesId: 1, slotGroupId: 'forum_cover', targetTextOverride: '置顶帖' });
+  assert.equal(seenRunBodies[0].maxFrames, 1, 'drawSlot 具名槽未传 maxFrames 时必须强制锁定 1');
+
+  await drawSlot({ mesId: 1, slotGroupId: 'forum_cover', targetTextOverride: '置顶帖', maxFramesOverride: 2 });
+  assert.equal(seenRunBodies[1].maxFrames, 2, 'drawSlot 显式传 maxFramesOverride=2 时尊重 2');
+
+  const sharedSrc = await fsp.readFile(path.resolve(__dirname, '../client-extension/shared.js'), 'utf8');
+  assert.match(sharedSrc, /jobs\\\/run[\s\S]{0,80}return 900000/);
+  const idxSrc = await fsp.readFile(path.resolve(__dirname, '../client-extension/index.js'), 'utf8');
+  assert.match(idxSrc, /180000\s*\+\s*framesCount\s*\*\s*210000/);
+  assert.match(idxSrc, /lastProgressAt\s*=\s*Date\.now\(\)/);
+});
+
+test('v2.1.7 后端内核交叉裁决回归：空白 playerEntry 放行全局书 / 缺省性别回查男性档案 / 全合法复合名拆分 / NAI 权重块无损剥离 / 单帧 baseStoryboard 微调 / /bootstrap serverVersion', async (t) => {
+  const { normalizeExpandedPrompt, normalizeStoryboardPlan } = require('../server-plugin/core/schema-guard');
+  const orchestrator = require('../server-plugin/core/orchestrator');
+
+  // 1. WB-01: 主书空白占位 playerEntry 放行全局书自定义玩家条目
+  const primaryBlankPlayerBook = {
+    id: 'wb_primary_blank_pl',
+    name: '主书',
+    playerEntry: { enabled: false, name: '', gender: '', framePreference: 'auto', appearanceCn: '', dnaTags: '' },
+    entries: [{ id: 'c_su', kind: 'character', enabled: true, name: '苏清寒', gender: 'female' }],
+  };
+  const globalCustomPlayerBook = {
+    id: 'wb_global_custom_pl',
+    name: '全局书',
+    isGlobal: true,
+    playerEntry: { enabled: true, name: '旅者', gender: 'male', framePreference: 'auto', appearanceCn: '银发青年', dnaTags: 'silver hair, 1boy' },
+    entries: [],
+  };
+  const wbBlankCtx = activateWorldbookContext({
+    primaryBook: primaryBlankPlayerBook,
+    globalBooks: [globalCustomPlayerBook],
+    matchReason: 'explicit_bind',
+    input: { targetText: '旅者和苏清寒并肩走在长廊。', userPersonaName: '旅者' },
+  });
+  assert.equal(wbBlankCtx.resolvedArchive?.player?.name, '旅者', '空白占位主书 playerEntry 不得锁死隐藏，应放行全局书玩家档案');
+  assert.equal(wbBlankCtx.resolvedArchive?.player?.framePreference, 'auto');
+
+  // 2. WB-04: 缺省性别不被 normalizeStoryboardPlan 强填 female，male_only 能回查男性档案
+  const rawMaleSb = normalizeStoryboardPlan({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      anchor_quote: '陆沉站在窗前。',
+      subjects: [{ name: '陆沉', gender: '', presence_mode: 'featured' }],
+    }],
+  });
+  assert.equal(rawMaleSb.frames[0].subjects[0].gender, '', '缺省性别应保留空串供下游回查');
+  const maleScoped = enforceStoryboardCharacterScope(rawMaleSb, {
+    triggerScope: 'male_only',
+    cardArchive: { characters: [{ name: '陆沉', gender: 'male', dna: 'black hair' }] },
+  });
+  assert.equal(maleScoped.skipped, false, 'male_only 下缺省性别回查档案确认男性后不得被误判跳过');
+  const maleScopedFemale = enforceStoryboardCharacterScope(rawMaleSb, {
+    triggerScope: 'female_only',
+    cardArchive: { characters: [{ name: '陆沉', gender: 'male', dna: 'black hair' }] },
+  });
+  assert.equal(maleScopedFemale.skipped, true, 'female_only 下回查确认男性后应判定跳过');
+
+  // 3. WB-03: wb_enabled_solo 下全合法复合名拆分为独立合法槽而不整帧误删
+  const wbCompositeCtx = activateWorldbookContext({
+    primaryBook: {
+      id: 'wb_comp',
+      name: '复合名测试书',
+      entries: [
+        { id: 'c1', kind: 'character', enabled: true, name: '苏清寒', gender: 'female' },
+        { id: 'c2', kind: 'character', enabled: true, name: '林晚', gender: 'female' },
+      ],
+    },
+    matchReason: 'explicit_bind',
+    input: { targetText: '苏清寒与林晚坐在咖啡厅。' },
+  });
+  const compScoped = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      anchor_quote: '苏清寒与林晚坐在咖啡厅。',
+      subjects: [{ name: '苏清寒, 林晚', gender: 'female', presence_mode: 'featured' }],
+    }],
+  }, {
+    triggerScope: 'wb_enabled_solo',
+    worldbookCtx: wbCompositeCtx,
+    cardArchive: wbCompositeCtx.resolvedArchive,
+  });
+  assert.equal(compScoped.skipped, false, '全合法复合名不得整帧误删');
+  assert.deepEqual(compScoped.frames[0].subjects.map((s) => s.name), ['苏清寒', '林晚']);
+
+  // 4. POL-02: NAI 权重块 1.2::1girl, duo:: 减员剥离不劈碎 :: 语法
+  const expWeighted = normalizeExpandedPrompt({
+    frames: [{
+      frame_id: 'f1',
+      rating: 'S',
+      base_caption: '1.2::1girl, duo::, cafe',
+      characters: [{ name: '苏清寒', gender: 'female', prompt: 'silver hair' }],
+    }],
+  }, {
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }],
+      _strippedSubjects: ['路人乙'],
+    }],
+  }, { characters: [{ name: '苏清寒', gender: 'female', dna: 'silver hair' }] });
+  const capW = expWeighted.frames[0].base_caption;
+  assert.ok(!/\bduo\b/i.test(capW), '应剥离权重块内的 duo');
+  assert.match(capW, /1\.2::1girl::/, `不得劈碎 NAI 权重块语法: ${capW}`);
+
+  // 5. PIPE-01: orchestrator.buildStagePrompt(step=2) 消费 baseStoryboard 作为单帧微调基准
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-v217-be-'));
+  t.after(async () => { await fsp.rm(tmpDir, { recursive: true, force: true }); });
+  const userDirs = { cineframeDir: tmpDir, worldbooksDir: path.join(tmpDir, 'worldbooks'), cardsDir: path.join(tmpDir, 'cards'), galleryDir: path.join(tmpDir, 'gallery') };
+  await fsp.mkdir(userDirs.worldbooksDir, { recursive: true });
+  const f3BaseSb = {
+    skipped: false,
+    frames: [{
+      frame_id: 'f3',
+      title: '天台黄昏',
+      anchor_quote: '她独自站在天台栏杆边望向晚霞。',
+      interaction_desc: '晚风吹动长发',
+      subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }],
+    }],
+  };
+  const step2PatchPrompt = orchestrator.buildStagePrompt({
+    step: 2,
+    userDirs,
+    payload: {
+      cardSlug: 'v217_be',
+      targetText: '第一段无关内容。\n\n她独自站在天台栏杆边望向晚霞。',
+      userDemand: '改为黄昏暖逆光',
+      maxFrames: 1,
+      baseStoryboard: f3BaseSb,
+    },
+  });
+  const userPromptStr = step2PatchPrompt.messages.map((m) => m.content).join('\n');
+  assert.match(userPromptStr, /待微调的原帧分镜基准/);
+  assert.match(userPromptStr, /她独自站在天台栏杆边望向晚霞。/);
+
+  // 6. 双模 /bootstrap 返回 serverVersion
+  const { createLocalBackend } = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/local-backend.js')).href);
+  const localBe = createLocalBackend({ fetchImpl: async () => new Response('{}', { status: 200 }) });
+  const localBoot = await localBe.dispatchApiRequest('/bootstrap', { method: 'GET' });
+  assert.ok(typeof localBoot.serverVersion === 'string' && localBoot.serverVersion.length > 0, '直装模式 /bootstrap 必须返回 serverVersion');
+
+  const srvUserDirs = { root: tmpDir, userImages: path.join(tmpDir, 'user_images') };
+  const { router, server: srvApp } = createMiniExpressRouter(srvUserDirs);
+  await plugin.init(router);
+  const appBase = await startServer(srvApp);
+  t.after(async () => {
+    await plugin.exit();
+    await new Promise((r) => srvApp.close(r));
+  });
+  const srvBootRes = await fetch(`${appBase}/api/plugins/cineframe/bootstrap`);
+  const srvBoot = await srvBootRes.json();
+  assert.equal(srvBoot.serverVersion, localBoot.serverVersion, '服务端与直装模式 serverVersion 必须对齐');
+});
+
+test('v2.1.7 前端管线与审片台回归：Step4 部分失败/取消挽救前N帧 / 孤儿恢复 failed & cancelled & running maxFrames / tavern_host 传参 / 审片缺Key保稿与继传', async (t) => {
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevFetch = globalThis.fetch;
+  const prevElProto = globalThis.Element;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevRAF = globalThis.requestAnimationFrame;
+
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.setTimeout = (fn, ms, ...args) => prevSetTimeout(fn, ms >= 500 && ms <= 5000 ? 5 : ms, ...args);
+  globalThis.requestAnimationFrame = (fn) => prevSetTimeout(fn, 1);
+
+  const chatMessages = [
+    { is_user: true, mes: '你好', swipe_id: 0 },
+    { is_user: false, mes: '正文第一段。\n\n正文第二段。\n\n正文第三段。\n\n正文第四段。', swipe_id: 0, extra: {} },
+  ];
+  let curChatId = 'chat_v217_pipe';
+  let saveChatCount = 0;
+  const ackedServerJobs = [];
+  const fetchLogs = [];
+  let serverJobStore = new Map();
+  let generateRawCalls = [];
+
+  const stCtx = {
+    chat: chatMessages,
+    chatId: curChatId,
+    getCurrentChatId: () => curChatId,
+    saveChat: async () => { saveChatCount += 1; },
+    extensionSettings: {},
+    chatCompletionSettings: { openai_max_tokens: 1024 },
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'tok' }),
+    eventSource: { on: () => {} },
+    event_types: { MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', CHAT_CHANGED: 'CHAT_CHANGED' },
+  };
+
+  globalThis.SillyTavern = { getContext: () => stCtx };
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: { getContext: () => stCtx },
+    TavernHelper: {
+      generateRaw: async (opts) => {
+        // 模拟真实 JS-Slash-Runner fromGenerateRawConfig 白名单提取（顶层 max_tokens 被丢弃）
+        const extracted = {
+          ordered_prompts: opts?.ordered_prompts,
+          should_silence: opts?.should_silence,
+          max_chat_history: opts?.max_chat_history,
+          custom_api: opts?.custom_api,
+        };
+        generateRawCalls.push({ raw: opts, extracted });
+        return JSON.stringify({
+          skipped: false,
+          frames: [{ frame_id: 'f1', anchor_quote: '正文第一段。', subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }] }],
+        });
+      },
+    },
+    CineFrame: {
+      collectCardBundle: async () => ({ cardSlug: 'card_v217', cardName: '测试卡', worldbookEntries: [] }),
+      collectTurnContext: async ({ mesId: mId, swipeId: sId, userDemand }) => ({
+        mesId: mId,
+        swipeId: sId ?? 0,
+        chatId: curChatId,
+        targetText: chatMessages[mId]?.mes || '',
+        historyText: '',
+        stateVars: {},
+        mvuStateSummary: '',
+        userDemand: userDemand || '',
+        cardBundle: { cardSlug: 'card_v217', cardName: '测试卡', worldbookEntries: [] },
+      }),
+    },
+  };
+
+  const chatEl = doc.createElement('div');
+  chatEl.id = 'chat';
+  doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
+  const mesEl = doc.createElement('div');
+  mesEl.className = 'mes';
+  mesEl.setAttribute('mesid', '1');
+  const mesBtns = doc.createElement('div');
+  mesBtns.className = 'mes_buttons';
+  mesEl.appendChild(mesBtns);
+  const mesTextEl = doc.createElement('div');
+  mesTextEl.className = 'mes_text';
+  for (const txt of ['正文第一段。', '正文第二段。', '正文第三段。', '正文第四段。']) {
+    const p = doc.createElement('p');
+    p.textContent = txt;
+    mesTextEl.appendChild(p);
+  }
+  mesEl.appendChild(mesTextEl);
+  chatEl.appendChild(mesEl);
+
+  let nextJobSeq = 1;
+  let nextRunMode = 'partial_fail';
+  globalThis.fetch = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : String(input?.url || input);
+    const bodyObj = init.body ? JSON.parse(init.body) : null;
+    fetchLogs.push({ url: urlStr, method: init.method || 'GET', body: bodyObj });
+
+    if (urlStr === '/api/plugins/cineframe/bootstrap') {
+      return new Response(JSON.stringify({ ok: true, serverVersion: '2.1.6', config: { activeEngine: 'comfyui', llm: { profiles: [], slots: { step1: 'p1', step2: 'p1', step3: 'p1' } } } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/jobs/run') {
+      const jid = `sj_v217_${nextJobSeq++}`;
+      if (nextRunMode === 'partial_fail') {
+        serverJobStore.set(jid, {
+          id: jid,
+          status: 'failed',
+          error: 'HTTP 429',
+          step: 4,
+          maxFrames: 4,
+          images: [
+            { imageId: 'img_pf_1', cardSlug: 'card_v217', imageUrl: '/user/images/cineframe/card_v217/img_pf_1.png', seed: 11 },
+            { imageId: 'img_pf_2', cardSlug: 'card_v217', imageUrl: '/user/images/cineframe/card_v217/img_pf_2.png', seed: 12 },
+          ],
+          storyboard: { frames: [{ frame_id: 'f1', anchor_quote: '正文第一段。' }, { frame_id: 'f2', anchor_quote: '正文第二段。' }] },
+        });
+      } else if (nextRunMode === 'partial_cancel') {
+        serverJobStore.set(jid, {
+          id: jid,
+          status: 'running',
+          step: 4,
+          maxFrames: 4,
+          images: [
+            { imageId: 'img_pc_1', cardSlug: 'card_v217', imageUrl: '/user/images/cineframe/card_v217/img_pc_1.png', seed: 21 },
+            { imageId: 'img_pc_2', cardSlug: 'card_v217', imageUrl: '/user/images/cineframe/card_v217/img_pc_2.png', seed: 22 },
+          ],
+          storyboard: { frames: [{ frame_id: 'f1', anchor_quote: '正文第三段。' }, { frame_id: 'f2', anchor_quote: '正文第四段。' }] },
+        });
+      } else if (nextRunMode === 'skip_ok') {
+        return new Response(JSON.stringify({ ok: true, completed: true, skipped: true, reason: 'ok' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, jobId: jid, job: { id: jid, status: 'running' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const cancelMatch = urlStr.match(/^\/api\/plugins\/cineframe\/jobs\/([^/]+)\/cancel$/);
+    if (cancelMatch) {
+      const sj = serverJobStore.get(cancelMatch[1]);
+      if (sj) sj.status = 'cancelled';
+      return new Response(JSON.stringify({ ok: true, jobId: cancelMatch[1] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const ackMatch = urlStr.match(/^\/api\/plugins\/cineframe\/jobs\/([^/]+)\/ack$/);
+    if (ackMatch) {
+      ackedServerJobs.push(ackMatch[1]);
+      const sj = serverJobStore.get(ackMatch[1]);
+      if (sj) sj.ackedAt = new Date().toISOString();
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const getMatch = urlStr.match(/^\/api\/plugins\/cineframe\/jobs\/([^/?]+)$/);
+    if (getMatch) {
+      const sj = serverJobStore.get(getMatch[1]);
+      return new Response(JSON.stringify({ ok: true, job: sj }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (urlStr.startsWith('/api/plugins/cineframe/jobs?')) {
+      const list = Array.from(serverJobStore.values()).filter((j) => !j.ackedAt);
+      return new Response(JSON.stringify({ ok: true, jobs: list }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/stages/build-prompt') {
+      return new Response(JSON.stringify({
+        ok: true,
+        minTokensFloor: bodyObj?.maxFrames >= 4 ? 6144 : 0,
+        messages: [{ role: 'user', content: 'build prompt' }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (urlStr === '/api/plugins/cineframe/stages/parse-output') {
+      return new Response(JSON.stringify({ ok: true, skipped: true, reason: 'host_parsed' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  let idxMod = null;
+  t.after(async () => {
+    idxMod?.teardownFloatingDock?.();
+    if (idxMod?.state?.sseReconnectTimer) {
+      clearTimeout(idxMod.state.sseReconnectTimer);
+      idxMod.state.sseReconnectTimer = null;
+    }
+    idxMod?.state?.activeJobs?.clear();
+    idxMod?.state?.serverJobMap?.clear();
+    await new Promise((r) => prevSetTimeout(r, 30));
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.fetch = prevFetch;
+    globalThis.Element = prevElProto;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.requestAnimationFrame = prevRAF;
+  });
+
+  idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  idxMod.resetRuntimeModeForTests('server');
+  idxMod.state.activeJobs.clear();
+  idxMod.state.serverJobMap.clear();
+  idxMod.state.inlineErrors.clear();
+  idxMod.state.initialized = false;
+  idxMod.state.eventsWired = false;
+  await idxMod.bootstrap();
+  idxMod.state.serverConfig.activeEngine = 'comfyui';
+  idxMod.state.serverConfig.llm.slots = { step1: 'p1', step2: 'p1', step3: 'p1' };
+
+  // 1. PIPE-05: Step 4 半途第3帧失败时前2帧保底落盘挂载并 ack
+  nextRunMode = 'partial_fail';
+  const pfRes = await idxMod.executePipeline({ mesId: 1, swipeId: 0, maxFramesOverride: 4 });
+  assert.equal(pfRes.ok, false);
+  assert.equal(pfRes.partialCount, 2, '半途失败时必须挽救前 2 张成图');
+  assert.equal(chatMessages[1].extra.cineframe.swipes['0'].slots.length, 2);
+  await new Promise((r) => prevSetTimeout(r, 20));
+  assert.equal(ackedServerJobs.includes('sj_v217_1'), true);
+
+  // 2. PIPE-05: 用户点取消时已成图前2帧一样保底落盘挂载
+  nextRunMode = 'partial_cancel';
+  const pcPromise = idxMod.executePipeline({ mesId: 1, swipeId: 0, maxFramesOverride: 4 });
+  await new Promise((r) => prevSetTimeout(r, 15));
+  const runningLocalId = Array.from(idxMod.state.activeJobs.keys())[0];
+  assert.ok(runningLocalId);
+  await idxMod.cancelJobById(runningLocalId);
+  const pcRes = await pcPromise;
+  assert.equal(pcRes.cancelled, true);
+  assert.equal(pcRes.partialCount, 2, '用户取消时也必须挽救已落盘的前 2 张');
+  assert.equal(chatMessages[1].extra.cineframe.swipes['0'].slots.length, 4);
+
+  // 3. PIPE-05/06: 孤儿恢复对 failed 含部分图任务补挂载，以及对 running 4 帧任务恢复 maxFrames 与覆写元数据
+  serverJobStore.set('sj_orphan_partial_fail', {
+    id: 'sj_orphan_partial_fail',
+    chatId: curChatId,
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'cover_orphan',
+    targetTextOverride: '封面场景',
+    sizeModeOverride: 'landscape',
+    characterScopeOverride: 'wb_enabled_focus',
+    maxFrames: 4,
+    status: 'failed',
+    error: '429',
+    images: [{ imageId: 'img_of_1', cardSlug: 'card_v217', imageUrl: '/user/images/cineframe/card_v217/img_of_1.png' }],
+    storyboard: { frames: [{ frame_id: 'f1', anchor_quote: '封面' }] },
+  });
+  const recRes = await idxMod.recoverCompletedJobsForChat({ reason: 'test_partial' });
+  assert.equal(recRes.recoveredCount, 1);
+  const coverSlot = chatMessages[1].extra.cineframe.swipes['0'].slots.find((s) => s.slotGroupId === 'cover_orphan');
+  assert.ok(coverSlot);
+  assert.equal(coverSlot.targetTextOverride, '封面场景');
+  assert.equal(coverSlot.sizeModeOverride, 'landscape');
+  assert.equal(coverSlot.characterScopeOverride, 'wb_enabled_focus');
+
+  // 4. LLM-04 / PAR-03: tavern_host 管线 B 补传 chatId/mesId 与消费 minTokensFloor (6144)
+  idxMod.state.serverConfig.llm.slots = { step1: 'p1', step2: 'tavern_host', step3: 'tavern_host' };
+  await idxMod.executePipeline({ mesId: 1, swipeId: 0, startStep: 2, stopAfterStep: 3, maxFramesOverride: 4 });
+  const buildReq = fetchLogs.find((f) => f.url.endsWith('/stages/build-prompt'));
+  const parseReq = fetchLogs.find((f) => f.url.endsWith('/stages/parse-output'));
+  assert.equal(buildReq.body.chatId, curChatId);
+  assert.equal(buildReq.body.mesId, 1);
+  assert.equal(parseReq.body.chatId, curChatId);
+  assert.equal(parseReq.body.mesId, 1);
+  assert.equal(generateRawCalls[0].raw.max_tokens, undefined, '不得向 TavernHelper.generateRaw 顶层传 max_tokens');
+  assert.equal(generateRawCalls[0].extracted.custom_api?.max_tokens, 6144, '4 帧 tavern_host 必须通过 custom_api.max_tokens 透传 minTokensFloor=6144');
+
+  // 5. 审片台源码级契约核查：缺 NAI Key 先校验保稿、透传 userDemand/seed、onContinueFromStep2 不硬编码覆盖 pauseMode
+  const idxSrc = await fsp.readFile(path.resolve(__dirname, '../client-extension/index.js'), 'utf8');
+  const s2Idx = idxSrc.indexOf('onContinueFromStep2:');
+  const s2Block = idxSrc.slice(s2Idx, s2Idx + 420);
+  assert.ok(s2Block.indexOf('checkStep4KeyReady') > 0 && s2Block.indexOf('checkStep4KeyReady') < s2Block.indexOf('cancelJobById'));
+  assert.ok(s2Block.includes('userDemand') && s2Block.includes('seed'));
+  assert.ok(!idxSrc.includes("saveServerConfig({ reviewPauseStage: 'none' }"), '不得再静默覆盖服务端 reviewPauseStage');
+  const patchIdx = idxSrc.indexOf('onPatchImage:');
+  const patchBlock = idxSrc.slice(patchIdx, patchIdx + 650);
+  assert.ok(patchBlock.includes('baseStoryboard: version.storyboard'));
+  assert.ok(patchBlock.includes('persistMaxFramesOverride: false'));
+  const reroll3Idx = idxSrc.indexOf('onRerollFromStep3:');
+  const reroll3Block = idxSrc.slice(reroll3Idx, reroll3Idx + 700);
+  assert.ok(reroll3Block.includes("pauseModeOverride: 'none'"));
+  assert.ok(reroll3Block.includes('persistMaxFramesOverride: false'));
+});
+
+test('v2.1.7 Portal 与多锚点挂载回归：[data-cf-slot-portal] 同父容器不倒置 / 多帧同槽隔离 / 删空恢复占位 img / 嵌套 Portal 隔离 / 报错横幅互不误删 / legacy_ 切删', async (t) => {
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevFetch = globalThis.fetch;
+  const prevElProto = globalThis.Element;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevSetTimeout = globalThis.setTimeout;
+
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.requestAnimationFrame = (fn) => prevSetTimeout(fn, 1);
+
+  const chatMessages = [
+    { is_user: true, mes: 'hi', swipe_id: 0 },
+    {
+      is_user: false,
+      mes: 'story',
+      swipe_id: 0,
+      extra: {
+        cineframe: {
+          swipes: {
+            0: {
+              slots: [
+                { slotGroupId: 's1', anchorText: '段落一的描写内容', activeVersionId: 'v1', versions: [{ id: 'v1', imageId: 'i1', imageUrl: '/u/1.png', storyboard: {} }] },
+                { slotGroupId: 's2', anchorText: '段落二的描写内容', activeVersionId: 'v2', versions: [{ id: 'v2', imageId: 'i2', imageUrl: '/u/2.png', storyboard: {} }] },
+                { slotGroupId: 's3', anchorText: '段落三的描写内容', activeVersionId: 'v3', versions: [{ id: 'v3', imageId: 'i3', imageUrl: '/u/3.png', storyboard: {} }] },
+                { slotGroupId: 's4', anchorText: '段落四的描写内容', activeVersionId: 'v4', versions: [{ id: 'v4', imageId: 'i4', imageUrl: '/u/4.png', storyboard: {} }] },
+                { slotGroupId: 'inner_cover', activeVersionId: 'vc1', versions: [{ id: 'vc1', imageId: 'ic1', imageUrl: '/u/c1.png', storyboard: {} }] },
+              ],
+            },
+          },
+        },
+        forgeDirector: {
+          swipes: {
+            0: {
+              slots: [
+                { id: 'fd_old', activeVersionId: 'lv1', versions: [{ id: 'lv1', imageUrl: '/u/lv1.png' }, { id: 'lv2', imageUrl: '/u/lv2.png' }] },
+              ],
+            },
+          },
+        },
+      },
+    },
+  ];
+  const stCtx = {
+    chat: chatMessages,
+    chatId: 'chat_portal_v217',
+    getCurrentChatId: () => 'chat_portal_v217',
+    saveChat: async () => {},
+    extensionSettings: {},
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'tok' }),
+    eventSource: { on: () => {} },
+    event_types: {},
+  };
+  globalThis.SillyTavern = { getContext: () => stCtx };
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: { getContext: () => stCtx },
+  };
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  t.after(async () => {
+    await new Promise((r) => prevSetTimeout(r, 20));
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.fetch = prevFetch;
+    globalThis.Element = prevElProto;
+    globalThis.requestAnimationFrame = prevRAF;
+  });
+
+  const floorMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/floor-card-ui.js')).href);
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+
+  const chatEl = doc.createElement('div');
+  chatEl.id = 'chat';
+  doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
+  const mesEl = doc.createElement('div');
+  mesEl.className = 'mes';
+  mesEl.setAttribute('mesid', '1');
+  const mesTextEl = doc.createElement('div');
+  mesTextEl.className = 'mes_text';
+
+  // BUG-4B + P3: 同一个 story-card 父容器包裹 4 段正文 <p> 和嵌套 portal
+  const storyCard = doc.createElement('div');
+  storyCard.className = 'story-card';
+  const p1 = doc.createElement('p'); p1.textContent = '段落一的描写内容足够长以作为可靠锚点。';
+  const p2 = doc.createElement('p'); p2.textContent = '段落二的描写内容足够长以作为可靠锚点。';
+  const p3 = doc.createElement('p'); p3.textContent = '段落三的描写内容足够长以作为可靠锚点。';
+  const p4 = doc.createElement('p'); p4.textContent = '段落四的描写内容足够长以作为可靠锚点。';
+  const outerPortal = doc.createElement('div');
+  outerPortal.setAttribute('data-cf-slot-portal', 'outer_panel');
+  const outerPh = doc.createElement('img');
+  outerPh.setAttribute('src', 'outer_ph.png');
+  const innerPortal = doc.createElement('div');
+  innerPortal.setAttribute('data-cf-slot-portal', 'inner_cover');
+  const innerPh = doc.createElement('img');
+  innerPh.setAttribute('src', 'inner_ph.png');
+  innerPortal.appendChild(innerPh);
+  outerPortal.appendChild(outerPh);
+  outerPortal.appendChild(innerPortal);
+
+  storyCard.appendChild(p1);
+  storyCard.appendChild(p2);
+  storyCard.appendChild(p3);
+  storyCard.appendChild(p4);
+  storyCard.appendChild(outerPortal);
+  mesTextEl.appendChild(storyCard);
+  mesEl.appendChild(mesTextEl);
+  chatEl.appendChild(mesEl);
+
+  // 1. BUG-4B: storyCard 不得被误判为尾部前端容器
+  assert.equal(floorMod.findTrailingFrontendBoundary(mesTextEl), null);
+
+  let deletedCall = null;
+  let setActiveCall = null;
+  const stateStub = idxMod.state;
+  const mgr = floorMod.createFloorCardManager({
+    getState: () => stateStub,
+    getPrefs: () => ({ insertPosition: 'anchor', themeMode: 'dark' }),
+    getActiveEngine: () => 'nai',
+    showToast: () => {},
+    onSetActiveVersion: (...args) => { setActiveCall = args; },
+    onDeleteVersion: (...args) => { deletedCall = args; },
+  });
+  mgr.reconcileAllMessages();
+
+  // 2. 4 帧锚点顺序保持 P1 -> F1 -> P2 -> F2 -> P3 -> F3 -> P4 -> F4
+  assert.equal(p1.nextElementSibling?.dataset?.cfSlotId, 's1');
+  assert.equal(p2.nextElementSibling?.dataset?.cfSlotId, 's2');
+  assert.equal(p3.nextElementSibling?.dataset?.cfSlotId, 's3');
+  assert.equal(p4.nextElementSibling?.dataset?.cfSlotId, 's4');
+  assert.equal(p1.nextElementSibling?.dataset?.cfMountMode, 'anchor');
+
+  // 3. P3: 嵌套 Portal 互不冒名填充
+  assert.equal(innerPortal.getAttribute('data-cf-portal-filled'), '1');
+  assert.equal(outerPortal.getAttribute('data-cf-portal-filled'), null, '内层填充不得误标外层 portal');
+  assert.ok(outerPortal.children.includes(outerPh), '外层占位 <img> 必须完好保留');
+
+  // 4. P2: 删空 inner_cover 版本后，data-cf-portal-filled 移除且占位 <img> 归位
+  chatMessages[1].extra.cineframe.swipes['0'].slots = chatMessages[1].extra.cineframe.swipes['0'].slots.filter((s) => s.slotGroupId !== 'inner_cover');
+  mgr.reconcileAllMessages();
+  assert.equal(innerPortal.getAttribute('data-cf-portal-filled'), null);
+  assert.ok(innerPortal.children.includes(innerPh), '删空 Portal 槽后占位 <img> 必须恢复归位');
+
+  // 5. PIPE-04: 具名 Portal 槽位 4 帧回写全收拢进同槽，绝不泄漏匿名正文槽
+  idxMod.upsertResultsIntoMessage({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'inner_cover',
+    items: [
+      { frame: { imageId: 'p4_1', cardSlug: 'c', url: '/u/p4_1.png' } },
+      { frame: { imageId: 'p4_2', cardSlug: 'c', url: '/u/p4_2.png' } },
+      { frame: { imageId: 'p4_3', cardSlug: 'c', url: '/u/p4_3.png' } },
+      { frame: { imageId: 'p4_4', cardSlug: 'c', url: '/u/p4_4.png' } },
+    ],
+  });
+  const innerSlots = chatMessages[1].extra.cineframe.swipes['0'].slots.filter((s) => s.slotGroupId === 'inner_cover');
+  assert.equal(innerSlots.length, 1);
+  assert.equal(innerSlots[0].versions.length, 4, '具名 Portal 4 帧必须全部收纳在同一槽 versions 中');
+  const strayAnonSlots = chatMessages[1].extra.cineframe.swipes['0'].slots.filter((s) => /^slot_/.test(s.slotGroupId));
+  assert.equal(strayAnonSlots.length, 0, '具名 Portal 多帧不得向正文泄漏匿名槽');
+
+  // 6. BUG-4D: 清理具名槽不得误删 :main 错误横幅
+  idxMod.state.inlineErrors.set('1:0:main', { key: '1:0:main', message: 'main err' });
+  idxMod.state.inlineErrors.set('1:0:inner_cover', { key: '1:0:inner_cover', message: 'cover err' });
+  idxMod.clearTrackedJobsAndErrorsForServerJob('sj_c', 1, 0, 'inner_cover');
+  assert.equal(idxMod.state.inlineErrors.has('1:0:inner_cover'), false);
+  assert.equal(idxMod.state.inlineErrors.has('1:0:main'), true, '具名槽完成不得误删 :main 报错');
+
+  // 7. P5/P6: legacy_ 槽通过 index.js 真实回调可切换版本 & 删除版本
+  const legacyHost = mesTextEl.querySelector('.cf-illust-host[data-cf-slot-id="legacy_fd_old"]');
+  assert.ok(legacyHost, 'legacy_fd_old 应被挂载');
+  const idxBootSrc = await fsp.readFile(path.resolve(__dirname, '../client-extension/index.js'), 'utf8');
+  assert.ok(idxBootSrc.includes('findLegacySlotEntry'), 'onSetActiveVersion 与 onDeleteVersion 必须支持 legacy_ 槽定位');
+  void deletedCall; void setActiveCall;
+});
+
+test('v2.1.7 世界书脏状态与双端联动回归：勾选 + scope 开关自动静默保存同步 activeWorldbook / prevWbCharacterScope 记忆 / 全局书显示 / alias_match 解绑', async (t) => {
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = { matchMedia: () => ({ matches: false }) };
+  t.after(() => {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  const wbMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-worldbook.js')).href);
+  const dirMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-director.js')).href);
+
+  const bookDisk = {
+    id: 'wb_v217_sync',
+    name: '同步测试书',
+    entries: [
+      { id: 'c1', kind: 'character', enabled: true, name: '角色A', gender: 'female' },
+      { id: 'c2', kind: 'character', enabled: true, name: '角色B', gender: 'female' },
+    ],
+  };
+  const globalBook = {
+    id: 'wb_global_v217',
+    name: '全局测试书',
+    isGlobal: true,
+    entries: [
+      { id: 'gc1', kind: 'character', enabled: true, name: '全局角色G1', gender: 'female' },
+      { id: 'gc2', kind: 'character', enabled: true, name: '全局角色G2', gender: 'male' },
+    ],
+  };
+
+  const stObj = {
+    activeJobs: new Map(),
+    inlineErrors: new Map(),
+    worldbooks: [bookDisk, globalBook],
+    globalWorldbooks: [globalBook],
+    editingWorldbook: JSON.parse(JSON.stringify(bookDisk)),
+    activeWorldbook: JSON.parse(JSON.stringify(bookDisk)),
+    activeWorldbookMatchReason: 'alias_match',
+    currentCardBundle: { cardSlug: 'card_wb_217', cardName: '同步卡' },
+    writerKnowledgeModules: [],
+    wbDirty: false,
+  };
+  const prefsObj = {
+    ...sharedMod.DEFAULT_LOCAL_PREFS,
+    characterScope: 'all',
+    prevGeneralCharacterScope: 'all',
+    prevWbCharacterScope: 'wb_enabled_solo',
+  };
+  const savedBooks = [];
+  const bindCalls = [];
+  let dirRenders = 0;
+
+  const uiCtx = {
+    deps: {
+      onSaveWorldbook: async (b) => {
+        savedBooks.push(JSON.parse(JSON.stringify(b)));
+        stObj.activeWorldbook = JSON.parse(JSON.stringify(b));
+        stObj.editingWorldbook = JSON.parse(JSON.stringify(b));
+      },
+      onSelectWorldbook: async (id) => {
+        if (id === '__none__') stObj.editingWorldbook = null;
+      },
+      onBindWorldbook: async (payload) => { bindCalls.push(payload); },
+    },
+    getState: () => stObj,
+    getPrefs: () => prefsObj,
+    savePrefs: () => {},
+    getServerConfig: () => ({ activeEngine: 'nai', chains: [], nai: {}, comfyui: {}, llm: { profiles: [], slots: {} } }),
+    saveServerConfig: async () => ({ ok: true }),
+    getWriterPresetsAll: () => [],
+    getActiveWriterPreset: () => null,
+    getAllChains: () => [],
+    showToast: () => {},
+    announce: () => {},
+    render: (arg) => { if (arg === 'director') dirRenders += 1; },
+    syncHeader: () => {},
+  };
+
+  const wbTab = wbMod.createWorldbookTab(uiCtx);
+  const makeMiniNode = (dataset = {}, initProps = {}) => {
+    const listeners = new Map();
+    const classSet = new Set();
+    return {
+      dataset,
+      ...initProps,
+      classList: {
+        toggle: (cls, force) => {
+          const on = force !== undefined ? Boolean(force) : !classSet.has(cls);
+          if (on) classSet.add(cls);
+          else classSet.delete(cls);
+        },
+        contains: (cls) => classSet.has(cls),
+      },
+      closest: () => null,
+      querySelector: () => null,
+      addEventListener: (ev, fn) => {
+        const arr = listeners.get(ev) || [];
+        arr.push(fn);
+        listeners.set(ev, arr);
+      },
+      async trigger(ev) {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: this, currentTarget: this });
+        }
+      },
+    };
+  };
+
+  const renderWbHtml = wbTab.render();
+
+  // 1. 徽标类名必须使用 cf-badge--warn / cf-badge--ok
+  assert.ok(!renderWbHtml.includes('cf-badge is-warn'), '不得使用无效类名 cf-badge is-warn');
+  assert.ok(!renderWbHtml.includes('cf-badge is-ok'), '不得使用无效类名 cf-badge is-ok');
+  assert.ok(renderWbHtml.includes('cf-badge cf-badge--warn'));
+
+  // 2. 取消勾选角色B -> state.wbDirty 为 true -> 点击 .cf-wb-scope-bar 开关 -> 自动持久化并同步 activeWorldbook
+  const chkB = makeMiniNode({ cfWbEntryEnable: 'c2' }, { checked: true });
+  const scopeHintNode = makeMiniNode({}, { textContent: '' });
+  const dirtyBadgeNode = makeMiniNode({}, { hidden: true });
+  const scopeToggle = makeMiniNode({}, { checked: false });
+  const focusBtn = makeMiniNode({ cfWbScopeMode: 'wb_enabled_focus' });
+  const shelfSel = makeMiniNode({}, { value: 'wb_v217_sync' });
+  const wbRootStub = {
+    isConnected: true,
+    querySelector: (sel) => {
+      if (sel === '[data-cf-wb-scope-toggle]') return scopeToggle;
+      if (sel === '[data-cf-wb-scope-hint]') return scopeHintNode;
+      if (sel === '[data-cf-wb-dirty-badge]') return dirtyBadgeNode;
+      if (sel === '[data-cf-wb-select]') return shelfSel;
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel === '[data-cf-wb-entry-enable]') return [chkB];
+      if (sel === '[data-cf-wb-scope-mode]') return [focusBtn];
+      return [];
+    },
+  };
+  const entriesWrapStub = {
+    querySelectorAll: (sel) => (sel === '[data-cf-wb-entry-enable]' ? [chkB] : []),
+  };
+  wbRootStub.querySelector = (sel) => {
+    if (sel === '[data-cf-wb-entries-wrap]') return entriesWrapStub;
+    if (sel === '[data-cf-wb-scope-toggle]') return scopeToggle;
+    if (sel === '[data-cf-wb-scope-hint]') return scopeHintNode;
+    if (sel === '[data-cf-wb-dirty-badge]') return dirtyBadgeNode;
+    if (sel === '[data-cf-wb-select]') return shelfSel;
+    return null;
+  };
+  wbTab.wire(wbRootStub, {});
+
+  chkB.checked = false;
+  await chkB.trigger('change');
+  assert.equal(stObj.wbDirty, true, '勾选变更必须同步到全局 state.wbDirty');
+
+  scopeToggle.checked = true;
+  await scopeToggle.trigger('change');
+  assert.equal(savedBooks.length, 1, '开启 scope 开关时若有脏草稿必须自动保存落盘');
+  assert.equal(savedBooks[0].entries.find((e) => e.id === 'c2').enabled, false);
+  assert.equal(stObj.activeWorldbook.entries.find((e) => e.id === 'c2').enabled, false);
+  assert.equal(stObj.wbDirty, false);
+  assert.equal(prefsObj.characterScope, 'wb_enabled_solo');
+
+  // 3. prevWbCharacterScope 记忆：切允许同框 -> 关掉开关 -> 再开开关，恢复 wb_enabled_focus
+  await focusBtn.trigger('click');
+  assert.equal(prefsObj.characterScope, 'wb_enabled_focus');
+  assert.equal(prefsObj.prevWbCharacterScope, 'wb_enabled_focus');
+
+  scopeToggle.checked = false;
+  await scopeToggle.trigger('change');
+  assert.equal(prefsObj.characterScope, 'all');
+
+  scopeToggle.checked = true;
+  await scopeToggle.trigger('change');
+  assert.equal(prefsObj.characterScope, 'wb_enabled_focus', '重开开关必须记忆并恢复 wb_enabled_focus');
+
+  // 4. alias_match 时下拉选 __none__ 必须调用 unbind
+  shelfSel.value = '__none__';
+  await shelfSel.trigger('change');
+  assert.equal(bindCalls.length, 1);
+  assert.equal(bindCalls[0].action, 'unbind');
+
+  // 5. 未挂主书但有全局附加书时，仍然渲染 .cf-wb-scope-bar 并计入全局角色数
+  stObj.editingWorldbook = null;
+  const globalOnlyWbHtml = wbTab.render();
+  assert.ok(globalOnlyWbHtml.includes('data-cf-wb-scope-toggle'), '仅挂载全局附加书时也必须展示 .cf-wb-scope-bar');
+  assert.match(globalOnlyWbHtml, /2\/2/);
+
+  // 6. tab-director 切换 characterScope 触发 render()
+  const dirTab = dirMod.createDirectorTab({ ...uiCtx, render: () => { dirRenders += 1; } });
+  const dirScopeSel = makeMiniNode({ cfDirPref: 'characterScope' }, { value: 'all' });
+  const dirRootStub = {
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === '[data-cf-dir-pref]' ? [dirScopeSel] : []),
+  };
+  dirTab.wire(dirRootStub, {});
+  const rendersBefore = dirRenders;
+  dirScopeSel.value = 'wb_enabled_solo';
+  await dirScopeSel.trigger('change');
+  assert.ok(dirRenders > rendersBefore, '总控切换 characterScope 后必须触发 uiCtx.render()');
+  void dirRenders;
+});
+
+test('Wave 1 红队二轮对抗回归：ADV-R01~R20 与核心 P1（权重空壳 / 全局别名反吞禁用 / 同位语不误劈 / POV放行2girls / /bootstrap限时防死锁 / 画廊>200与直出 / 自我发色防自伤 / NAI V5 负向剥离 / 网关SSE与400诊断）', async (t) => {
+  const { normalizeExpandedPrompt } = require('../server-plugin/core/schema-guard');
+  const { registerHook, runHooks } = require('../server-plugin/core/pack-registry');
+  const orchestrator = require('../server-plugin/core/orchestrator');
+  const { isOpenAiFixedTempModel } = require('../server-plugin/core/llm-gateway');
+
+  // 1. ADV-R01: SD/WebUI/NAI 权重块剥除不留 (:1.2) / {:1.2} / [:0.9] / 1.2::::
+  const r01Plan = {
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }],
+      _strippedSubjects: ['路人甲'],
+    }],
+  };
+  const r01Exp = normalizeExpandedPrompt({
+    frames: [{
+      frame_id: 'f1',
+      rating: 'S',
+      base_caption: '(duo:1.2), {2girls:1.2}, [duo:0.9], [1boy:0.8], 1.2::duo::::, (1girl, duo:1.2), blue sky',
+      characters: [{ name: '苏清寒', gender: 'female', prompt: 'silver hair' }],
+    }],
+  }, r01Plan, { characters: [{ name: '苏清寒', gender: 'female', dna: 'silver hair' }] });
+  const r01Cap = r01Exp.frames[0].base_caption;
+  assert.ok(!/[:(\[{]\s*:\s*\d|::\s*::|\(\s*\)|\{\s*\}|\[\s*\]/.test(r01Cap), `不得残留悬空权重空壳: ${r01Cap}`);
+  assert.ok(!/\b(?:duo|2girls|1boy)\b/i.test(r01Cap), `应剥除全部多余人数/群像词: ${r01Cap}`);
+  assert.match(r01Cap, /\(1girl:1\.2\)/, `混合权重块应保留有效标签与权重: ${r01Cap}`);
+  assert.match(r01Cap, /\bblue sky\b/);
+
+  // 2. ADV-R02 + B-6/B-9/B-20: 主书禁用 "Saber" 不被全局 "Saber (Alter)" 别名吞掉，全角括号归一，二级回退优先 __none__
+  const saberPrimary = {
+    id: 'wb_saber_main',
+    name: '主书',
+    entries: [
+      { id: 'c_dis', kind: 'character', enabled: false, name: 'Saber', aliases: [] },
+      { id: 'l_dis', kind: 'lore', enabled: true, triggerMode: 'constant', targetCharacters: ['Saber'], contentStep2: '禁止激活的Saber设定' },
+    ],
+  };
+  const saberGlobal = {
+    id: 'wb_saber_global',
+    name: '全局书',
+    isGlobal: true,
+    entries: [
+      { id: 'g_alt', kind: 'character', enabled: true, name: 'Saber (Alter)', aliases: ['Saber', '黑呆'], dnaTags: 'pale skin, yellow eyes' },
+    ],
+  };
+  const saberCtx = activateWorldbookContext({
+    primaryBook: saberPrimary,
+    globalBooks: [saberGlobal],
+    input: { targetText: 'Saber 站在窗边，剑尖朝下。' },
+  });
+  assert.ok(saberCtx.activeSummary.disabledRoster.some((d) => d.name === 'Saber'), '主书禁用 Saber 绝不可被全局别名吞掉');
+  const alterInRoster = saberCtx.activeSummary.enabledRoster.find((r) => r.name === 'Saber (Alter)');
+  assert.ok(alterInRoster && !alterInRoster.aliases.includes('Saber'), '全局启用角色应剥离与主书禁用撞车的别名 Saber');
+  assert.equal(saberCtx.directMatchedCharacterNames.length, 0, '正文仅出现 Saber 时不得直接激活全局 Saber (Alter)');
+  assert.equal(saberCtx.isSmallRosterFallback, true);
+  assert.ok(!saberCtx.step2LoreBlock.includes('禁止激活的Saber设定'), '指向被禁用角色 Saber 的 Lore 不得因 Saber (Alter) 裸名激活');
+
+  const fullwidthDisCtx = activateWorldbookContext({
+    primaryBook: { id: 'wb_fw', name: '全角', entries: [{ id: 'd1', kind: 'character', enabled: false, name: 'Saber（Alter）' }] },
+    globalBooks: [{ id: 'wb_hw', name: '半角', isGlobal: true, entries: [{ id: 'e1', kind: 'character', enabled: true, name: 'Saber (Alter)', dnaTags: 'pale skin' }] }],
+    input: { targetText: 'Saber (Alter) 站在窗边。' },
+  });
+  assert.equal(fullwidthDisCtx.activeSummary.enabledRoster.length, 0, '全角与半角括号差异不得绕过主书禁用');
+
+  const unbindTmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-adv-wb-'));
+  t.after(async () => { await fsp.rm(unbindTmpDir, { recursive: true, force: true }); });
+  const wbTestDirs = { cineframeDir: unbindTmpDir };
+  await fsp.mkdir(path.join(unbindTmpDir, 'worldbooks'), { recursive: true });
+  await fsp.writeFile(path.join(unbindTmpDir, 'worldbooks', 'wb_mycard.json'), JSON.stringify({ id: 'wb_mycard', name: 'MyCard · 绘图世界书', boundCards: ['MyCard v2.0'], entries: [] }));
+  const unbindRes = resolveWorldbooksForCard({
+    cardSlug: 'MyCard_v3.0',
+    cardName: 'MyCard v3.0',
+    cfg: { cardWorldbookMap: { 'MyCard v2.0': 'wb_mycard', 'MyCard v1.0': '__none__' } },
+    userDirs: wbTestDirs,
+  });
+  assert.equal(unbindRes.matchReason, 'unbound_explicit', '二级回退应优先尊重同基名 __none__ 解绑');
+  assert.equal(unbindRes.primaryBook, null);
+
+  // 3. ADV-R03: 逗号同位语 / 头衔 / & 专名绝不误劈
+  const r03WbCtx = {
+    enabledRoster: [{ id: 'e1', name: '苏清寒', aliases: [], gender: 'female' }, { id: 'e2', name: '林晚', aliases: [], gender: 'female' }],
+    disabledRoster: [{ id: 'd1', name: '李慕白', aliases: [], gender: 'male' }],
+  };
+  const r03Sb = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      title: '与李慕白的对峙',
+      subjects: [
+        { name: 'Jack, the Ripper', gender: 'male', presence_mode: 'featured' },
+        { name: 'R&D', gender: 'other', presence_mode: 'featured' },
+        { name: '李慕白，剑阁首席', gender: 'male', presence_mode: 'featured' },
+        { name: '苏清寒, 林晚', gender: 'female', presence_mode: 'featured' },
+      ],
+    }],
+  }, { triggerScope: 'all', worldbookCtx: r03WbCtx });
+  const r03Names = r03Sb.frames[0].subjects.map((s) => s.name);
+  assert.ok(r03Names.includes('Jack, the Ripper'), '英文逗号同位语不得被拆成两人');
+  assert.ok(r03Names.includes('R&D'), '& 专名不得被劈成 R 与 D');
+  assert.ok(!r03Names.includes('剑阁首席') && !r03Names.some((n) => n.includes('李慕白')), '禁用角色带头衔应整槽剔除，绝不留下幻影头衔');
+  assert.ok(r03Names.includes('苏清寒') && r03Names.includes('林晚'), '全已知多角色逗号复合槽仍应正常拆分');
+  assert.ok(!r03Sb.frames[0].title.includes('李慕白') && r03Sb.frames[0].title.length > 0, 'ADV-R15: title 净化为空时不得回退含禁用角色的原值');
+
+  // 4. ADV-R04 + ADV-R05: finalizeKeptFrame 不短路居中 + POV 上下文仅豁免异性单人词并仍剥 2girls + 对称识别 pov hands
+  const r04Sb = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [
+        { name: '苏清寒', gender: 'female', position: 'left', presence_mode: 'featured' },
+        { name: '林晚', gender: 'female', presence_mode: 'background' },
+      ],
+    }],
+  }, { triggerScope: 'wb_enabled_solo', worldbookCtx: { enabledRoster: [{ name: '苏清寒', gender: 'female' }], disabledRoster: [] } });
+  assert.equal(r04Sb.frames[0].subjects.find((s) => s.name === '苏清寒').position, 'center', 'ADV-R04: 唯一 featured + pov_ambient 应居中');
+
+  const r05Exp = normalizeExpandedPrompt({
+    frames: [{
+      frame_id: 'f1',
+      rating: 'S',
+      base_caption: '2girls, 1boy, male hands on her hips, bedroom',
+      characters: [{ name: '苏清寒', gender: 'female', prompt: 'silver hair' }],
+    }],
+  }, {
+    skipped: false,
+    frames: [{ frame_id: 'f1', subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }] }],
+  }, { characters: [{ name: '苏清寒', gender: 'female', dna: 'silver hair' }] });
+  assert.ok(!/\b2girls\b/i.test(r05Exp.frames[0].base_caption), `ADV-R05: 命中 POV 手部上下文仍应剥离 2girls: ${r05Exp.frames[0].base_caption}`);
+  assert.match(r05Exp.frames[0].base_caption, /\b1boy\b/, 'ADV-R05: 命中 POV 手部上下文应保留异性单人词 1boy');
+  assert.match(r05Exp.frames[0].base_caption, /\b1girl\b/, 'ADV-R05: 应补齐主体 1girl');
+  assert.ok(!/\bsolo\b/i.test(r05Exp.frames[0].base_caption), 'ADV-R05: POV 手部上下文不得强插冲突 solo');
+
+  const r05bExp = normalizeExpandedPrompt({
+    frames: [{
+      frame_id: 'f1',
+      rating: 'S',
+      base_caption: '2girls, 1boy, bedroom',
+      characters: [{ name: '男主', gender: 'male', prompt: 'pov_hands, male hands reaching' }],
+    }],
+  }, {
+    skipped: false,
+    frames: [{ frame_id: 'f1', subjects: [{ name: '男主', gender: 'male', presence_mode: 'featured' }] }],
+  }, {});
+  assert.match(r05bExp.frames[0].base_caption, /\b1boy\b/, 'characters[].prompt 含 pov_hands 时应豁免 1boy 不被剥离');
+
+  // 5. ADV-R08 / R09 / R10: Polisher 非人槽、自指发色不自伤、混合帧剥 solo
+  const r08NonHuman = polishExpandedFrame({
+    frame_id: 'f_nh',
+    rating: 'S',
+    base_caption: '1girl, extreme close-up, outdoors',
+    characters: [
+      { name: '苏清寒', gender: 'female', prompt: '1girl, black hair, amber eyes' },
+      { name: '布丁', gender: 'female', prompt: 'a large fluffy golden retriever dog, brown fur, yellow eyes' },
+    ],
+  }, { cardArchive: { characters: [{ name: '苏清寒', gender: 'female', dna: 'black hair, amber eyes' }] } });
+  assert.match(r08NonHuman.base_caption, /\bextreme close-up\b/, '宠物槽不得按双人把特写改写为 upper body');
+  assert.ok(!/\byellow eyes\b/i.test(r08NonHuman.characters[0].uc), '宠物槽发瞳色不得注入人类 UC');
+
+  const r08HumanOther = polishExpandedFrame({
+    frame_id: 'f_ho',
+    rating: 'S',
+    base_caption: '2people, dusk',
+    characters: [
+      { name: '阿澄', gender: 'other', prompt: 'androgynous figure walking her dog, silver hair, blue eyes' },
+      { name: '苏清寒', gender: 'female', prompt: '1girl, black hair, amber eyes' },
+    ],
+  }, {});
+  assert.match(r08HumanOther.characters[1].uc, /\bsilver hair\b/, 'gender=other 人类 walking her dog 不得误判非人，应参与跨轨防串色');
+  assert.ok(!/\bgirl\b/i.test(r08HumanOther.characters[0].prompt), 'gender=other 缺头时不得强补 girl');
+
+  const r09SelfHair = polishExpandedFrame({
+    frame_id: 'f_sh',
+    rating: 'S',
+    base_caption: '2girls, balcony',
+    characters: [
+      { name: '角色A', gender: 'female', prompt: '1girl, one hand brushing her own long blonde hair, blue eyes' },
+      { name: '角色B', gender: 'female', prompt: '1girl, blonde hair, green eyes' },
+    ],
+  }, {});
+  assert.ok(!/\bblonde hair\b/i.test(r09SelfHair.characters[0].uc), 'ADV-R09: 自指梳发动作绝不可把自身 blonde hair 塞入自己负向 UC');
+
+  const r10Mixed = polishExpandedFrame({
+    frame_id: 'f_mix',
+    rating: 'S',
+    base_caption: 'solo, 1girl, upper body',
+    characters: [
+      { name: '苏清寒', gender: 'female', prompt: '1girl, silver hair' },
+      { name: '玩家', gender: 'male', prompt: 'pov, head out of frame, 1boy, male hand' },
+    ],
+  }, {
+    storyboardFrame: {
+      subjects: [
+        { name: '苏清寒', gender: 'female', presence_mode: 'featured' },
+        { name: '玩家', gender: 'male', presence_mode: 'pov_ambient' },
+      ],
+    },
+  });
+  assert.ok(!/\bsolo\b/i.test(r10Mixed.base_caption), 'ADV-R10: 1 featured + 1 pov_ambient 混合帧必须剥离互斥 solo');
+
+  // 6. r2_04 B-09 & B-10: dialect-compiler 过滤空轨 + NAI V5 负向自冲突剥离
+  const naiEmptyTrackSpec = compileForNai({
+    frame_id: 'f_v5',
+    rating: 'S',
+    base_caption: '1girl, solo, silver hair',
+    negative_extra: 'lowres, silver hair, red eyes',
+    characters: [
+      { name: '白汐', prompt: '1girl, silver hair, blue eyes', uc: 'silver hair, black hair, bad hands' },
+      { name: '空轨角色', prompt: '', uc: 'bad anatomy' },
+    ],
+  }, null, { model: 'nai-diffusion-5-full', seed: 12345 });
+  assert.equal(naiEmptyTrackSpec.payload.parameters.v4_prompt.caption.char_captions.length, 1, 'B-09: 空 prompt 轨道必须过滤');
+  assert.equal(naiEmptyTrackSpec.payload.parameters.v4_negative_prompt.caption.char_captions.length, 1, 'B-09: 正负轨道必须同步过滤保持 1:1');
+  assert.ok(!/\bsilver hair\b/i.test(naiEmptyTrackSpec.payload.parameters.negative_prompt), 'B-10: NAI V5 全局负向不得保留正向已有发色');
+  const v5TrackNeg = naiEmptyTrackSpec.payload.parameters.v4_negative_prompt.caption.char_captions[0].char_caption;
+  assert.ok(!/\bsilver hair\b/i.test(v5TrackNeg), 'B-10: NAI V5 角色负向不得压制自身正向 silver hair');
+  assert.match(v5TrackNeg, /\bblack hair\b/, 'NAI V5 角色负向应保留他角防串色 black hair');
+
+  // 7. ADV-R11 & ADV-R12: Step 3 外部换装归属精确边界与去粘滞
+  const outfits = [{ name: '默认校服', scene_hint: '日常', tags: 'school uniform', rating: 'S' }];
+  const pickedGenericLine = pickBestOutfitForCharacter(outfits, [{ subjects: [{ name: '清寒' }] }], ['清寒'], {
+    otherCharNames: ['苏清寒', '玩家'],
+    stateSummary: '林晚: 刚从外面回来\n\n- 当前换装: [外部专属换装] 黑色夜行衣',
+  });
+  assert.equal(pickedGenericLine, null, 'ADV-R11: 通用字段前缀 "- 当前换装:" + 空行清零应正确豁免卡面衣橱');
+  const pickedOtherSubstr = pickBestOutfitForCharacter(outfits, [{ subjects: [{ name: '清寒' }] }], ['清寒'], {
+    otherCharNames: ['苏清寒', '玩家'],
+    stateSummary: '苏清寒: [外部专属换装] 红色长裙',
+  });
+  assert.ok(pickedOtherSubstr && pickedOtherSubstr.name === '默认校服', 'ADV-R12: 第三方 "苏清寒" 不得子串误伤 "清寒"');
+
+  // 8. ADV-R13 / R14: female_only 缺省性别放行 & male_only 排除 pov_ambient & 通用玩家代称保护
+  const femUnknown = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{ frame_id: 'f1', subjects: [{ name: '书外新女主', gender: '', presence_mode: 'featured' }] }],
+  }, { triggerScope: 'female_only' });
+  assert.equal(femUnknown.skipped, false, 'ADV-R13: female_only 下缺省性别书外角色不得静默整帧丢弃');
+
+  const malePovOnly = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [
+        { name: '白汐', gender: 'female', presence_mode: 'featured' },
+        { name: '玩家', gender: 'male', presence_mode: 'pov_ambient' },
+      ],
+    }],
+  }, { triggerScope: 'male_only' });
+  assert.equal(malePovOnly.skipped, true, 'ADV-R13: male_only 下无脸 pov_ambient 男手不得单独放行纯女性主体帧');
+
+  const playerAliasArchive = {
+    characters: [{ name: '路人甲', aliases: ['你', 'user'], gender: 'female', dna: 'brown hair' }],
+    player: { enabled: false, name: '主角', framePreference: 'hidden' },
+  };
+  const hiddenAliasSb = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [
+        { name: '苏清寒', gender: 'female', presence_mode: 'featured' },
+        { name: '你', gender: 'male', presence_mode: 'featured' },
+      ],
+    }],
+  }, { cardArchive: playerAliasArchive });
+  assert.deepEqual(hiddenAliasSb.frames[0].subjects.map((s) => s.name), ['苏清寒'], 'ADV-R14: NPC 别名含 "你" 不得反杀隐藏玩家通用代称识别');
+
+  // 9. ADV-R16~R19: runHooks null 防护 / reviewPauseStage 空串统一 / job_cancelled 单发去重 / llm-gateway SSE与400诊断
+  const unregNull = registerHook('afterPlan', () => null);
+  try {
+    const hookVal = await runHooks('afterPlan', { skipped: false, frames: [{ frame_id: 'f1' }] });
+    assert.ok(hookVal && Array.isArray(hookVal.frames), 'ADV-R16: runHooks 必须忽略返回 null');
+  } finally {
+    unregNull();
+  }
+
+  assert.equal(isOpenAiFixedTempModel('gpt-5.1'), true);
+  assert.equal(isOpenAiFixedTempModel('my-o3-proxy'), true);
+  assert.equal(isOpenAiFixedTempModel('gpt-4o'), false);
+
+  // LLM 400 "max_tokens is not permitted" 应走参数切换而非降级上限；"must be > 1024" 不得下调至 1024；SSE 提取 usage & finishReason
+  const llmBodiesSeen = [];
+  let llmMockMode = 'param_switch';
+  const advLlmSrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      try { llmBodiesSeen.push(JSON.parse(raw || '{}')); } catch { llmBodiesSeen.push({}); }
+      if (llmMockMode === 'param_switch') {
+        if (llmBodiesSeen.length === 1) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Invalid parameter: max_tokens is not permitted for this model' } }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }] }));
+        return;
+      }
+      if (llmMockMode === 'lower_bound') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'max_tokens is invalid: must be > 1024' } }));
+        return;
+      }
+      if (llmMockMode === 'sse_reasoning') {
+        const sseBody = [
+          'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}',
+          'data: {"choices":[{"delta":{"content":""},"finish_reason":"length"}],"usage":{"total_tokens":42}}',
+          'data: [DONE]',
+          '',
+        ].join('\n');
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(sseBody);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise((resolve) => advLlmSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => advLlmSrv.close());
+  const advLlmBase = `http://127.0.0.1:${advLlmSrv.address().port}/v1`;
+
+  const swRes = await callLlmStructured({
+    profile: { id: 'p_adv', protocol: 'openai', baseUrl: advLlmBase, apiKey: 'sk-test-123', model: 'gpt-4o', maxTokens: 4096 },
+    systemPrompt: 'sys',
+    userPrompt: 'usr',
+  });
+  assert.equal(swRes.text, 'OK');
+  assert.ok(Object.prototype.hasOwnProperty.call(llmBodiesSeen[1], 'max_completion_tokens'), 'ADV-R17: "max_tokens is not permitted" 必须切换为 max_completion_tokens');
+  assert.ok(!swRes.warnings.some((w) => w.includes('上限较低')), 'ADV-R17: 不得误报输出上限较低');
+
+  llmMockMode = 'lower_bound';
+  llmBodiesSeen.length = 0;
+  await assert.rejects(
+    () => callLlmStructured({
+      profile: { id: 'p_adv2', protocol: 'openai', baseUrl: advLlmBase, apiKey: 'sk-test-123', model: 'gpt-4o', maxTokens: 4096 },
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+    }),
+    /LLM HTTP 400/,
+  );
+  assert.equal(llmBodiesSeen.length, 1, 'ADV-R17: "must be > 1024" 不得向错误方向降级 max_tokens 重发');
+
+  llmMockMode = 'sse_reasoning';
+  await assert.rejects(
+    () => callLlmStructured({
+      profile: { id: 'p_adv3', protocol: 'openai', baseUrl: advLlmBase, apiKey: 'sk-test-123', model: 'deepseek-reasoner', stream: true },
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+    }),
+    /思考阶段耗尽输出上限/,
+  );
+
+  // ADV-R18: cancelJob 仅发单次 job_cancelled 且不双序列化 images
+  const cancelledEvents = [];
+  const onSseEvt = (evt) => {
+    if (evt?.event === 'job_cancelled') cancelledEvents.push(evt.data);
+  };
+  orchestrator.eventBus.on('sse', onSseEvt);
+  t.after(() => { orchestrator.eventBus.off('sse', onSseEvt); });
+  const jobTmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cf-adv-job-'));
+  t.after(async () => { await fsp.rm(jobTmpDir, { recursive: true, force: true }); });
+  const jobUdirs = {
+    ownerKey: jobTmpDir,
+    userRoot: jobTmpDir,
+    userImages: path.join(jobTmpDir, 'user_images'),
+    cineframeDir: path.join(jobTmpDir, 'cineframe'),
+    imagesBaseDir: path.join(jobTmpDir, 'user_images', 'cineframe'),
+  };
+  const cancelTargetJob = orchestrator.startJob({
+    cardSlug: 'adv_cancel',
+    startStep: 2,
+    stopAfterStep: 2,
+    targetText: '测试取消',
+  }, jobUdirs);
+  orchestrator.cancelJob(cancelTargetJob.id, jobTmpDir);
+  await orchestrator.waitForJob(cancelTargetJob.id);
+  const matchedCancelEvts = cancelledEvents.filter((e) => e.jobId === cancelTargetJob.id);
+  assert.equal(matchedCancelEvts.length, 1, 'ADV-R18: 单次取消仅应广播 1 次 job_cancelled');
+  assert.equal(Object.prototype.hasOwnProperty.call(matchedCancelEvts[0], 'images'), false, 'ADV-R18: job_cancelled 顶层不得重复序列化 images');
+
+  // 10. ADV-R06 / ADV-R07 / ADV-R20: local-backend /bootstrap 不被挂起上传锁死、/gallery/file 超200与dot-id、parseBodyObj对象校验、ST代理abort与forceStream
+  const { createLocalBackend } = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/local-backend.js')).href);
+  const manyItems = [];
+  for (let i = 0; i < 215; i += 1) {
+    const imgId = i === 210 ? 'img.v2.old' : `img_${i}`;
+    manyItems.push({
+      id: imgId,
+      imageId: imgId,
+      cardSlug: 'adv_card',
+      fileName: `${imgId}.png`,
+      imageUrl: `/user/images/cineframe_adv_card/${imgId}.png`,
+    });
+  }
+  const hangingBe = createLocalBackend({
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/user/files/cineframe_history_v1.json')) {
+        return new Response(JSON.stringify({ version: 1, items: manyItems }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('/user/files/')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (u.includes('/api/files/upload')) {
+        // 模拟 ST 上传永久挂起（监听 abort 清理）
+        return new Promise((_, reject) => {
+          init.signal?.addEventListener?.('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+      }
+      if (u.includes('/user/images/cineframe_adv_card/img.v2.old.png')) {
+        return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (u.includes('/api/backends/chat-completions/generate')) {
+        const body = JSON.parse(init.body || '{}');
+        if (body.stream) {
+          const sse = 'data: {"choices":[{"delta":{"content":"stream_ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n';
+          return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }), { status: 200 });
+      }
+      if (u.startsWith('https://workbuddy.cn/')) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  // 触发一次配置写盘使上传挂起，然后调用 /bootstrap 验证限时放行不死锁
+  await assert.doesNotReject(async () => {
+    await hangingBe.dispatchApiRequest('/bootstrap', { method: 'GET', timeoutMs: 3000 });
+  }, 'ADV-R06: /bootstrap 不得被挂起的 ST 文件上传锁死');
+
+  // ADV-R07: 超 200 项与含点号 imageId 仍可命中
+  const gFile = await hangingBe.dispatchApiRequest('/gallery/file/adv_card/img.v2.old', { method: 'GET' });
+  assert.equal(gFile.ok, true);
+  assert.equal(gFile.contentType, 'image/png');
+  assert.ok(gFile.buffer instanceof Uint8Array && gFile.buffer.length === 4, 'ADV-R07: 超 200 条且含点号的 imageId 必须命中并返回二进制');
+
+  // ADV-R20(c): parseBodyObj 对象体超 2MB 必须 413
+  await assert.rejects(
+    () => hangingBe.dispatchApiRequest('/config', { method: 'POST', body: { oversized: 'a'.repeat(2.2 * 1024 * 1024) } }),
+    (err) => err?.statusCode === 413 && err?.code === 'ERR_PAYLOAD_TOO_LARGE',
+  );
+
+  // ADV-R20(b): forceStream / workbuddy 走 ST 代理必须透传 stream:true 并正确解包 SSE
+  const wbProxyRes = await hangingBe.core.llmGateway.callLlmStructured({
+    profile: { id: 'p_wb', providerId: 'workbuddy', protocol: 'openai', baseUrl: 'https://workbuddy.cn/v2', apiKey: 'sk-wb', model: 'glm-5' },
+    systemPrompt: 'sys',
+    userPrompt: 'usr',
+  });
+  assert.equal(wbProxyRes.text, 'stream_ok', 'ADV-R20: workbuddy 走 ST 代理时必须保留 stream:true 并正确返回 SSE 正文');
+});
+
+test('Wave 2 前端二轮对抗回归：世界书容错/持久化先于ack/generateRaw与iframe探测/审片保稿与TTL/直装err.images挽救/对账persistMaxFramesOverride/Portal与状态栏防误判', async (t) => {
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevFetch = globalThis.fetch;
+  const prevElProto = globalThis.Element;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSetTimeout = globalThis.setTimeout;
+
+  const lsStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(k, String(v)); },
+    removeItem: (k) => { lsStore.delete(k); },
+  };
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.requestAnimationFrame = (fn) => prevSetTimeout(fn, 1);
+
+  const chatMessages = [
+    { is_user: true, mes: 'hi', swipe_id: 0 },
+    {
+      is_user: false,
+      mes: '正文第一段足够长。\n正文第二段足够长。',
+      swipe_id: 0,
+      extra: {
+        cineframe: {
+          __uid: 'uid_w2_m1',
+          swipes: {
+            0: {
+              slots: [
+                {
+                  slotGroupId: 'slot_cover',
+                  slotKind: 'named',
+                  maxFramesOverride: 2,
+                  activeVersionId: 'v_cov_1',
+                  versions: [{
+                    id: 'v_cov_1',
+                    imageId: 'img_cov_1',
+                    cardSlug: 'card_w2',
+                    imageUrl: '/u/cov1.png',
+                    storyboard: { frames: [{ frame_id: 'f1', title: '封面' }] },
+                    charCaptions: [{ name: '苏清寒', char_caption: '1girl, white hair', centers: [{ x: 0.5, y: 0.5 }] }],
+                  }],
+                },
+              ],
+            },
+          },
+        },
+        forgeDirector: {
+          swipes: {
+            0: {
+              slots: [
+                { id: 'fd_old', imageId: 'img_fd_old', imageUrl: '/u/fd_old.png', title: '旧存档图' },
+              ],
+            },
+          },
+        },
+      },
+    },
+  ];
+
+  let curChatId = 'chat_w2_main';
+  let failNextSaveChat = false;
+  let saveChatAttempts = 0;
+  const ackedJobIds = [];
+  const parentGenerateRawCalls = [];
+  const serverJobs = new Map();
+  let nextFetchOverride = null;
+
+  const stCtx = {
+    chat: chatMessages,
+    chatId: curChatId,
+    getCurrentChatId: () => curChatId,
+    saveChat: async () => {
+      saveChatAttempts += 1;
+      if (failNextSaveChat) {
+        failNextSaveChat = false;
+        throw new Error('DISK_WRITE_CONFLICT');
+      }
+    },
+    extensionSettings: {},
+    chatCompletionSettings: { openai_max_tokens: 1024 },
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'w2-csrf' }),
+    eventSource: { on: () => {} },
+    event_types: { MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', CHAT_CHANGED: 'CHAT_CHANGED' },
+  };
+
+  globalThis.SillyTavern = { getContext: () => stCtx };
+  // P1-12: 模拟 iframe 环境，TavernHelper 仅挂在 window.parent 上
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: { getContext: () => stCtx },
+    parent: {
+      TavernHelper: {
+        generateRaw: async (opts) => {
+          parentGenerateRawCalls.push(opts);
+          return JSON.stringify({
+            skipped: false,
+            frames: [{ frame_id: 'f1', anchor_quote: '正文第一段足够长。', subjects: [{ name: '苏清寒', gender: 'female', presence_mode: 'featured' }] }],
+          });
+        },
+      },
+    },
+    CineFrame: {
+      collectCardBundle: async () => ({ cardSlug: 'card_w2', cardName: 'W2卡', worldbookEntries: [] }),
+      collectTurnContext: async ({ mesId: mId, swipeId: sId, userDemand }) => ({
+        mesId: mId,
+        swipeId: sId ?? 0,
+        chatId: curChatId,
+        targetText: chatMessages[mId]?.mes || '',
+        historyText: '',
+        stateVars: {},
+        mvuStateSummary: '',
+        userDemand: userDemand || '',
+        cardBundle: { cardSlug: 'card_w2', cardName: 'W2卡', worldbookEntries: [] },
+      }),
+    },
+  };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (nextFetchOverride) {
+      const handler = nextFetchOverride;
+      const customRes = await handler(u, init);
+      if (customRes) return customRes;
+    }
+    if (u.endsWith('/bootstrap')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        serverVersion: '2.1.6',
+        config: { activeEngine: 'nai', nai: { apiKey: '' }, llm: { profiles: [], slots: { step1: 'p1', step2: 'tavern_host', step3: 'tavern_host' } } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('/worldbooks/resolve')) {
+      return new Response(JSON.stringify({ ok: true, primaryBook: null, globalBooks: [], matchReason: 'none' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/stages/build-prompt')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        minTokensFloor: 6144,
+        messages: [{ role: 'user', content: 'prompt' }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.endsWith('/stages/parse-output')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        storyboard: { frames: [{ frame_id: 'f1', title: '一帧', anchor_quote: '正文第一段足够长。', subjects: [] }] },
+        expandedFrames: [{ frame_id: 'f1', base_caption: '1girl', char_captions: [] }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const ackMatch = /\/jobs\/([^/]+)\/ack$/.exec(u);
+    if (ackMatch) {
+      const jid = decodeURIComponent(ackMatch[1]);
+      ackedJobIds.push(jid);
+      const sj = serverJobs.get(jid);
+      if (sj) sj.ackedAt = new Date().toISOString();
+      return new Response(JSON.stringify({ ok: true, jobId: jid }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('/jobs?')) {
+      return new Response(JSON.stringify({ ok: true, jobs: Array.from(serverJobs.values()) }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const jobGet = /\/jobs\/([^/?]+)$/.exec(u);
+    if (jobGet && (!init.method || init.method === 'GET')) {
+      const sj = serverJobs.get(decodeURIComponent(jobGet[1])) || { id: decodeURIComponent(jobGet[1]), status: 'running', images: [] };
+      return new Response(JSON.stringify({ ok: true, job: sj }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.endsWith('/jobs/run')) {
+      return new Response(JSON.stringify({ ok: true, completed: true, skipped: true, reason: 'ok' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  t.after(async () => {
+    await new Promise((r) => prevSetTimeout(r, 20));
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.fetch = prevFetch;
+    globalThis.Element = prevElProto;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.localStorage = prevLocalStorage;
+  });
+
+  const sharedMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href);
+  const floorMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/floor-card-ui.js')).href);
+  const wbMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-worldbook.js')).href);
+  const dirMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-director.js')).href);
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  const localBeMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/local-backend.js')).href);
+  const orchMod = await import(pathToFileURL(path.resolve(__dirname, '../server-plugin/core/orchestrator.js')).href);
+
+  // 初始化扩展挂载 DOM 容器
+  const chatEl = doc.createElement('div');
+  chatEl.id = 'chat';
+  doc.body.appendChild(chatEl);
+  const extSettingsEl = doc.createElement('div');
+  extSettingsEl.id = 'extensions_settings';
+  doc.body.appendChild(extSettingsEl);
+  await idxMod.bootstrap();
+
+  // 1. P0-3 & P1-12: iframe 下探测 parent.TavernHelper 并传 custom_api.max_tokens=6144
+  idxMod.state.serverConfig.llm.slots = { step1: 'p1', step2: 'tavern_host', step3: 'tavern_host' };
+  await idxMod.executePipeline({ mesId: 1, swipeId: 0, startStep: 2, stopAfterStep: 3, maxFramesOverride: 4 });
+  assert.equal(parentGenerateRawCalls.length, 2, 'P1-12: Step2 与 Step3 均必须探测并命中 window.parent.TavernHelper');
+  assert.equal(parentGenerateRawCalls[0].max_tokens, undefined, 'P0-3: 禁止顶层传 max_tokens');
+  assert.equal(parentGenerateRawCalls[0].custom_api?.max_tokens, 6144, 'P0-3: Step2 必须通过 custom_api.max_tokens 传 6144');
+  assert.equal(parentGenerateRawCalls[1].custom_api?.max_tokens, 6144, 'P0-3: Step3 必须通过 custom_api.max_tokens 传 6144');
+
+  // 2. P0-1 & P1-10: 世界书静默自动保存失败/半成品空名不阻断出图 + silent:true 不弹红错 + 保留 wbDirty
+  const wbToasts = [];
+  let wbSaveAttempts = 0;
+  const wbSt = {
+    wbDirty: true,
+    writerBusy: false,
+    editingWorldbook: {
+      id: 'wb_w2_1',
+      name: '测试书',
+      entries: [{ id: 'c1', kind: 'character', name: '', _pendingEmptyName: true }],
+    },
+    activeWorldbook: { id: 'wb_w2_1', name: '测试书', entries: [{ id: 'c1', kind: 'character', name: '苏清寒' }] },
+  };
+  const wbTab = wbMod.createWorldbookTab({
+    getState: () => wbSt,
+    getPrefs: () => ({ characterScope: 'all', prevGeneralCharacterScope: 'all', prevWbCharacterScope: 'wb_enabled_solo' }),
+    savePrefs: () => {},
+    getServerConfig: () => ({}),
+    getCardBundle: () => ({ cardSlug: 'card_w2', cardName: 'W2卡' }),
+    showToast: (msg, type) => wbToasts.push({ msg, type }),
+    onSaveWorldbook: async () => {
+      wbSaveAttempts += 1;
+      throw new Error('409 CONFLICT');
+    },
+  });
+  void wbTab;
+  const silentEmptyRes = await wbSt.flushDirtyWorldbook({ silent: true });
+  assert.equal(silentEmptyRes?.ok, false);
+  assert.equal(silentEmptyRes?.validationFailed, true, 'P1-10: 空名半成品不得静默覆写落盘');
+  assert.equal(wbSaveAttempts, 0, 'P1-10: 预检拦截时不得调用 onSaveWorldbook');
+  assert.equal(wbSt.wbDirty, true, 'P1-10: 预检拦截后必须保留 wbDirty=true');
+  assert.equal(wbToasts.filter((x) => x.type === 'err').length, 0, 'P0-1: silent:true 不得再受 || true 影响弹红错');
+
+  // 即使保存抛出 409，executePipeline 出图主流程也不得 throw 硬阻断
+  idxMod.state.wbDirty = true;
+  idxMod.state.editingWorldbook = { id: 'wb_w2_1', name: '测试书', entries: [{ id: 'c1', kind: 'character', name: '苏清寒' }] };
+  idxMod.state.flushDirtyWorldbook = async () => ({ ok: false, error: new Error('409_WORLDBOOK_CONFLICT') });
+  const pipeWithBrokenWb = await idxMod.executePipeline({ mesId: 1, swipeId: 0, startStep: 2, stopAfterStep: 3, maxFramesOverride: 1 });
+  assert.equal(pipeWithBrokenWb?.ok, true, 'P0-1: 世界书自动保存失败不得硬阻断正常出图');
+
+  // 3. P0-2: 恢复/挽救路径在 saveChat 失败时绝不 ackServerJob，成功重试后才 ack
+  failNextSaveChat = true;
+  serverJobs.set('sj_w2_savefail', {
+    id: 'sj_w2_savefail',
+    chatId: curChatId,
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'salvage_slot',
+    status: 'failed',
+    error: '429',
+    images: [{ imageId: 'img_sf_1', cardSlug: 'card_w2', imageUrl: '/u/sf1.png' }],
+    storyboard: { frames: [{ frame_id: 'f1', anchor_quote: '正文第一段足够长。' }] },
+  });
+  await idxMod.recoverCompletedJobsForChat({ reason: 'w2_save_fail_test' });
+  assert.ok(!ackedJobIds.includes('sj_w2_savefail'), 'P0-2: saveChat 失败时绝不允许 ackServerJob');
+  assert.equal(serverJobs.get('sj_w2_savefail').ackedAt, undefined, 'P0-2: 服务端任务 ackedAt 必须保持未确认以便下次重试');
+
+  // 下一次恢复时（本地如果因刷新丢失但图片未持久化，或重新校验）saveChat 成功即正常 ack
+  chatMessages[1].extra.cineframe.swipes['0'].slots = chatMessages[1].extra.cineframe.swipes['0'].slots.filter(
+    (s) => s.slotGroupId !== 'salvage_slot',
+  );
+  await idxMod.recoverCompletedJobsForChat({ reason: 'w2_save_retry_ok' });
+  assert.ok(ackedJobIds.includes('sj_w2_savefail'), 'P0-2: saveChat 真正成功后必须正常 ackServerJob');
+
+  // 4. P1-7: serializeJobSummary 透传 persistMaxFramesOverride:false，断线恢复不篡改具名槽 maxFramesOverride:2
+  const startedSingleRerollJob = orchMod.startJob({
+    chatId: curChatId,
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'slot_cover',
+    maxFramesOverride: 1,
+    persistMaxFramesOverride: false,
+    startStep: 4,
+    stopAfterStep: 4,
+  }, { userRoot: 'test_root', cineframeDir: 'test_cf' });
+  const serializedSingle = orchMod.serializeJobSummary(startedSingleRerollJob);
+  assert.equal(serializedSingle.persistMaxFramesOverride, false, 'P1-7: 后端序列化摘要必须保留 persistMaxFramesOverride:false');
+  await orchMod.cancelJob(startedSingleRerollJob.id, 'test_root');
+
+  serverJobs.set('sj_w2_reroll_cov', {
+    id: 'sj_w2_reroll_cov',
+    chatId: curChatId,
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'slot_cover',
+    maxFrames: 1,
+    persistMaxFramesOverride: false,
+    status: 'completed',
+    images: [{ imageId: 'img_cov_2', cardSlug: 'card_w2', imageUrl: '/u/cov2.png' }],
+    storyboard: { frames: [{ frame_id: 'f1', anchor_quote: '封面' }] },
+  });
+  await idxMod.recoverCompletedJobsForChat({ reason: 'w2_reroll_recover' });
+  const covSlotAfterRecover = chatMessages[1].extra.cineframe.swipes['0'].slots.find((s) => s.slotGroupId === 'slot_cover');
+  assert.equal(covSlotAfterRecover.versions.length, 2);
+  assert.equal(covSlotAfterRecover.maxFramesOverride, 2, 'P1-7: 单帧重绘对账恢复不得把具名槽原有 maxFramesOverride=2 篡改成 1');
+
+  // 5. P1-8: 具名槽位 slot_1_cg / legacy_cg 不拆匿名槽；slot_cover 运行中不阻塞默认槽 ''；legacy_fd_0_0_0 微调迁移保留原图
+  idxMod.upsertResultsIntoMessage({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'slot_1_cg',
+    items: [
+      { frame: { imageId: 's1_1', cardSlug: 'card_w2', url: '/u/s1_1.png' } },
+      { frame: { imageId: 's1_2', cardSlug: 'card_w2', url: '/u/s1_2.png' } },
+      { frame: { imageId: 's1_3', cardSlug: 'card_w2', url: '/u/s1_3.png' } },
+      { frame: { imageId: 's1_4', cardSlug: 'card_w2', url: '/u/s1_4.png' } },
+    ],
+  });
+  const s1CgSlots = chatMessages[1].extra.cineframe.swipes['0'].slots.filter((s) => s.slotGroupId === 'slot_1_cg');
+  assert.equal(s1CgSlots.length, 1);
+  assert.equal(s1CgSlots[0].versions.length, 4, 'P1-8: slot_1_cg 具名槽 4 帧必须全部收入同槽，绝不拆帧泄漏');
+
+  assert.equal(sharedMod.slotMatchesGroupId({ slotGroupId: 'slot_cover', slotKind: 'named' }, ''), false, 'P1-8: slot_cover 不得匹配默认槽 ""');
+  assert.equal(sharedMod.slotMatchesGroupId({ slotGroupId: 'slot_main' }, ''), true, '向后兼容 slot_main 默认槽');
+
+  idxMod.upsertResultsIntoMessage({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'legacy_fd_old',
+    items: [{ frame: { imageId: 'img_fd_new', cardSlug: 'card_w2', url: '/u/fd_new.png' } }],
+  });
+  const migratedLegacy = chatMessages[1].extra.cineframe.swipes['0'].slots.find((s) => s.slotGroupId === 'legacy_fd_old');
+  assert.ok(migratedLegacy, 'P1-8: legacy_fd_old 微调应迁移进 cineframe 槽');
+  assert.equal(migratedLegacy.versions.length, 2, 'P1-8: legacy 迁移后必须保留原历史版本与新微调版本（2/2 分页）');
+
+  // 6. P1-9 & P2-14: hasSubstantiveStoryContent 不误放行含 [data-st-ui] 的底部包装容器；restorePortalFallbackImages 保持原位顺序
+  const testMesText = doc.createElement('div');
+  testMesText.className = 'mes_text';
+  const storyP = doc.createElement('p');
+  storyP.textContent = '这是正文第一段，描写月光照在甲板上的情景。';
+  const bottomBar = doc.createElement('div');
+  bottomBar.className = 'bottom-bar';
+  const statusP = doc.createElement('p');
+  statusP.textContent = '第3日 · 夜 · 码头 · 潮汐退去，栈桥空无一人';
+  const stUi = doc.createElement('div');
+  stUi.setAttribute('data-st-ui', '1');
+  bottomBar.appendChild(statusP);
+  bottomBar.appendChild(stUi);
+  testMesText.appendChild(storyP);
+  testMesText.appendChild(bottomBar);
+  assert.equal(floorMod.findTrailingFrontendBoundary(testMesText), bottomBar, 'P1-9: 含状态句+[data-st-ui]的底部包装盒必须识别为尾部边界');
+
+  // P2-14: 嵌套 Portal 占位图恢复保持 [outerPh, innerPortal] 原始子节点顺序，且不误摘装饰图
+  const pOrderMes = doc.createElement('div');
+  pOrderMes.className = 'mes';
+  pOrderMes.setAttribute('mesid', '1');
+  const pOrderText = doc.createElement('div');
+  pOrderText.className = 'mes_text';
+  const pOuter = doc.createElement('div');
+  pOuter.setAttribute('data-cf-slot-portal', 'slot_cover');
+  const pOuterPh = doc.createElement('img');
+  pOuterPh.setAttribute('src', 'outer_ph.png');
+  const pDecorImg = doc.createElement('img');
+  pDecorImg.className = 'portal-frame';
+  pDecorImg.setAttribute('src', 'frame.png');
+  const pInner = doc.createElement('div');
+  pInner.setAttribute('data-cf-slot-portal', 'inner_sub');
+  pOuter.appendChild(pOuterPh);
+  pOuter.appendChild(pDecorImg);
+  pOuter.appendChild(pInner);
+  pOrderText.appendChild(pOuter);
+  pOrderMes.appendChild(pOrderText);
+  chatEl.appendChild(pOrderMes);
+
+  const pFloorMgr = floorMod.createFloorCardManager({
+    getState: () => idxMod.state,
+    getPrefs: () => ({ insertPosition: 'anchor', themeMode: 'dark' }),
+    getActiveEngine: () => 'nai',
+    showToast: () => {},
+  });
+  pFloorMgr.reconcileAllMessages();
+  assert.ok(pOuter.children.includes(pDecorImg), 'P2-14: 带 portal-frame 类的装饰图不得在填充期被误摘除');
+  assert.ok(!pOuter.children.includes(pOuterPh), '填充期占位图应被暂时摘除');
+  const savedCovSlots = chatMessages[1].extra.cineframe.swipes['0'].slots;
+  chatMessages[1].extra.cineframe.swipes['0'].slots = savedCovSlots.filter((s) => s.slotGroupId !== 'slot_cover');
+  pFloorMgr.reconcileAllMessages();
+  assert.equal(pOuter.children[0], pOuterPh, 'P2-14: 删空后占位图必须恢复到原位索引 0（在 innerPortal 之前），而非追加到末尾');
+  assert.equal(pOuter.children[2], pInner);
+  chatMessages[1].extra.cineframe.swipes['0'].slots = savedCovSlots;
+  pOrderMes.remove();
+
+  // 7. P1-11: 空 imageId 批次内及跨次落盘基于 imageUrl 去重
+  idxMod.upsertResultsIntoMessage({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'dup_url_slot',
+    items: [
+      { frame: { url: '/u/no_id_1.png' } },
+      { frame: { url: '/u/no_id_1.png' } },
+    ],
+  });
+  const dupUrlSlot = chatMessages[1].extra.cineframe.swipes['0'].slots.find((s) => s.slotGroupId === 'dup_url_slot');
+  assert.equal(dupUrlSlot.versions.length, 1, 'P1-11: 无 imageId 时必须按 imageUrl 兜底去重，绝不写双份');
+
+  // 8. P1-6: /jobs/run 直接 reject 且携带 err.images（即使 job.serverJobId 为空）也必须触发 catch 挽救写入楼层
+  nextFetchOverride = async (u) => {
+    if (u.endsWith('/jobs/run')) {
+      return new Response(JSON.stringify({
+        ok: false,
+        code: 'JOB_ERROR',
+        error: '第2帧出错',
+        jobId: 'sj_run_reject_with_imgs',
+        images: [{ imageId: 'img_rej_1', cardSlug: 'card_w2', imageUrl: '/u/rej1.png' }],
+      }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    return null;
+  };
+  idxMod.state.serverConfig.llm.slots = { step1: 'p1', step2: 'p1', step3: 'p1' };
+  const rejectSalvageRes = await idxMod.executePipeline({
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'salvage_reject_slot',
+    startStep: 4,
+    stopAfterStep: 4,
+    storyboard: { frames: [{ frame_id: 'f1', anchor_quote: '正文第一段足够长。' }] },
+    expandedFrames: [{ frame_id: 'f1', base_caption: '1girl', char_captions: [] }],
+  });
+  nextFetchOverride = null;
+  assert.equal(rejectSalvageRes?.partialCount, 1, 'P1-6: /jobs/run 直接 reject 但 err.images 非空时必须挽救成功');
+  const rejSlot = chatMessages[1].extra.cineframe.swipes['0'].slots.find((s) => s.slotGroupId === 'salvage_reject_slot');
+  assert.ok(rejSlot && rejSlot.versions.length === 1 && rejSlot.versions[0].imageId === 'img_rej_1');
+  void localBeMod;
+
+  // 9. P2-16: 200 + text/html 代理回退页必须明确抛错而非当作成功对象返回
+  nextFetchOverride = async (u) => {
+    if (u.endsWith('/ping-html')) {
+      return new Response('<html><body>Proxy Fallback</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    return null;
+  };
+  await assert.rejects(
+    () => sharedMod.apiFetch('/ping-html'),
+    (e) => e?.code === 'ERR_NON_JSON_RESPONSE',
+    'P2-16: 200 + text/html 回退页必须抛 ERR_NON_JSON_RESPONSE 错误',
+  );
+  nextFetchOverride = null;
+
+  // 10. P0-4 & P0-5 & P2-13: 审片台在 after_step3 缺 Key 拦截不丢稿 + isSlotRunning 不跨槽误杀 + 审片续期
+  const pausedTsOld = Date.now() - (3 * 60 * 60 * 1000);
+  idxMod.state.activeJobs.set('job_slot_a_paused', {
+    jobId: 'job_slot_a_paused',
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'slot_a',
+    status: 'paused_step2',
+    pausedAt: pausedTsOld,
+    startedAt: pausedTsOld,
+    anchorHint: '旧锚点提示',
+    userDemand: '初始要求',
+    storyboard: { frames: [{ frame_id: 'f1', title: '原始', subjects: [] }] },
+  });
+  // 检查无关槽位 slot_b 不得清理 slot_a 的暂停任务
+  const bRunning = idxMod.isSlotRunning(1, 0, 'slot_b');
+  assert.equal(bRunning, false);
+  assert.equal(idxMod.state.activeJobs.has('job_slot_a_paused'), true, 'P0-5: 检查槽位 B 时不得跨槽误删槽位 A 的暂停任务');
+
+  // 验证 tab-director 在缺 Key 拦截切页后草稿仍在，且编辑触发 touchPausedJob
+  let touchedJobId = '';
+  const dirTab = dirMod.createDirectorTab({
+    getState: () => idxMod.state,
+    getPrefs: () => ({ pauseMode: 'after_step3', characterScope: 'all', engineOverride: '' }),
+    savePrefs: () => {},
+    getServerConfig: () => ({ activeEngine: 'nai', nai: { apiKey: '' }, llm: { profiles: [], slots: {} } }),
+    getActiveEngine: () => 'nai',
+    getAllChains: () => [],
+    getActiveChain: () => ({ id: '2.5d串', name: '2.5D' }),
+    getWriterPresetsAll: () => [],
+    getActiveWriterPreset: () => null,
+    getCardBundle: () => ({ cardSlug: 'card_w2', cardName: 'W2卡' }),
+    resolveSlotLabel: () => '随酒馆',
+    resolveSizeLabel: () => '自动',
+    openDetailsSet: new Set(),
+    showToast: () => {},
+    render: () => {},
+    deps: {
+      touchPausedJob: (jid) => {
+        touchedJobId = jid;
+        const j = idxMod.state.activeJobs.get(jid);
+        if (j) j.pausedAt = Date.now();
+      },
+      onContinueFromStep2: () => {},
+    },
+  });
+  const titleInp = { dataset: { cfRev2Frame: '0', cfRev2Field: 'title' }, value: '玩家手改标题', _listeners: new Map(), addEventListener(ev, fn) { const a = this._listeners.get(ev) || []; a.push(fn); this._listeners.set(ev, a); }, async trigger(ev) { for (const f of this._listeners.get(ev) || []) await f({ target: this, currentTarget: this }); } };
+  const dirRootStub = {
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === '[data-cf-rev2-frame]' ? [titleInp] : []),
+  };
+  const dirRenderedHtml = dirTab.render();
+  assert.ok(dirRenderedHtml.includes('草稿未保存'), 'P2-17: 世界书有脏草稿时，导演总控必须显示草稿未保存提示');
+  dirTab.wire(dirRootStub, {});
+  await titleInp.trigger('input');
+  assert.equal(touchedJobId, 'job_slot_a_paused', 'P0-5: 审片输入必须触发 touchPausedJob 续期 pausedAt');
+  assert.equal(idxMod.state.activeJobs.get('job_slot_a_paused')._draftStoryboard?.frames?.[0]?.title, '玩家手改标题', 'P0-4: 手改分镜草稿必须同步保存到 job._draftStoryboard 防切页丢稿');
+});
+
+test('Wave 3 五项 P1 收口回归：inFlightAckSave 防抢先裸ack / 世界书草稿清理不复活 / /gallery/file 含点号ID / deleteGalleryImage 双键匹配 / 前置头衔复合名拦截与绑定', async (t) => {
+  // --- 1. P1-3 & P1-4: 服务端 /gallery/file 含点号 imageId + deleteGalleryImage id/imageId/fileName 双键匹配 ---
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'cineframe-w3-p1-'));
+  const rawUserDirs = {
+    root: tempRoot,
+    userImages: path.join(tempRoot, 'user_images'),
+  };
+  const { router, server: appServer } = createMiniExpressRouter(rawUserDirs);
+  await plugin.init(router);
+  const appBase = await startServer(appServer);
+  const orchMod = require('../server-plugin/core/orchestrator');
+  const resolvedDirs = orchMod.resolveUserDirs({ user: { directories: rawUserDirs } });
+
+  t.after(async () => {
+    await plugin.exit();
+    await new Promise((r) => appServer.close(r));
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const validPng = createValidPngBuffer(16, 16);
+  const cardImgDir = path.join(resolvedDirs.imagesBaseDir, 'w3_card');
+  await fsp.mkdir(cardImgDir, { recursive: true });
+  await fsp.mkdir(resolvedDirs.cineframeDir, { recursive: true });
+  await fsp.writeFile(path.join(cardImgDir, 'job.v1.png'), validPng);
+  await fsp.writeFile(path.join(cardImgDir, 'img_real_2.webp'), Buffer.from('RIFFWEBP'));
+  await fsp.writeFile(
+    path.join(resolvedDirs.cineframeDir, 'history-index.json'),
+    JSON.stringify({
+      version: 1,
+      items: [
+        {
+          id: 'hist_rec_dot_1',
+          imageId: 'job.v1',
+          cardSlug: 'w3_card',
+          fileName: 'job.v1.png',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'hist_rec_2',
+          imageId: 'img_real_2',
+          cardSlug: 'w3_card',
+          fileName: 'img_real_2.webp',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  // P1-3: 含点号 imageId (`job.v1`) 不应被 path.extname 误判扩展名而返回 404
+  const dotFileRes = await fetch(`${appBase}/api/plugins/cineframe/gallery/file/w3_card/job.v1`);
+  assert.equal(dotFileRes.status, 200, 'P1-3: /gallery/file 含点号 imageId(job.v1) 必须匹配 job.v1.png 返回 200');
+  assert.equal(dotFileRes.headers.get('content-type'), 'image/png');
+  const dotBytes = Buffer.from(await dotFileRes.arrayBuffer());
+  assert.equal(dotBytes.equals(validPng), true);
+
+  const missingDotRes = await fetch(`${appBase}/api/plugins/cineframe/gallery/file/w3_card/job.missing.v1`);
+  assert.equal(missingDotRes.status, 404);
+
+  // P1-4: 按 imageId (`job.v1`) 删除（与记录 id `hist_rec_dot_1` 不同），必须删索引且删文件
+  const delByImageIdRes = await fetch(`${appBase}/api/plugins/cineframe/gallery/w3_card/job.v1`, { method: 'DELETE' });
+  assert.equal(delByImageIdRes.status, 200);
+  const delByImageIdJson = await delByImageIdRes.json();
+  assert.equal(delByImageIdJson.deleted, true, 'P1-4: DELETE /gallery/:slug/:imageId 按 imageId 必须命中并删除');
+  assert.equal(fs.existsSync(path.join(cardImgDir, 'job.v1.png')), false, 'P1-4: 对应磁盘图片文件必须被同步 unlink');
+
+  // P1-4: 按 fileName (`img_real_2.webp`) 也能双键匹配删除
+  const delByFileRes = await fetch(`${appBase}/api/plugins/cineframe/gallery/w3_card/img_real_2.webp`, { method: 'DELETE' });
+  const delByFileJson = await delByFileRes.json();
+  assert.equal(delByFileJson.deleted, true, 'P1-4: DELETE /gallery 按 fileName/imageId/id 均可命中删除');
+  assert.equal(fs.existsSync(path.join(cardImgDir, 'img_real_2.webp')), false);
+  const idxAfterDel = JSON.parse(fs.readFileSync(path.join(resolvedDirs.cineframeDir, 'history-index.json'), 'utf8'));
+  assert.equal(idxAfterDel.items.length, 0);
+
+  // --- 2. P1-5: 前置头衔同位语复合名（如 "剑阁首席，李慕白"）识别已知角色 ---
+  const scopeGuardDisRes = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      title: '剑阁首席李慕白现身',
+      subjects: [
+        { name: '苏婉', gender: 'female', presence_mode: 'featured' },
+        { name: '剑阁首席，李慕白', gender: 'male', presence_mode: 'featured' },
+      ],
+    }],
+  }, {
+    triggerScope: 'all',
+    worldbookCtx: {
+      enabledRoster: [{ id: 'e_su', name: '苏婉', aliases: [], gender: 'female' }],
+      disabledRoster: [{ id: 'd_li', name: '李慕白', aliases: [], gender: 'male' }],
+    },
+  });
+  const disNames = scopeGuardDisRes.frames[0].subjects.map((s) => s.name);
+  assert.deepEqual(disNames, ['苏婉'], 'P1-5: 头衔在前的禁用复合名 "剑阁首席，李慕白" 必须整槽拦截，绝不放行头衔或本人');
+
+  const scopeGuardEnRes = enforceStoryboardCharacterScope({
+    skipped: false,
+    frames: [{
+      frame_id: 'f1',
+      subjects: [{ name: '剑阁首席，李慕白', gender: 'male', presence_mode: 'featured' }],
+    }],
+  }, {
+    triggerScope: 'wb_enabled_solo',
+    worldbookCtx: {
+      enabledRoster: [{ id: 'e_li', name: '李慕白', aliases: [], gender: 'male' }],
+      disabledRoster: [],
+    },
+  });
+  assert.equal(scopeGuardEnRes.frames[0].subjects.length, 1, 'P1-5: 仅 1 个片段命中启用角色时必须保持单槽不拆成两人');
+  assert.equal(scopeGuardEnRes.frames[0].subjects[0].name, '剑阁首席，李慕白');
+
+  // --- 3. P1-1 & P1-2: 前端竞态防提前 ack 与世界书草稿清理不复活 ---
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevFetch = globalThis.fetch;
+  const prevElProto = globalThis.Element;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSetTimeout = globalThis.setTimeout;
+
+  const lsStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(k, String(v)); },
+    removeItem: (k) => { lsStore.delete(k); },
+  };
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.requestAnimationFrame = (fn) => prevSetTimeout(fn, 1);
+
+  const chatMessages = [
+    { is_user: true, mes: 'hi', swipe_id: 0 },
+    {
+      is_user: false,
+      mes: '长剧情正文段落。',
+      swipe_id: 0,
+      extra: { cineframe: { __uid: 'uid_w3_m1', swipes: { 0: { slots: [] } } } },
+    },
+  ];
+  const curChatId = 'chat_w3_p1';
+  let activeCardSlug = 'card_a';
+  let activeCardName = '卡A';
+  let saveGate = null;
+  let saveChatFinishedAt = 0;
+  let ackCallTime = 0;
+  const ackedJobIds = [];
+  const serverJobs = new Map();
+  const serverBooks = new Map([
+    ['wb_a', { id: 'wb_a', name: '卡A世界书', entries: [{ id: 'c_a', kind: 'character', name: '卡A旧服务端名' }] }],
+    ['wb_b', { id: 'wb_b', name: '卡B世界书', entries: [{ id: 'c_b', kind: 'character', name: '卡B角色' }] }],
+  ]);
+
+  const stCtx = {
+    chat: chatMessages,
+    chatId: curChatId,
+    getCurrentChatId: () => curChatId,
+    saveChat: async () => {
+      if (saveGate) {
+        await saveGate;
+      }
+      saveChatFinishedAt = Date.now();
+    },
+    extensionSettings: {},
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'w3-csrf' }),
+    eventSource: { on: () => {} },
+    event_types: { MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', CHAT_CHANGED: 'CHAT_CHANGED' },
+  };
+
+  globalThis.SillyTavern = { getContext: () => stCtx };
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: { getContext: () => stCtx },
+    CineFrame: {
+      collectCardBundle: async () => ({ cardSlug: activeCardSlug, cardName: activeCardName, worldbookEntries: [] }),
+    },
+  };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith('/bootstrap')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        serverVersion: '2.1.6',
+        config: { activeEngine: 'nai', nai: { apiKey: '' }, llm: { profiles: [], slots: {} } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('/worldbooks/resolve')) {
+      const bookId = activeCardSlug === 'card_a' ? 'wb_a' : 'wb_b';
+      const book = serverBooks.get(bookId) || null;
+      return new Response(JSON.stringify({
+        ok: true,
+        primaryBook: book,
+        globalBooks: [],
+        matchReason: book ? 'explicit_bind' : 'none',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const wbPutMatch = /\/worldbooks\/([^/?]+)$/.exec(u);
+    if (wbPutMatch && init.method === 'PUT') {
+      const bid = decodeURIComponent(wbPutMatch[1]);
+      const parsedBody = JSON.parse(init.body || '{}');
+      const savedBook = JSON.parse(JSON.stringify(parsedBody.worldbook));
+      serverBooks.set(bid, savedBook);
+      return new Response(JSON.stringify({ ok: true, worldbook: savedBook }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const ackMatch = /\/jobs\/([^/]+)\/ack$/.exec(u);
+    if (ackMatch) {
+      const jid = decodeURIComponent(ackMatch[1]);
+      ackCallTime = Date.now();
+      ackedJobIds.push(jid);
+      const sj = serverJobs.get(jid);
+      if (sj) sj.ackedAt = new Date().toISOString();
+      return new Response(JSON.stringify({ ok: true, jobId: jid }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('/jobs?')) {
+      return new Response(JSON.stringify({ ok: true, jobs: Array.from(serverJobs.values()) }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  const wbMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-worldbook.js')).href);
+
+  t.after(async () => {
+    await new Promise((r) => prevSetTimeout(r, 20));
+    idxMod.state.unsavedWorldbookDrafts.clear();
+    idxMod.state.inFlightAckSaveMap.clear();
+    idxMod.state.wbDirty = false;
+    idxMod.state.editingWorldbook = null;
+    idxMod.state.activeWorldbook = null;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.fetch = prevFetch;
+    globalThis.Element = prevElProto;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.localStorage = prevLocalStorage;
+  });
+
+  // P1-1(a): 主路径 persistChatSafely 正在排队写盘且最终失败时，并发触发的 recoverCompletedJobsForChat 绝不能提前 ackServerJob
+  let rejectSaveGate;
+  saveGate = new Promise((_, rej) => { rejectSaveGate = rej; });
+  serverJobs.set('sj_w3_inflight_fail', {
+    id: 'sj_w3_inflight_fail',
+    chatId: curChatId,
+    targetUid: 'uid_w3_m1',
+    mesId: 1,
+    swipeId: 0,
+    slotGroupId: 'slot_w3_fail',
+    status: 'completed',
+    images: [{ imageId: 'img_w3_1', cardSlug: 'card_a', imageUrl: '/u/w3_1.png' }],
+  });
+
+  const mainWrite = idxMod.upsertResultsIntoMessage({
+    mesId: 1,
+    targetUid: 'uid_w3_m1',
+    expectedChatId: curChatId,
+    swipeId: 0,
+    slotGroupId: 'slot_w3_fail',
+    ackJobId: 'sj_w3_inflight_fail',
+    items: [{ frame: { imageId: 'img_w3_1', cardSlug: 'card_a', url: '/u/w3_1.png' } }],
+  });
+  assert.equal(idxMod.hasAckedJobId(chatMessages[1], 'sj_w3_inflight_fail'), true);
+  assert.equal(idxMod.state.inFlightAckSaveMap.has('sj_w3_inflight_fail'), true, 'P1-1: 正在写盘中的 ackJobId 必须登记到 inFlightAckSaveMap');
+
+  const concurrentRecoverPromise = idxMod.recoverCompletedJobsForChat({ reason: 'w3_inflight_race' });
+  await new Promise((r) => prevSetTimeout(r, 15));
+  assert.equal(ackedJobIds.includes('sj_w3_inflight_fail'), false, 'P1-1: persistChatSafely 尚未落盘前绝不能抢先裸 ackServerJob');
+
+  rejectSaveGate(new Error('DISK_TIMEOUT'));
+  saveGate = null;
+  const savedOkFail = await mainWrite.savePromise;
+  await concurrentRecoverPromise;
+  assert.equal(savedOkFail, false);
+  assert.equal(ackedJobIds.includes('sj_w3_inflight_fail'), false, 'P1-1: 写盘失败后并发恢复也不得 ackServerJob');
+  assert.equal(idxMod.hasAckedJobId(chatMessages[1], 'sj_w3_inflight_fail'), false, 'P1-1: 写盘失败必须回滚 __ackedJobIds');
+
+  // P1-1(b): 主路径写盘延迟但最终成功时，并发恢复必须等到 saveChat 真正落盘之后才允许 ackServerJob
+  let resolveSaveGate;
+  saveGate = new Promise((res) => { resolveSaveGate = res; });
+  saveChatFinishedAt = 0;
+  ackCallTime = 0;
+  const okWrite = idxMod.upsertResultsIntoMessage({
+    mesId: 1,
+    targetUid: 'uid_w3_m1',
+    expectedChatId: curChatId,
+    swipeId: 0,
+    slotGroupId: 'slot_w3_fail',
+    ackJobId: 'sj_w3_inflight_fail',
+    items: [{ frame: { imageId: 'img_w3_1', cardSlug: 'card_a', url: '/u/w3_1.png' } }],
+  });
+  const okRecoverPromise = idxMod.recoverCompletedJobsForChat({ reason: 'w3_inflight_ok' });
+  await new Promise((r) => prevSetTimeout(r, 15));
+  assert.equal(ackedJobIds.includes('sj_w3_inflight_fail'), false, 'P1-1: saveChat 未结束前仍不得提前 ack');
+  resolveSaveGate();
+  saveGate = null;
+  assert.equal(await okWrite.savePromise, true);
+  await okRecoverPromise;
+  assert.equal(ackedJobIds.includes('sj_w3_inflight_fail'), true, 'P1-1: saveChat 落盘后必须正常 ack');
+  assert.ok(ackCallTime >= saveChatFinishedAt, 'P1-1: ackServerJob 必须严格发生在 saveChat 落盘之后');
+
+  // P1-2: 世界书 unsavedWorldbookDrafts 恢复后与保存成功后彻底清理，绝不幽灵复活旧草稿
+  idxMod.state.unsavedWorldbookDrafts.clear();
+  activeCardSlug = 'card_a';
+  activeCardName = '卡A';
+  idxMod.state.currentCardBundle = { cardSlug: 'card_a', cardName: '卡A', worldbookEntries: [] };
+  await idxMod.resolveWorldbookForCurrentCard({ preserveViewing: false });
+
+  // 制造卡 A 空角色名未保存草稿 -> 切卡 B 触发暂存
+  idxMod.state.editingWorldbook = {
+    id: 'wb_a',
+    name: '卡A世界书',
+    entries: [{ id: 'c_a', kind: 'character', name: '', _pendingEmptyName: true }],
+  };
+  idxMod.state.wbDirty = true;
+  activeCardSlug = 'card_b';
+  activeCardName = '卡B';
+  idxMod.state.currentCardBundle = { cardSlug: 'card_b', cardName: '卡B', worldbookEntries: [] };
+  await idxMod.resolveWorldbookForCurrentCard({ preserveViewing: false });
+  assert.equal(idxMod.state.unsavedWorldbookDrafts.has('wb_a'), true, '切走卡A时应暂存含空名的未保存草稿');
+
+  // 切回卡 A：恢复暂存草稿后应立即清理暂存键
+  activeCardSlug = 'card_a';
+  activeCardName = '卡A';
+  idxMod.state.currentCardBundle = { cardSlug: 'card_a', cardName: '卡A', worldbookEntries: [] };
+  await idxMod.resolveWorldbookForCurrentCard({ preserveViewing: false });
+  assert.equal(idxMod.state.wbDirty, true);
+  assert.equal(idxMod.state.editingWorldbook.entries[0].name, '');
+  assert.equal(idxMod.state.unsavedWorldbookDrafts.has('wb_a'), false, 'P1-2: 切回恢复暂存草稿后必须消费并清理 unsavedWorldbookDrafts');
+
+  // 补全角色名后通过 tab-worldbook 保存（并故意再塞回一个陈旧草稿校验保存回调也会清理）
+  idxMod.state.editingWorldbook.entries[0].name = '卡A新正名';
+  delete idxMod.state.editingWorldbook.entries[0]._pendingEmptyName;
+  idxMod.state.unsavedWorldbookDrafts.set('wb_a', {
+    id: 'wb_a',
+    name: '陈旧幽灵草稿',
+    entries: [{ id: 'c_a', kind: 'character', name: '幽灵旧名' }],
+  });
+  const wbTab = wbMod.createWorldbookTab({
+    getState: () => idxMod.state,
+    getPrefs: () => ({ characterScope: 'all', prevGeneralCharacterScope: 'all', prevWbCharacterScope: 'wb_enabled_solo' }),
+    savePrefs: () => {},
+    getServerConfig: () => idxMod.state.serverConfig,
+    getCardBundle: () => idxMod.state.currentCardBundle,
+    showToast: () => {},
+    deps: {
+      onSaveWorldbook: async (book) => {
+        const saved = JSON.parse(JSON.stringify(book));
+        serverBooks.set(saved.id, saved);
+        idxMod.state.unsavedWorldbookDrafts.delete(saved.id);
+        return { ok: true, worldbook: saved };
+      },
+    },
+  });
+  void wbTab;
+  const saveRes = await idxMod.state.flushDirtyWorldbook({ silent: false });
+  assert.equal(saveRes?.ok, true);
+  assert.equal(idxMod.state.wbDirty, false);
+  assert.equal(idxMod.state.unsavedWorldbookDrafts.has('wb_a'), false, 'P1-2: 世界书保存成功后必须清理对应 unsavedWorldbookDrafts');
+
+  // 再次切走卡 B 并切回卡 A：绝不能复活旧草稿
+  activeCardSlug = 'card_b';
+  activeCardName = '卡B';
+  idxMod.state.currentCardBundle = { cardSlug: 'card_b', cardName: '卡B', worldbookEntries: [] };
+  await idxMod.resolveWorldbookForCurrentCard({ preserveViewing: false });
+
+  activeCardSlug = 'card_a';
+  activeCardName = '卡A';
+  idxMod.state.currentCardBundle = { cardSlug: 'card_a', cardName: '卡A', worldbookEntries: [] };
+  await idxMod.resolveWorldbookForCurrentCard({ preserveViewing: false });
+  assert.equal(idxMod.state.wbDirty, false, 'P1-2: 保存后切走再切回不得强置 wbDirty=true');
+  assert.equal(idxMod.state.editingWorldbook.entries[0].name, '卡A新正名', 'P1-2: 切回卡A必须读取新保存内容，绝不复活旧草稿');
+});
+
+test('终验热修回归：tab-worldbook confirm-new 不抛 targetBookId ReferenceError & allPovOnly 剥离伪群像计数词且不注入 no humans', async () => {
+  // --- 1. P1-A: tab-worldbook confirm-new 实测完整走完并清理新建世界书草稿 ---
+  const wbMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-worldbook.js')).href);
+
+  const makeStubEl = (tagName = 'button', attrs = {}) => {
+    const listeners = new Map();
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs.dataset || {})) dataset[k] = v;
+    return {
+      tagName: String(tagName).toUpperCase(),
+      type: attrs.type || '',
+      value: attrs.value ?? '',
+      checked: Boolean(attrs.checked),
+      dataset,
+      style: {},
+      classList: { add() {}, remove() {}, contains() { return false; }, toggle() {} },
+      closest: () => null,
+      addEventListener(ev, fn) {
+        const arr = listeners.get(ev) || [];
+        arr.push(fn);
+        listeners.set(ev, arr);
+      },
+      async trigger(ev, extra = {}) {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: this, currentTarget: this, preventDefault() {}, ...extra });
+        }
+      },
+    };
+  };
+
+  const st = {
+    worldbooks: [],
+    editingWorldbook: null,
+    activeWorldbook: null,
+    currentCardBundle: { cardSlug: 'card_hotfix_new', cardName: '热修卡', worldbookEntries: [] },
+    cardWorldbookMap: {},
+    wbDirty: true,
+    writerBusy: false,
+    unsavedWorldbookDrafts: new Map([
+      ['wb_created_hotfix', { id: 'wb_created_hotfix', name: '陈旧幽灵草稿', entries: [] }],
+    ]),
+  };
+  const toasts = [];
+  let createCalls = 0;
+  let createdPayload = null;
+  let syncHeaderCalls = 0;
+  let renderCalls = 0;
+
+  const wbTab = wbMod.createWorldbookTab({
+    getState: () => st,
+    getPrefs: () => ({ characterScope: 'all', prevGeneralCharacterScope: 'all', prevWbCharacterScope: 'wb_enabled_solo' }),
+    savePrefs: () => {},
+    getServerConfig: () => ({ activeWriterPresetId: '', llm: { slots: {} }, cardWorldbookMap: {} }),
+    getCardBundle: () => st.currentCardBundle,
+    showToast: (msg, kind) => { toasts.push({ msg, kind }); },
+    syncHeader: () => { syncHeaderCalls += 1; },
+    render: () => { renderCalls += 1; },
+    deps: {
+      onCreateWorldbook: async ({ name, boundCards, isGlobal, worldbook }) => {
+        createCalls += 1;
+        createdPayload = { name, boundCards, isGlobal, worldbook };
+        const createdBook = { ...worldbook, id: 'wb_created_hotfix', name };
+        st.worldbooks.push(createdBook);
+        st.editingWorldbook = createdBook;
+        st.activeWorldbook = createdBook;
+        return { ok: true, worldbook: createdBook };
+      },
+    },
+  });
+
+  const toggleNewBtn = makeStubEl('button', { dataset: { cfWbAct: 'toggle-new' } });
+  const newNameInp = makeStubEl('input', { value: '' });
+  const confirmNewBtn = makeStubEl('button', { dataset: { cfWbAct: 'confirm-new' } });
+  const rootStub = {
+    querySelector: (sel) => {
+      if (sel === '[data-cf-wb-input="new-name"]') return newNameInp;
+      if (sel === '[data-cf-wb-act="confirm-new"]') return confirmNewBtn;
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel === '[data-cf-wb-act]') return [toggleNewBtn, confirmNewBtn];
+      return [];
+    },
+  };
+
+  wbTab.wire(rootStub, {});
+  await toggleNewBtn.trigger('click');
+  newNameInp.value = '全新热修世界书';
+  await newNameInp.trigger('input');
+  await confirmNewBtn.trigger('click');
+
+  assert.equal(createCalls, 1, 'P1-A: 点击 confirm-new 必须调用一次 onCreateWorldbook');
+  assert.equal(createdPayload?.name, '全新热修世界书');
+  assert.equal(toasts.some((item) => item.kind === 'err'), false, `P1-A: confirm-new 绝不能抛 ReferenceError 触发错误 toast: ${JSON.stringify(toasts)}`);
+  assert.ok(toasts.some((item) => item.kind === 'ok' && item.msg.includes('全新热修世界书')), 'P1-A: confirm-new 必须触发成功创建 toast');
+  assert.equal(st.wbDirty, false, 'P1-A: confirm-new 成功后必须清零 wbDirty');
+  assert.equal(st.unsavedWorldbookDrafts.has('wb_created_hotfix'), false, 'P1-A: confirm-new 成功后必须清理新建书 ID 对应的暂存草稿');
+  assert.ok(syncHeaderCalls >= 1 && renderCalls >= 2, 'P1-A: confirm-new 成功后必须触发 syncHeader 与 requestRender');
+
+  // --- 2. P1-B: allPovOnly 全 POV 帧剥离伪群像/多余人数计数词且绝不注入 no humans ---
+  const povOnlyPolished = polishExpandedFrame({
+    frame_id: 'f_pov_only_strip',
+    rating: 'S',
+    base_caption: '2girls, duo, trio, couple, group, multiple girls, 1boy, 1girl, solo, warm sunlight, teacup on wooden table',
+    characters: [
+      {
+        name: '玩家',
+        gender: 'male',
+        presence_mode: 'pov_ambient',
+        prompt: 'pov, head out of frame, pov hands, slender hands holding teacup',
+      },
+    ],
+  }, {
+    storyboardFrame: {
+      subjects: [{ name: '玩家', gender: 'male', presence_mode: 'pov_ambient' }],
+    },
+    promptFormat: 'mixed',
+  });
+  assert.ok(
+    !/\b(?:2girls|duo|trio|couple|group|multiple girls|1boy|1girl|solo)\b/i.test(povOnlyPolished.base_caption),
+    `P1-B: allPovOnly 帧必须剥除 2girls/duo/trio/1boy/1girl/solo 等计数词: ${povOnlyPolished.base_caption}`,
+  );
+  assert.ok(
+    !/\bno humans\b/i.test(povOnlyPolished.base_caption),
+    `P1-B: allPovOnly 帧绝不得注入 no humans: ${povOnlyPolished.base_caption}`,
+  );
+  assert.match(povOnlyPolished.base_caption, /\bwarm sunlight\b/);
+  assert.match(povOnlyPolished.base_caption, /\bteacup on wooden table\b/);
+  assert.match(povOnlyPolished.characters[0].prompt, /\bpov hands\b/);
+
+  const povWeightedPolished = polishExpandedFrame({
+    frame_id: 'f_pov_weighted_strip',
+    rating: 'S',
+    base_caption: '(2girls:1.2), {duo}, [trio], 1.2::3boys::, 2characters, indoors, rain on window',
+    characters: [
+      {
+        name: '玩家左手',
+        gender: 'female',
+        presence_mode: 'pov_ambient',
+        prompt: 'pov, head out of frame, pov hands, hand resting on windowsill',
+      },
+      {
+        name: '路人背影',
+        gender: 'male',
+        presence_mode: 'pov_ambient',
+        prompt: 'pov, head out of frame, blurred back silhouette outside window',
+      },
+    ],
+  }, {
+    storyboardFrame: {
+      subjects: [
+        { name: '玩家左手', gender: 'female', presence_mode: 'pov_ambient' },
+        { name: '路人背影', gender: 'male', presence_mode: 'pov_ambient' },
+      ],
+    },
+    promptFormat: 'mixed',
+  });
+  assert.ok(
+    !/\b(?:2girls|duo|trio|3boys|2characters)\b/i.test(povWeightedPolished.base_caption),
+    `P1-B: 加权或多 POV 帧同样必须剥除伪群像计数词: ${povWeightedPolished.base_caption}`,
+  );
+  assert.ok(!/[:(\[{]\s*:\s*\d|\(\s*\)|\{\s*\}/.test(povWeightedPolished.base_caption), 'P1-B: 剥除加权计数词后不得残留空壳');
+  assert.ok(!/\bno humans\b/i.test(povWeightedPolished.base_caption), 'P1-B: 多 POV 帧同样不得注入 no humans');
+  assert.match(povWeightedPolished.base_caption, /\brain on window\b/);
+
+  const sceneryPolished = polishExpandedFrame({
+    frame_id: 'f_pure_scenery',
+    rating: 'S',
+    base_caption: '2girls, 1girl, empty classroom at dusk',
+    characters: [],
+  }, { promptFormat: 'mixed' });
+  assert.ok(!/\b(?:2girls|1girl)\b/i.test(sceneryPolished.base_caption));
+  assert.match(sceneryPolished.base_caption, /\bno humans\b/, '纯空境仍应正常注入 no humans');
+});
+
+test('终验第5轮 P0-1 死锁根除回归：真实 saveWorldbookFromUi / resolveWorldbookForCurrentCard / flushWorldbookDraftForDraw / saveWorldbookSerialized 三路毫秒级完成不自锁', async (t) => {
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevFetch = globalThis.fetch;
+  const prevElProto = globalThis.Element;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSetTimeout = globalThis.setTimeout;
+
+  const lsStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(k, String(v)); },
+    removeItem: (k) => { lsStore.delete(k); },
+  };
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.requestAnimationFrame = (fn) => prevSetTimeout(fn, 1);
+
+  const serverBooks = new Map([
+    ['wb_a', {
+      id: 'wb_a',
+      name: '卡A世界书',
+      entries: [{ id: 'c_a', kind: 'character', name: '林晚晴', enabled: true, gender: 'female', dnaTags: 'black hair' }],
+    }],
+    ['wb_b', {
+      id: 'wb_b',
+      name: '卡B世界书',
+      entries: [{ id: 'c_b', kind: 'character', name: '沈清秋', enabled: true, gender: 'female', dnaTags: 'silver hair' }],
+    }],
+  ]);
+
+  let activeCardSlug = 'card_a';
+  let activeCardName = '卡A';
+  let putGate = null;
+  let putCount = 0;
+  let resolveCount = 0;
+
+  const stCtx = {
+    chat: [
+      { is_user: true, mes: 'hi', swipe_id: 0 },
+      { is_user: false, mes: '一段用于测试的剧情正文。', swipe_id: 0, extra: { cineframe: { __uid: 'uid_r5_1', swipes: { 0: { slots: [] } } } } },
+    ],
+    chatId: 'chat_r5_deadlock',
+    getCurrentChatId: () => 'chat_r5_deadlock',
+    saveChat: async () => {},
+    extensionSettings: {},
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'r5-csrf' }),
+    eventSource: { on: () => {} },
+    event_types: { MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', CHAT_CHANGED: 'CHAT_CHANGED' },
+  };
+
+  globalThis.SillyTavern = { getContext: () => stCtx };
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:8000' },
+    SillyTavern: { getContext: () => stCtx },
+    CineFrame: {
+      collectCardBundle: async () => ({ cardSlug: activeCardSlug, cardName: activeCardName, worldbookEntries: [] }),
+    },
+  };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith('/bootstrap')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        serverVersion: '2.1.6',
+        config: { activeEngine: 'nai', nai: { apiKey: '' }, llm: { profiles: [], slots: {} } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('/worldbooks/resolve')) {
+      resolveCount += 1;
+      const bookId = activeCardSlug === 'card_a' ? 'wb_a' : 'wb_b';
+      const book = serverBooks.get(bookId) || null;
+      return new Response(JSON.stringify({
+        ok: true,
+        primaryBook: book,
+        globalBooks: [],
+        matchReason: book ? 'explicit_bind' : 'none',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const wbPutMatch = /\/worldbooks\/([^/?]+)$/.exec(u);
+    if (wbPutMatch && init.method === 'PUT') {
+      if (putGate) await putGate;
+      putCount += 1;
+      const bid = decodeURIComponent(wbPutMatch[1]);
+      const parsedBody = JSON.parse(init.body || '{}');
+      const savedBook = JSON.parse(JSON.stringify(parsedBody.worldbook));
+      serverBooks.set(bid, savedBook);
+      return new Response(JSON.stringify({ ok: true, worldbook: savedBook }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  const wbMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/tabs/tab-worldbook.js')).href);
+
+  const prevFlushDirty = idxMod.state.flushDirtyWorldbook;
+  t.after(async () => {
+    await new Promise((r) => prevSetTimeout(r, 20));
+    idxMod.state.unsavedWorldbookDrafts.clear();
+    idxMod.state.wbDirty = false;
+    idxMod.state.wbSaveActiveDepth = 0;
+    idxMod.state.pendingWbSavePromise = null;
+    idxMod.state.flushDirtyWorldbook = prevFlushDirty;
+    idxMod.state.editingWorldbook = null;
+    idxMod.state.activeWorldbook = null;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.fetch = prevFetch;
+    globalThis.Element = prevElProto;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.localStorage = prevLocalStorage;
+  });
+
+  const withTimeout = (promise, label, ms = 2000) => {
+    let timer;
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = prevSetTimeout(() => reject(new Error(`${label} 超时死锁（>${ms}ms）`)), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
+
+  const makeStubEl = (tagName = 'button', attrs = {}) => {
+    const listeners = new Map();
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs.dataset || {})) dataset[k] = v;
+    return {
+      tagName: String(tagName).toUpperCase(),
+      type: attrs.type || '',
+      value: attrs.value ?? '',
+      checked: Boolean(attrs.checked),
+      dataset,
+      style: {},
+      classList: { add() {}, remove() {}, contains() { return false; }, toggle() {} },
+      getAttribute: () => null,
+      closest: () => null,
+      querySelector: attrs.querySelector || (() => null),
+      querySelectorAll: attrs.querySelectorAll || (() => []),
+      addEventListener(ev, fn) {
+        const arr = listeners.get(ev) || [];
+        arr.push(fn);
+        listeners.set(ev, arr);
+      },
+      async trigger(ev, extra = {}) {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: this, currentTarget: this, preventDefault() {}, ...extra });
+        }
+      },
+    };
+  };
+
+  const toasts = [];
+  const wbTab = wbMod.createWorldbookTab({
+    getState: () => idxMod.state,
+    getPrefs: () => ({ characterScope: 'all', prevGeneralCharacterScope: 'all', prevWbCharacterScope: 'wb_enabled_solo' }),
+    savePrefs: () => {},
+    getServerConfig: () => idxMod.state.serverConfig,
+    getCardBundle: () => idxMod.state.currentCardBundle,
+    showToast: (msg, kind) => { toasts.push({ msg, kind }); },
+    syncHeader: () => {},
+    render: () => {},
+    deps: {
+      onSaveWorldbook: idxMod.saveWorldbookFromUi,
+    },
+  });
+
+  // --- 路径 ①：世界书页签勾选/修改后点击「保存世界书」（saveWorldbookSerialized -> 真实 saveWorldbookFromUi -> resolveWorldbookForCurrentCard({ preserveViewing: true })） ---
+  activeCardSlug = 'card_a';
+  activeCardName = '卡A';
+  idxMod.state.currentCardBundle = { cardSlug: 'card_a', cardName: '卡A', worldbookEntries: [] };
+  await idxMod.resolveWorldbookForCurrentCard({ preserveViewing: false });
+  idxMod.state.wbDirty = true;
+
+  const enableCheckbox = makeStubEl('input', { type: 'checkbox', checked: false });
+  const nameInput = makeStubEl('input', { value: '林晚晴_已改' });
+  const bodyEl = makeStubEl('div', {
+    querySelector: (sel) => (sel === '[data-cf-wb-ef="name"]' ? nameInput : null),
+    querySelectorAll: () => [],
+  });
+  const cardEl = makeStubEl('div', {
+    dataset: { cfWbEntryId: 'c_a' },
+    querySelector: (sel) => {
+      if (sel === '[data-cf-wb-entry-enable]') return enableCheckbox;
+      if (sel === '.cf-entry-body') return bodyEl;
+      return null;
+    },
+  });
+  const saveBookBtn = makeStubEl('button', { dataset: { cfWbAct: 'save-book' } });
+  const rootStub = {
+    isConnected: true,
+    querySelector: (sel) => (sel === '[data-cf-wb-act="save-book"]' ? saveBookBtn : null),
+    querySelectorAll: (sel) => {
+      if (sel === '[data-cf-wb-act]') return [saveBookBtn];
+      if (sel === '[data-cf-wb-entry-id]') return [cardEl];
+      return [];
+    },
+  };
+
+  wbTab.wire(rootStub, {});
+  const resolveBefore1 = resolveCount;
+  await withTimeout(saveBookBtn.trigger('click'), '路径① 点击保存世界书');
+
+  assert.equal(putCount, 1, '路径① 必须完成一次真实 PUT /worldbooks/wb_a');
+  assert.ok(resolveCount > resolveBefore1, '路径① 真实 saveWorldbookFromUi 必须进入 resolveWorldbookForCurrentCard');
+  assert.equal(serverBooks.get('wb_a').entries[0].name, '林晚晴_已改');
+  assert.equal(serverBooks.get('wb_a').entries[0].enabled, false);
+  assert.equal(idxMod.state.wbDirty, false);
+  assert.equal(idxMod.state.wbSaveActiveDepth, 0);
+  assert.equal(idxMod.state.pendingWbSavePromise, null);
+  assert.equal(toasts.some((item) => item.kind === 'err'), false, `路径① 不应产生错误 toast: ${JSON.stringify(toasts)}`);
+
+  // 双重重入保护兜底验证：即便回调中未传 skipPendingSaveWait:true 直接调 resolveWorldbookForCurrentCard，有 wbSaveActiveDepth > 0 也不自锁
+  const wbTabNoSkip = wbMod.createWorldbookTab({
+    getState: () => idxMod.state,
+    getPrefs: () => ({ characterScope: 'all', prevGeneralCharacterScope: 'all', prevWbCharacterScope: 'wb_enabled_solo' }),
+    savePrefs: () => {},
+    getServerConfig: () => idxMod.state.serverConfig,
+    getCardBundle: () => idxMod.state.currentCardBundle,
+    showToast: () => {},
+    deps: {
+      onSaveWorldbook: async (book) => {
+        assert.ok(idxMod.state.wbSaveActiveDepth > 0, 'run() 内部 wbSaveActiveDepth 必须 > 0');
+        await idxMod.resolveWorldbookForCurrentCard({ preserveViewing: true });
+        return { ok: true, worldbook: book };
+      },
+    },
+  });
+  void wbTabNoSkip;
+  idxMod.state.wbDirty = true;
+  await withTimeout(idxMod.state.flushDirtyWorldbook({ silent: false }), '路径① 双重重入计数保护');
+  assert.equal(idxMod.state.wbSaveActiveDepth, 0);
+  assert.equal(idxMod.state.pendingWbSavePromise, null);
+
+  // 重新绑回真实 saveWorldbookFromUi（供路径 ②、③ 使用）
+  const wbTabReal = wbMod.createWorldbookTab({
+    getState: () => idxMod.state,
+    getPrefs: () => ({ characterScope: 'all', prevGeneralCharacterScope: 'all', prevWbCharacterScope: 'wb_enabled_solo' }),
+    savePrefs: () => {},
+    getServerConfig: () => idxMod.state.serverConfig,
+    getCardBundle: () => idxMod.state.currentCardBundle,
+    showToast: (msg, kind) => { toasts.push({ msg, kind }); },
+    deps: {
+      onSaveWorldbook: idxMod.saveWorldbookFromUi,
+    },
+  });
+  void wbTabReal;
+
+  // --- 路径 ②：wbDirty = true 时出图前 flushWorldbookDraftForDraw() + 外部并发等待 pendingWbSavePromise ---
+  idxMod.state.editingWorldbook.entries[0].name = '林晚晴_出图前草稿';
+  idxMod.state.wbDirty = true;
+  let releasePutGate;
+  putGate = new Promise((resolve) => { releasePutGate = resolve; });
+
+  const firstFlushP = idxMod.flushWorldbookDraftForDraw();
+  assert.ok(idxMod.state.pendingWbSavePromise, '路径② 保存进行中必须暴露 pendingWbSavePromise 供出图门禁等待');
+  let concurrentSettledEarly = false;
+  const concurrentDrawWaitP = idxMod.flushWorldbookDraftForDraw().then((res) => {
+    concurrentSettledEarly = true;
+    return res;
+  });
+  await new Promise((r) => prevSetTimeout(r, 20));
+  assert.equal(concurrentSettledEarly, false, '路径② 外部并发出图在保存落盘前必须正常等待 pendingWbSavePromise，不得提前放行');
+
+  releasePutGate();
+  putGate = null;
+  const [flushRes2, waitRes2] = await withTimeout(
+    Promise.all([firstFlushP, concurrentDrawWaitP]),
+    '路径② 出图前 flush 与并发等待 pendingWbSavePromise',
+  );
+  assert.equal(flushRes2?.ok, true);
+  assert.equal(waitRes2?.ok, true);
+  assert.equal(serverBooks.get('wb_a').entries[0].name, '林晚晴_出图前草稿');
+  assert.equal(idxMod.state.wbDirty, false);
+  assert.equal(idxMod.state.wbSaveActiveDepth, 0);
+  assert.equal(idxMod.state.pendingWbSavePromise, null);
+
+  // --- 路径 ③：wbDirty = true 时切卡调用 resolveWorldbookForCurrentCard({ preserveViewing: false }) 自动静默保存并切换新卡世界书 ---
+  idxMod.state.editingWorldbook.entries[0].name = '林晚晴_切卡静默保存';
+  idxMod.state.wbDirty = true;
+  activeCardSlug = 'card_b';
+  activeCardName = '卡B';
+  idxMod.state.currentCardBundle = { cardSlug: 'card_b', cardName: '卡B', worldbookEntries: [] };
+
+  await withTimeout(
+    idxMod.resolveWorldbookForCurrentCard({ preserveViewing: false }),
+    '路径③ 切卡自动静默保存并切换新卡世界书',
+  );
+  assert.equal(serverBooks.get('wb_a').entries[0].name, '林晚晴_切卡静默保存', '路径③ 切卡时必须先静默保存旧卡修改');
+  assert.equal(idxMod.state.editingWorldbook?.id, 'wb_b', '路径③ 静默保存后必须切换到新卡世界书 wb_b');
+  assert.equal(idxMod.state.wbDirty, false);
+  assert.equal(idxMod.state.wbSaveActiveDepth, 0);
+  assert.equal(idxMod.state.pendingWbSavePromise, null);
+});
+
+test('v2.1.6 酒馆内自动更新弹窗、更新键复用、免输网址重装兜底与双模版本错位自动保护全链路测试', async (t) => {
+  // 1. manifest auto_update 与 server-plugin 零外部依赖校验
+  const rootManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../manifest.json'), 'utf8'));
+  const extManifest = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../client-extension/manifest.json'), 'utf8'));
+  const srvPkg = JSON.parse(await fsp.readFile(path.resolve(__dirname, '../server-plugin/package.json'), 'utf8'));
+  assert.equal(rootManifest.version, '2.1.6');
+  assert.equal(rootManifest.auto_update, true);
+  assert.equal(rootManifest.homePage, 'https://github.com/lndexx33/st-cineframe');
+  assert.equal(extManifest.version, '2.1.6');
+  assert.equal(extManifest.auto_update, true);
+  assert.equal(extManifest.homePage, 'https://github.com/lndexx33/st-cineframe');
+  assert.equal(srvPkg.version, '2.1.6');
+  assert.deepEqual(srvPkg.dependencies, {}, 'server-plugin/package.json 必须保持零外部依赖');
+
+  const sharedMod = await import(`${pathToFileURL(path.resolve(__dirname, '../client-extension/shared.js')).href}?v=${rootManifest.version}`);
+  const updaterMod = await import(`${pathToFileURL(path.resolve(__dirname, '../client-extension/updater.js')).href}?v=${rootManifest.version}`);
+  assert.equal(sharedMod.CLIENT_VERSION, '2.1.6');
+
+  // 2. compareSemver 严谨对比测试
+  assert.equal(updaterMod.compareSemver('2.1.6', '2.1.5'), 1);
+  assert.equal(updaterMod.compareSemver('v2.10.0', 'v2.2.9'), 1);
+  assert.equal(updaterMod.compareSemver('2.1.6', '2.1.6'), 0);
+  assert.equal(updaterMod.compareSemver('2.1.5', '2.1.6'), -1);
+  assert.equal(updaterMod.compareSemver('2.1.6', '2.1.6-beta.1'), 1);
+  assert.equal(updaterMod.compareSemver('2.1.6-beta.2', '2.1.6-beta.1'), 1);
+
+  // 3. 测试隔离护栏：__CINEFRAME_SKIP_AUTO_BOOTSTRAP__=true 且 manual=false 时绝不发任何网络请求
+  const { doc } = createMiniDomHarness();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevST = globalThis.SillyTavern;
+  const prevFetch = globalThis.fetch;
+  const prevElProto = globalThis.Element;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevCAF = globalThis.cancelAnimationFrame;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+
+  const lsStore = new Map();
+  const ssStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(k, String(v)); },
+    removeItem: (k) => { lsStore.delete(k); },
+  };
+  globalThis.sessionStorage = {
+    getItem: (k) => (ssStore.has(k) ? ssStore.get(k) : null),
+    setItem: (k, v) => { ssStore.set(k, String(v)); },
+    removeItem: (k) => { ssStore.delete(k); },
+  };
+
+  // 为 MiniElement 增强简单 HTML 解析与 <dialog> showModal/close 能力，真实驱动面板与模态框 DOM
+  const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'path', 'circle', 'line', 'rect', 'polygon', 'polyline', 'ellipse']);
+  function decodeBasicHtml(str) {
+    return String(str || '')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
+  function populateFromHtml(rootEl, html) {
+    rootEl.children = [];
+    rootEl._textContent = '';
+    const stack = [rootEl];
+    const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9_-]+)\s*>|<([a-zA-Z0-9_-]+)((?:\s+[^\s=/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>|([^<]+)/g;
+    let match;
+    while ((match = tokenRe.exec(String(html || '')))) {
+      const parent = stack[stack.length - 1] || rootEl;
+      if (match[1]) {
+        const closeTag = match[1].toUpperCase();
+        for (let i = stack.length - 1; i >= 1; i -= 1) {
+          if (stack[i].tagName === closeTag) {
+            stack.length = i;
+            break;
+          }
+        }
+      } else if (match[2]) {
+        const tag = match[2].toLowerCase();
+        const attrRaw = match[3] || '';
+        const selfClose = Boolean(match[4]) || VOID_TAGS.has(tag);
+        const node = enhanceEl(doc.createElement(tag));
+        const attrRe = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+        let am;
+        while ((am = attrRe.exec(attrRaw))) {
+          const k = am[1];
+          const v = am[2] ?? am[3] ?? am[4] ?? '';
+          node.setAttribute(k, decodeBasicHtml(v));
+          if (k === 'hidden') node.hidden = true;
+          if (k === 'disabled') node.disabled = true;
+          if (k === 'checked') node.checked = true;
+        }
+        parent.appendChild(node);
+        if (!selfClose) stack.push(node);
+      } else if (match[5]) {
+        const txt = decodeBasicHtml(match[5]).trim();
+        if (txt) {
+          parent._textContent = parent._textContent ? `${parent._textContent} ${txt}` : txt;
+        }
+      }
+    }
+  }
+  function enhanceEl(el) {
+    if (!el || el._cfEnhanced) return el;
+    el._cfEnhanced = true;
+    Object.defineProperty(el, 'isConnected', {
+      configurable: true,
+      get() {
+        let cur = el;
+        while (cur) {
+          if (cur === doc.body || cur === doc.documentElement) return true;
+          cur = cur.parentElement || cur.host || null;
+        }
+        return false;
+      },
+    });
+    const origSetAttr = el.setAttribute.bind(el);
+    const origRemAttr = el.removeAttribute.bind(el);
+    el.setAttribute = (k, v) => {
+      origSetAttr(k, v);
+      if (k === 'hidden') el.hidden = true;
+      if (k === 'disabled') el.disabled = true;
+    };
+    el.removeAttribute = (k) => {
+      origRemAttr(k);
+      if (k === 'hidden') el.hidden = false;
+      if (k === 'disabled') el.disabled = false;
+    };
+    Object.defineProperty(el, 'innerHTML', {
+      configurable: true,
+      get() { return el._innerHTML; },
+      set(v) {
+        el._innerHTML = String(v ?? '');
+        populateFromHtml(el, el._innerHTML);
+      },
+    });
+    if (el.tagName === 'DIALOG') {
+      el.open = false;
+      el.returnValue = '';
+      el.showModal = () => { el.open = true; };
+      el.close = (val) => {
+        el.open = false;
+        if (val !== undefined) el.returnValue = String(val);
+        for (const fn of el._listeners.get('close') || []) fn({ target: el });
+      };
+    }
+    el.click = async () => {
+      for (const fn of el._listeners.get('click') || []) {
+        await fn({ target: el, currentTarget: el, preventDefault() {}, stopPropagation() {} });
+      }
+    };
+    const origAttachShadow = el.attachShadow.bind(el);
+    el.attachShadow = (opts) => {
+      const sr = origAttachShadow(opts);
+      sr.host = el;
+      return sr;
+    };
+    return el;
+  }
+  const origCreateEl = doc.createElement.bind(doc);
+  doc.createElement = (tag) => enhanceEl(origCreateEl(tag));
+  enhanceEl(doc.body);
+  enhanceEl(doc.documentElement);
+
+  const extSettingsContainer = doc.createElement('div');
+  extSettingsContainer.id = 'extensions_settings2';
+  doc.body.appendChild(extSettingsContainer);
+
+  const toastrCalls = [];
+  let reloadCount = 0;
+  const stCtx = {
+    chat: [],
+    chatId: 'chat_updater_test',
+    getCurrentChatId: () => 'chat_updater_test',
+    saveChat: async () => {},
+    extensionSettings: {
+      tavern_helper: { enabled: true, script: { enabled: { global: true }, scripts: [] } },
+    },
+    saveSettingsDebounced: () => {},
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'upd-csrf-123' }),
+    eventSource: { on: () => {} },
+    event_types: { MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', CHAT_CHANGED: 'CHAT_CHANGED' },
+  };
+
+  globalThis.document = doc;
+  globalThis.Element = { prototype: { moveBefore: () => {} } };
+  globalThis.requestAnimationFrame = (fn) => prevSetTimeout(fn, 1);
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+  globalThis.SillyTavern = { getContext: () => stCtx };
+  globalThis.window = {
+    __CINEFRAME_SKIP_AUTO_BOOTSTRAP__: true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:8000', reload: () => { reloadCount += 1; } },
+    SillyTavern: { getContext: () => stCtx },
+    TavernHelper: { generateRaw: async () => '{}' },
+    toastr: {
+      info: (msg, title, opts) => { toastrCalls.push({ msg, title, opts }); },
+      success: () => {},
+      error: () => {},
+    },
+  };
+
+  let fetchGuardCount = 0;
+  const mockGuardFetch = async () => {
+    fetchGuardCount += 1;
+    throw new Error('guard test should not fetch');
+  };
+  const skippedRes = await updaterMod.checkCineFrameUpdate({ manual: false, fetchImpl: mockGuardFetch });
+  assert.equal(skippedRes.skipped, true);
+  assert.equal(skippedRes.hasUpdate, false);
+  assert.equal(fetchGuardCount, 0, '离线测试模式下 manual=false 不得发任何外网请求');
+
+  // 4. 双源降级拉取、global=true 参数严格校验（禁传 third-party/）与更新决策矩阵
+  const apiLog = [];
+  let discoverEntries = [{ name: 'third-party/st-cineframe', type: 'global' }];
+  let gitVersionReply = { isUpToDate: true, currentCommitHash: 'abc1234', currentBranchName: 'main', remoteUrl: 'https://github.com/lndexx33/st-cineframe' };
+  let rawManifestBehavior = () => new Response('down', { status: 502 });
+  let jsdelivrManifestBehavior = () => new Response(JSON.stringify({ version: '2.2.0' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  let rawChangelogBehavior = () => new Response('down', { status: 504 });
+  let jsdelivrChangelogBehavior = () => new Response(
+    '# 更新日志\n\n## v2.2.0 (2026-12-30)\n\n- 新增更新测试条目 A\n- 支持双源回退\n\n## v2.1.6 (2026-12-23)\n\n- 旧条目不应截取\n',
+    { status: 200, headers: { 'content-type': 'text/plain' } },
+  );
+  let gitUpdateBehavior = () => new Response(JSON.stringify({ ok: true, shortCommitHash: 'def5678' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  let deleteBehavior = () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  let installBehavior = () => new Response(JSON.stringify({ ok: true, version: '2.2.0' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  let bootstrapServerVer = '2.1.6';
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    apiLog.push({ url: u, method: init.method || 'GET', headers: init.headers || {}, body });
+
+    if (u === '/api/extensions/discover') {
+      return new Response(JSON.stringify(discoverEntries), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === '/api/extensions/version') {
+      assert.equal(body.extensionName, 'st-cineframe', '/api/extensions/version 严禁传 third-party/st-cineframe');
+      return new Response(JSON.stringify(gitVersionReply), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === '/api/extensions/update') {
+      assert.equal(body.extensionName, 'st-cineframe', '/api/extensions/update 严禁传 third-party/st-cineframe');
+      return gitUpdateBehavior(body);
+    }
+    if (u === '/api/extensions/delete') {
+      assert.equal(body.extensionName, 'st-cineframe');
+      return deleteBehavior(body);
+    }
+    if (u === '/api/extensions/install') {
+      return installBehavior(body);
+    }
+    if (u.startsWith('https://raw.githubusercontent.com/lndexx33/st-cineframe/main/manifest.json')) {
+      return rawManifestBehavior();
+    }
+    if (u.startsWith('https://cdn.jsdelivr.net/gh/lndexx33/st-cineframe@main/manifest.json')) {
+      return jsdelivrManifestBehavior();
+    }
+    if (u.startsWith('https://raw.githubusercontent.com/lndexx33/st-cineframe/main/CHANGELOG.md')) {
+      return rawChangelogBehavior();
+    }
+    if (u.startsWith('https://cdn.jsdelivr.net/gh/lndexx33/st-cineframe@main/CHANGELOG.md')) {
+      return jsdelivrChangelogBehavior();
+    }
+    if (u.endsWith('/bootstrap')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        serverVersion: bootstrapServerVer,
+        config: { activeEngine: 'nai', nai: { apiKey: '' }, llm: { profiles: [], slots: {} } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.endsWith('/universal-script')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        script: { id: 'cineframe_universal_bridge', name: '绘幕·全向底座', content: 'window.CineFrame = window.CineFrame || {};' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const idxMod = await import(pathToFileURL(path.resolve(__dirname, '../client-extension/index.js')).href);
+  t.after(async () => {
+    idxMod.state.initialized = false;
+    idxMod.state.updateInfo = null;
+    idxMod.state.updateBannerDismissed = false;
+    idxMod.state.updateChecking = false;
+    idxMod.resetRuntimeModeForTests();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.SillyTavern = prevST;
+    globalThis.fetch = prevFetch;
+    globalThis.Element = prevElProto;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.cancelAnimationFrame = prevCAF;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.sessionStorage = prevSessionStorage;
+  });
+
+  // 4a. 主源挂掉降级 jsDelivr + global=true + CHANGELOG 仅截取 > 2.1.6 段落
+  const checkRes = await updaterMod.checkCineFrameUpdate({ manual: true });
+  assert.equal(checkRes.hasUpdate, true);
+  assert.equal(checkRes.isGlobal, true);
+  assert.equal(checkRes.remoteVersion, '2.2.0');
+  assert.match(checkRes.manifestSourceUrl, /cdn\.jsdelivr\.net/);
+  assert.match(checkRes.changelogSourceUrl, /cdn\.jsdelivr\.net/);
+  assert.equal(checkRes.changelogSections.length, 1);
+  assert.equal(checkRes.changelogSections[0].version, '2.2.0');
+  assert.equal(checkRes.changelogSections[0].items.length, 2);
+  const verReq = apiLog.find((r) => r.url === '/api/extensions/version');
+  assert.equal(verReq.body.extensionName, 'st-cineframe');
+  assert.equal(verReq.body.global, true);
+  assert.equal(verReq.headers['X-CSRF-Token'], 'upd-csrf-123');
+
+  // 4b. 本地开发超前版本不误报更新；同版本热修 commit 与断网 Git 过期均可触发更新
+  jsdelivrManifestBehavior = () => new Response(JSON.stringify({ version: '2.1.5' }), { status: 200 });
+  const aheadRes = await updaterMod.checkCineFrameUpdate({ manual: true });
+  assert.equal(aheadRes.hasUpdate, false);
+  assert.equal(aheadRes.updateKind, 'ahead');
+
+  jsdelivrManifestBehavior = () => new Response(JSON.stringify({ version: '2.1.6' }), { status: 200 });
+  gitVersionReply = { isUpToDate: false, currentCommitHash: 'hotfix99', currentBranchName: 'main', remoteUrl: 'https://github.com/lndexx33/st-cineframe' };
+  const hotfixRes = await updaterMod.checkCineFrameUpdate({ manual: true });
+  assert.equal(hotfixRes.hasUpdate, true);
+  assert.equal(hotfixRes.updateKind, 'hotfix');
+
+  jsdelivrManifestBehavior = () => new Response('offline', { status: 503 });
+  const gitOnlyRes = await updaterMod.checkCineFrameUpdate({ manual: true });
+  assert.equal(gitOnlyRes.hasUpdate, true);
+  assert.equal(gitOnlyRes.updateKind, 'git');
+
+  // 5. 复用 [data-cf-ext-act="install-bridge"]：已是最新版顺滑同步底座 vs 有新版弹出更新弹窗
+  discoverEntries = [{ name: 'third-party/st-cineframe', type: 'local' }];
+  gitVersionReply = { isUpToDate: true, currentCommitHash: 'same123', remoteUrl: 'https://github.com/lndexx33/st-cineframe' };
+  rawManifestBehavior = () => new Response(JSON.stringify({ version: '2.1.6' }), { status: 200 });
+  jsdelivrManifestBehavior = () => new Response(JSON.stringify({ version: '2.1.6' }), { status: 200 });
+
+  idxMod.state.updateInfo = null;
+  idxMod.mountSettingsPanel();
+  const extPanel = doc.getElementById('cf-ext-panel');
+  assert.ok(extPanel);
+  const bridgeBtn = extPanel.querySelector('[data-cf-ext-act="install-bridge"]');
+  const badgeEl = extPanel.querySelector('[data-cf-ext-update-badge]');
+  assert.ok(bridgeBtn, '必须保留原有 data-cf-ext-act="install-bridge" 选择器');
+  assert.ok(badgeEl);
+  assert.equal(badgeEl.hidden, true);
+  assert.match(bridgeBtn.innerHTML, /检查更新 · 同步底座/);
+
+  // 5a. 最新版 + 已装酒馆助手 -> 自动同步全向底座
+  const latestClickRes = await idxMod.handleExtBridgeOrUpdateClick();
+  assert.equal(latestClickRes.action, 'synced_bridge');
+  assert.equal(stCtx.extensionSettings.tavern_helper.script.scripts.length, 1);
+  assert.equal(stCtx.extensionSettings.tavern_helper.script.scripts[0].id, 'cineframe_universal_bridge');
+
+  // 5b. 最新版 + 未装酒馆助手 -> 不误报错误
+  const savedTh = stCtx.extensionSettings.tavern_helper;
+  delete stCtx.extensionSettings.tavern_helper;
+  const noThRes = await idxMod.handleExtBridgeOrUpdateClick();
+  assert.equal(noThRes.action, 'up_to_date');
+  stCtx.extensionSettings.tavern_helper = savedTh;
+
+  // 5c. 发现新版 v2.2.0 -> 徽标与按钮动态升级，并弹出 Shadow DOM 更新弹窗
+  rawManifestBehavior = () => new Response(JSON.stringify({ version: '2.2.0' }), { status: 200 });
+  rawChangelogBehavior = () => new Response('## v2.2.0 (2026-12-30)\n\n- <script>alert(1)</script> 安全转义测试\n', { status: 200 });
+  const newClickRes = await idxMod.handleExtBridgeOrUpdateClick();
+  assert.equal(newClickRes.action, 'opened_modal');
+  assert.equal(badgeEl.hidden, false);
+  assert.equal(badgeEl.textContent, '有更新 v2.2.0');
+  assert.ok(bridgeBtn.classList.contains('cf-ext-btn--update'));
+  assert.match(bridgeBtn.innerHTML, /更新绘幕 v2\.2\.0/);
+
+  const updHost = doc.getElementById('cf-updater-overlay-host');
+  assert.ok(updHost?.shadowRoot, '必须挂载 #cf-updater-overlay-host Shadow DOM');
+  const updDialog = updHost.shadowRoot.querySelector('dialog.cf-dialog--updater');
+  assert.ok(updDialog?.open, '更新弹窗 <dialog> 必须通过 showModal 打开');
+  assert.equal(updDialog.getAttribute('role'), null, '原生 <dialog> 不应冗余设置 role="dialog"');
+  assert.equal(updDialog.getAttribute('aria-modal'), null, '原生 <dialog> 不应冗余设置 aria-modal');
+  assert.equal(updDialog.getAttribute('aria-labelledby'), 'cf-upd-title');
+  assert.ok(!updDialog.innerHTML.includes('<script>alert(1)</script>'), '更新日志 HTML 必须经过 escapeHtml 转义');
+  assert.ok(updDialog.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+  // 5d. 忽略此版本写入 prefs.dismissedUpdateVersion，且后台检查不重复弹窗提醒
+  const dismissBtn = updDialog.querySelector('[data-cf-upd-act="dismiss"]');
+  assert.ok(dismissBtn);
+  await dismissBtn.click();
+  assert.equal(updDialog.open, false);
+  assert.equal(stCtx.extensionSettings['st-cineframe'].dismissedUpdateVersion, '2.2.0');
+
+  delete globalThis.window.__CINEFRAME_SKIP_AUTO_BOOTSTRAP__;
+  toastrCalls.length = 0;
+  await idxMod.runBackgroundUpdateCheck();
+  assert.equal(toastrCalls.length, 0, '已忽略版本不得再弹出自动更新提示');
+
+  // 新版本 2.3.0 应正常触发带 onclick 的 toastr.info
+  rawManifestBehavior = () => new Response(JSON.stringify({ version: '2.3.0' }), { status: 200 });
+  await idxMod.runBackgroundUpdateCheck();
+  assert.equal(toastrCalls.length, 1);
+  assert.match(toastrCalls[0].title, /v2\.3\.0/);
+  assert.equal(typeof toastrCalls[0].opts?.onclick, 'function');
+  globalThis.window.__CINEFRAME_SKIP_AUTO_BOOTSTRAP__ = true;
+
+  // 6. Git 主路更新 & 非 Git 目录 /delete + /install 免输网址自动重装兜底
+  apiLog.length = 0;
+  const gitUpdRes = await updaterMod.performCineFrameUpdate({
+    updateInfo: { isGlobal: false, gitInfo: { hasGitRepo: true } },
+    confirmReinstall: false,
+  });
+  assert.equal(gitUpdRes.ok, true);
+  assert.equal(gitUpdRes.method, 'git_update');
+  const updReq = apiLog.find((r) => r.url === '/api/extensions/update');
+  assert.deepEqual(updReq.body, { extensionName: 'st-cineframe', global: false });
+
+  gitVersionReply = { isUpToDate: false, currentCommitHash: '', currentBranchName: '', remoteUrl: '' };
+  const nonGitInfo = await updaterMod.checkCineFrameUpdate({ manual: true });
+  assert.equal(nonGitInfo.gitInfo.hasGitRepo, false);
+  const preReinstallRes = await updaterMod.performCineFrameUpdate({
+    updateInfo: nonGitInfo,
+    confirmReinstall: false,
+  });
+  assert.equal(preReinstallRes.ok, false);
+  assert.equal(preReinstallRes.needsReinstallConfirm, true);
+
+  apiLog.length = 0;
+  const modalCtrl = updaterMod.createUpdateModalController({
+    getPrefs: () => ({ themeMode: 'light', dismissedUpdateVersion: '' }),
+    savePrefs: () => {},
+    getUpdateInfo: () => nonGitInfo,
+    setUpdateInfo: () => {},
+    showToast: () => {},
+    reloadFn: () => { reloadCount += 1; },
+    reloadDelayMs: 5,
+  });
+  modalCtrl.open(nonGitInfo);
+  const mDlg = modalCtrl.getDialog();
+  assert.ok(mDlg.open);
+  await mDlg.querySelector('[data-cf-upd-act="update"]').click();
+  const confirmReinstallBtn = mDlg.querySelector('[data-cf-upd-act="confirm-reinstall"]');
+  assert.ok(confirmReinstallBtn, '非 Git 目录点击一键更新后必须出现免输网址自动重装确认按钮');
+  await confirmReinstallBtn.click();
+
+  const delIdx = apiLog.findIndex((r) => r.url === '/api/extensions/delete');
+  const instIdx = apiLog.findIndex((r) => r.url === '/api/extensions/install');
+  assert.ok(delIdx >= 0 && instIdx > delIdx, '确认重装必须先调用 /delete 再调用 /install');
+  assert.deepEqual(apiLog[delIdx].body, { extensionName: 'st-cineframe', global: false });
+  assert.deepEqual(apiLog[instIdx].body, { url: 'https://github.com/lndexx33/st-cineframe', global: false });
+  assert.equal(lsStore.get('cf_updated_from_version'), '2.1.6');
+  await new Promise((r) => prevSetTimeout(r, 25));
+  assert.ok(reloadCount >= 1, '更新成功后必须自动触发页面 reload');
+  modalCtrl.close();
+
+  // 7. bootstrap 检测到 cf_updated_from_version 后自动清除并同步全向底座，同时验证双模版本错位保护
+  idxMod.state.activeJobs.clear();
+  idxMod.state.serverJobMap.clear();
+  idxMod.state.inlineErrors.clear();
+  stCtx.extensionSettings.tavern_helper.script.scripts = [];
+  lsStore.set('cf_updated_from_version', '2.1.5');
+  idxMod.state.initialized = false;
+  idxMod.resetRuntimeModeForTests();
+  bootstrapServerVer = '2.1.5'; // 模拟前端已升级到 2.1.6，但服务端插件仍停留在 2.1.5
+
+  await idxMod.bootstrap();
+  assert.equal(lsStore.get('cf_updated_from_version'), undefined, 'bootstrap 启动后必须清除升级标记');
+  assert.equal(stCtx.extensionSettings.tavern_helper.script.scripts.length, 1, '升级重载后必须自动静默同步全向底座');
+  assert.equal(sharedMod.getRuntimeMode(), 'standalone', 'CLIENT_VERSION (2.1.6) > serverVersion (2.1.5) 时必须自动切换 standalone 直装新核');
+  assert.deepEqual(sharedMod.getRuntimeVersionMismatch(), { clientVersion: '2.1.6', serverVersion: '2.1.5' });
+  const extStatusAfter = doc.getElementById('cf-ext-panel')?.querySelector('[data-cf-ext-status]');
+  assert.equal(extStatusAfter?.textContent, '在线就绪 · 直装新核 (服务端插件待同步)');
+});
+
+
+
+
+
+
 
 

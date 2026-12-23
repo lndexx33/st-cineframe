@@ -2,8 +2,8 @@
  * 绘幕 (CineFrame) v2.0 持久化 <dialog> 工作台外壳与五页签协调器
  * 架构：单次建壳 + 五独立 [role="tabpanel"] + AbortController 零重复绑定 + Top-Layer 内联轻提示
  */
-import { svgIcon } from './icons.js?v=2.1.4';
-import { OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.4';
+import { svgIcon } from './icons.js?v=2.1.6';
+import { OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.6';
 import {
   NAI_SIZE_PRESETS,
   applyAtomicTheme,
@@ -13,12 +13,12 @@ import {
   showModalWithGuard,
   wireLightDismissFallback,
   wireRovingTabs,
-} from './shared.js?v=2.1.4';
-import { createDirectorTab } from './tabs/tab-director.js?v=2.1.4';
-import { createWorldbookTab } from './tabs/tab-worldbook.js?v=2.1.4';
-import { createStylesTab } from './tabs/tab-styles.js?v=2.1.4';
-import { createChannelsTab } from './tabs/tab-channels.js?v=2.1.4';
-import { createGalleryTab } from './tabs/tab-gallery.js?v=2.1.4';
+} from './shared.js?v=2.1.6';
+import { createDirectorTab } from './tabs/tab-director.js?v=2.1.6';
+import { createWorldbookTab } from './tabs/tab-worldbook.js?v=2.1.6';
+import { createStylesTab } from './tabs/tab-styles.js?v=2.1.6';
+import { createChannelsTab } from './tabs/tab-channels.js?v=2.1.6';
+import { createGalleryTab } from './tabs/tab-gallery.js?v=2.1.6';
 
 const NONE_CHAIN = Object.freeze({
   id: 'none', name: '不使用画师串', positive_prefix: '', positive_suffix: '', negative: '',
@@ -346,6 +346,7 @@ export function createWorkbenchManager(deps) {
             <div class="cf-cluster" data-cf-wb-status></div>
           </div>
           <div class="cf-wb-head-acts">
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-wb="check-update" aria-label="检查绘幕版本更新"></button>
             <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-wb="cycle-theme" aria-label="切换界面明暗主题"></button>
             <button type="button" class="cf-icon-btn" data-cf-wb="close" aria-label="关闭工作台" autofocus>
               ${svgIcon('close', { size: 15 })}
@@ -363,6 +364,7 @@ export function createWorkbenchManager(deps) {
         <div class="cf-inline-toast" data-cf-toast hidden></div>
 
         <div class="cf-wb-scroll">
+          <div data-cf-update-banner-slot></div>
           <div data-cf-notice-slot></div>
           ${tabs.map((t) => `<section class="cf-tabpanel" role="tabpanel" id="cf-panel-${escapeHtml(t.id)}" aria-labelledby="cf-tab-${escapeHtml(t.id)}" data-cf-panel="${escapeHtml(t.id)}"${t.id === activeTab ? '' : ' hidden'}></section>`).join('')}
         </div>
@@ -378,6 +380,10 @@ export function createWorkbenchManager(deps) {
 
       dialog.querySelector('[data-cf-wb="close"]')?.addEventListener('click', () => {
         requestDialogClose();
+      });
+
+      dialog.querySelector('[data-cf-wb="check-update"]')?.addEventListener('click', () => {
+        deps.onCheckUpdate?.();
       });
 
       dialog.querySelector('[data-cf-wb="cycle-theme"]')?.addEventListener('click', () => {
@@ -428,6 +434,24 @@ export function createWorkbenchManager(deps) {
     const prefs = getPrefs() || {};
     const srv = getServerConfig() || {};
     const st = getState() || {};
+
+    const updateBtn = dialog.querySelector('[data-cf-wb="check-update"]');
+    if (updateBtn) {
+      const upd = st.updateInfo;
+      const hasUpdate = Boolean(upd?.hasUpdate);
+      const verLabel = upd?.targetVersionLabel || (upd?.remoteVersion ? `v${String(upd.remoteVersion).replace(/^v/i, '')}` : '新版本');
+      if (hasUpdate) {
+        updateBtn.className = 'cf-btn cf-btn--sm cf-btn--soft';
+        updateBtn.innerHTML = `${svgIcon('sparkles', { size: 13 })}<span>发现新版本 ${escapeHtml(verLabel)}</span>`;
+        updateBtn.setAttribute('aria-label', `发现新版本 ${verLabel}，点击查看更新内容`);
+        updateBtn.setAttribute('title', `发现绘幕新版本 ${verLabel}`);
+      } else {
+        updateBtn.className = 'cf-btn cf-btn--sm cf-btn--ghost';
+        updateBtn.innerHTML = `${svgIcon('refresh', { size: 13 })}<span>检查更新</span>`;
+        updateBtn.setAttribute('aria-label', '检查绘幕版本更新');
+        updateBtn.setAttribute('title', '检查绘幕版本更新');
+      }
+    }
 
     const mode = THEME_CYCLE.includes(prefs.themeMode) ? prefs.themeMode : 'auto';
     const meta = THEME_META[mode];
@@ -487,9 +511,47 @@ export function createWorkbenchManager(deps) {
     });
   }
 
+  function syncUpdateBannerSlot() {
+    const slot = dialog?.querySelector('[data-cf-update-banner-slot]');
+    if (!slot) return;
+    const st = getState() || {};
+    const prefs = getPrefs() || {};
+    const upd = st.updateInfo;
+    const hasUpdate = Boolean(upd?.hasUpdate);
+    const targetId = String(upd?.targetVersionId || upd?.remoteVersion || upd?.gitInfo?.currentCommitHash || '');
+    const dismissed = Boolean(st.updateBannerDismissed) || (targetId && prefs.dismissedUpdateVersion === targetId);
+    const sig = hasUpdate && !dismissed ? `${targetId}:${upd?.targetVersionLabel || ''}` : '';
+    if (slot.dataset.cfUpdSig === sig) return;
+    slot.dataset.cfUpdSig = sig;
+    if (!sig) {
+      slot.replaceChildren();
+      return;
+    }
+    const verLabel = upd?.targetVersionLabel || (upd?.remoteVersion ? `v${String(upd.remoteVersion).replace(/^v/i, '')}` : '最新版本');
+    slot.innerHTML = `
+      <div class="cf-banner is-accent" role="status">
+        <div class="cf-inline">${svgIcon('sparkles', { size: 14 })}<span>绘幕发现新版本 <strong>${escapeHtml(verLabel)}</strong>，支持一键热更。</span></div>
+        <div class="cf-cluster">
+          <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-wb="open-update-modal">查看更新并升级</button>
+          <button type="button" class="cf-icon-btn cf-icon-btn--sm" data-cf-wb="dismiss-update-banner" aria-label="暂时收起更新提示">
+            ${svgIcon('close', { size: 13 })}
+          </button>
+        </div>
+      </div>
+    `;
+    slot.querySelector('[data-cf-wb="open-update-modal"]')?.addEventListener('click', () => {
+      deps.onOpenUpdateModal?.(upd);
+    });
+    slot.querySelector('[data-cf-wb="dismiss-update-banner"]')?.addEventListener('click', () => {
+      st.updateBannerDismissed = true;
+      syncUpdateBannerSlot();
+    });
+  }
+
   function syncHeaderAndTabs() {
     if (!dialog) return;
     syncHeader();
+    syncUpdateBannerSlot();
     dialog.querySelectorAll('[role="tab"]').forEach((t) => {
       const sel = t.dataset.cfTab === activeTab;
       t.setAttribute('aria-selected', sel ? 'true' : 'false');
@@ -636,6 +698,11 @@ export function createWorkbenchManager(deps) {
     syncTheme: () => {
       if (overlayHost) applyAtomicTheme(currentThemeAttr(), [overlayHost]);
       if (dialog) syncHeader();
+    },
+    syncUpdateStatus: () => {
+      if (!dialog) return;
+      syncHeader();
+      syncUpdateBannerSlot();
     },
   };
 }

@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) 楼层画框、四步步进骨架屏、审片/单步重跑抽屉与全屏对比灯箱 (v2.0)
  */
-import { svgIcon } from './icons.js?v=2.1.4';
-import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.4';
+import { svgIcon } from './icons.js?v=2.1.6';
+import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.6';
 import {
   QUICK_PATCH_CHIPS,
   SHOT_PRESETS,
@@ -15,8 +15,9 @@ import {
   resolveEffectiveTheme,
   safeImageUrl,
   showModalWithGuard,
+  slotMatchesGroupId,
   wireLightDismissFallback,
-} from './shared.js?v=2.1.4';
+} from './shared.js?v=2.1.6';
 
 export const ANCHOR_EXCLUDE_SELECTOR = [
   '.cf-illust-host',
@@ -30,6 +31,10 @@ export const ANCHOR_EXCLUDE_SELECTOR = [
   '[id^="TH-message--"]',
   '[data-qy-mount]',
   '[data-st-ui]',
+  '[data-zb-forum="1"]',
+  '[data-zb-dm-board="1"]',
+  '[data-zb-dm-band="1"]',
+  '[data-cf-slot-portal]',
   'style',
   'script',
   'details',
@@ -49,6 +54,10 @@ const TRAILING_FRONTEND_SELECTOR = [
   '[id^="TH-message--"]',
   '[data-qy-mount]',
   '[data-st-ui]',
+  '[data-zb-forum="1"]',
+  '[data-zb-dm-board="1"]',
+  '[data-zb-dm-band="1"]',
+  '[data-cf-slot-portal]',
   'iframe',
   'pre',
   'style',
@@ -63,6 +72,10 @@ const FRONTEND_DESCENDANT_SELECTOR = [
   '[id^="TH-message--"]',
   '[data-qy-mount]',
   '[data-st-ui]',
+  '[data-zb-forum="1"]',
+  '[data-zb-dm-board="1"]',
+  '[data-zb-dm-band="1"]',
+  '[data-cf-slot-portal]',
   'iframe',
   'pre',
 ].join(', ');
@@ -127,12 +140,56 @@ function isIgnorableTrailingSpacer(el) {
   return false;
 }
 
+const STRONG_EMBEDDED_UI_DESCENDANT_SELECTOR = [
+  '.TH-render',
+  '.TH-collapse-code-block-button',
+  '.xiaobaix-iframe-wrapper',
+  '.xiaobaix-iframe',
+  '[id^="TH-message--"]',
+  '[data-qy-mount]',
+  '[data-st-ui]',
+  '[data-zb-forum="1"]',
+  '[data-zb-dm-board="1"]',
+  '[data-zb-dm-band="1"]',
+  'iframe',
+].join(', ');
+
+const STATUS_LINE_TEXT_RE = /^(?:第?\s*\d+\s*[日夜天回章节]|时间|地点|日期|状态|好感|体力|精神|数值|SAN|HP|MP)\b/i;
+
+export function hasSubstantiveStoryContent(el) {
+  if (!el || typeof el.querySelectorAll !== 'function') return false;
+  const hasStrongUiDescendant = Boolean(el.querySelector?.(STRONG_EMBEDDED_UI_DESCENDANT_SELECTOR));
+  const paras = Array.from(el.querySelectorAll('p, blockquote, li'));
+  let count = 0;
+  let totalLen = 0;
+  for (const p of paras) {
+    if (isAnchorExcludedWithin(p, el)) continue;
+    if (p.querySelector?.('iframe, pre, script, style, button')) continue;
+    const t = (p.textContent || '').trim();
+    if (t.length < 15) continue;
+    if (t.length < 60 && (STATUS_LINE_TEXT_RE.test(t) || (t.match(/[·|]/g) || []).length >= 2)) {
+      continue;
+    }
+    count += 1;
+    totalLen += t.length;
+    if (hasStrongUiDescendant) {
+      if ((count >= 2 && totalLen >= 100) || (count >= 1 && totalLen >= 200)) return true;
+    } else if ((count >= 2 && totalLen >= 50) || (count >= 1 && totalLen >= 120)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isTrailingFrontendContainer(el) {
   if (!el || el.nodeType !== 1) return false;
   if (el.classList?.contains('cf-illust-host') || el.classList?.contains('fd-illust-host')) return false;
   if (typeof el.matches === 'function' && el.matches(TRAILING_FRONTEND_SELECTOR)) return true;
   if (isEmbeddedUiElement(el)) return true;
-  if (typeof el.querySelector === 'function' && el.querySelector(FRONTEND_DESCENDANT_SELECTOR)) return true;
+  if (typeof el.querySelector === 'function' && el.querySelector(FRONTEND_DESCENDANT_SELECTOR)) {
+    if (hasSubstantiveStoryContent(el)) return false;
+    return true;
+  }
   return false;
 }
 
@@ -260,7 +317,7 @@ export function findAnchorTarget(mesTextEl, anchorQuote, anchorFingerprint) {
     .filter((el) => {
       if (isAnchorExcludedWithin(el, mesTextEl)) return false;
       if (hasMatchingAncestorWithin(el, mesTextEl, 'td, th, summary')) return false;
-      if (el.querySelector('button, iframe, pre, .TH-render, .xiaobaix-iframe-wrapper, [data-qy-mount], [data-st-ui]')) return false;
+      if (el.querySelector('button, iframe, pre, .TH-render, .xiaobaix-iframe-wrapper, [data-qy-mount], [data-st-ui], [data-zb-forum="1"], [data-zb-dm-board="1"], [data-zb-dm-band="1"], [data-cf-slot-portal]')) return false;
       if (el.tagName === 'DIV' && el.querySelector('p, blockquote, li, table, details')) return false;
       return (el.textContent || '').trim().length >= 6;
     });
@@ -334,7 +391,7 @@ export function collectDisplaySlotsForSwipe(mes, swipeId, mesId = '') {
         .filter((s) => s && typeof s === 'object')
         .map((s, idx) => ({
           ...s,
-          slotGroupId: String(s.slotGroupId || s.id || `slot_${idx}`),
+          slotGroupId: String(s.slotGroupId || s.id || `slot_${idx}`).trim(),
           legacySource: '',
         }))
     : [];
@@ -345,7 +402,7 @@ export function collectDisplaySlotsForSwipe(mes, swipeId, mesId = '') {
         .filter((s) => s && typeof s === 'object')
         .map((s, idx) => ({
           ...s,
-          slotGroupId: String(s.slotGroupId || (s.id ? `legacy_${s.id}` : `legacy_fd_${mesKey}_${key}_${idx}`)),
+          slotGroupId: String(s.slotGroupId || (s.id ? `legacy_${s.id}` : `legacy_fd_${mesKey}_${key}_${idx}`)).trim(),
           legacySource: 'legacy_fd',
         }))
     : [];
@@ -742,10 +799,11 @@ export function createFloorCardManager(deps) {
   function hasRunningJobForSlot(mesId, swipeId, slotGroupId) {
     const jobs = getState()?.activeJobs;
     if (!jobs) return false;
+    const targetSlot = String(slotGroupId || '').trim();
     for (const j of jobs.values()) {
       if (!j || j.status !== 'running') continue;
       if (Number(j.mesId) === Number(mesId) && Number(j.swipeId) === Number(swipeId)) {
-        if (!slotGroupId || !j.slotGroupId || j.slotGroupId === slotGroupId) {
+        if (slotMatchesGroupId({ slotGroupId: j.slotGroupId || '' }, targetSlot)) {
           return true;
         }
       }
@@ -1297,7 +1355,142 @@ export function createFloorCardManager(deps) {
     ].join('::');
   }
 
-  function mountHostInMessage(mesTextEl, host, anchorQuote, anchorFingerprint) {
+  const portalFallbackBackupMap = new WeakMap();
+
+  function isPortalFallbackCandidateImg(el) {
+    if (!el || String(el.tagName || '').toUpperCase() !== 'IMG') return false;
+    if (el.classList?.contains('cf-illust-host')) return false;
+    if (el.getAttribute?.('data-cf-portal-keep') != null || el.getAttribute?.('data-cf-decorative') != null) {
+      return false;
+    }
+    if (el.getAttribute?.('data-cf-portal-fallback') != null) return true;
+    const cls = String(el.className || '');
+    if (/\b(?:decor|decorative|portal-frame|portal-bg|portal-skin|skin|border)\b/i.test(cls)) {
+      return false;
+    }
+    return true;
+  }
+
+  function findSlotPortal(mesTextEl, slotGroupId) {
+    const gid = String(slotGroupId || '').trim();
+    if (!mesTextEl || !gid) return null;
+    return Array.from(mesTextEl.querySelectorAll('[data-cf-slot-portal]'))
+      .find((el) => String(el.getAttribute('data-cf-slot-portal') || '').trim() === gid) || null;
+  }
+
+  function isHostOwnedByPortal(hostEl, portalEl) {
+    if (!hostEl || !portalEl) return false;
+    if (typeof hostEl.closest === 'function') {
+      return hostEl.closest('[data-cf-slot-portal]') === portalEl;
+    }
+    let cur = hostEl.parentElement;
+    while (cur) {
+      if (cur.getAttribute?.('data-cf-slot-portal') != null) {
+        return cur === portalEl;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function cleanupPortalFallbackImages(portalEl) {
+    if (!portalEl) return;
+    const directChildren = Array.isArray(portalEl.children) || portalEl.children?.[Symbol.iterator]
+      ? Array.from(portalEl.children)
+      : [];
+    const candidates = directChildren.length > 0
+      ? directChildren
+      : Array.from(portalEl.querySelectorAll?.(':scope > img') || []);
+    const fallbackImgs = candidates.filter((el) => isPortalFallbackCandidateImg(el));
+    if (fallbackImgs.length > 0) {
+      const fallbackSet = new Set(fallbackImgs);
+      const items = fallbackImgs.map((imgEl) => {
+        const idx = directChildren.indexOf(imgEl);
+        let nextNonFallback = null;
+        if (idx >= 0) {
+          for (let j = idx + 1; j < directChildren.length; j += 1) {
+            const sib = directChildren[j];
+            if (sib && !fallbackSet.has(sib) && !sib.classList?.contains('cf-illust-host')) {
+              nextNonFallback = sib;
+              break;
+            }
+          }
+        }
+        return { node: imgEl, index: idx >= 0 ? idx : 0, nextSibling: nextNonFallback };
+      });
+      const preservedSiblings = directChildren.filter(
+        (el) => el && !fallbackSet.has(el) && !el.classList?.contains('cf-illust-host'),
+      );
+      portalFallbackBackupMap.set(portalEl, { items, preservedSiblings });
+      for (const imgEl of fallbackImgs) {
+        imgEl.remove();
+      }
+    }
+  }
+
+  function restorePortalFallbackImages(portalEl) {
+    if (!portalEl) return;
+    const backup = portalFallbackBackupMap.get(portalEl);
+    const items = Array.isArray(backup?.items) ? backup.items : [];
+    if (items.length === 0) return;
+    const directChildren = Array.isArray(portalEl.children) || portalEl.children?.[Symbol.iterator]
+      ? Array.from(portalEl.children)
+      : [];
+    const hasDirectImg = directChildren.some(
+      (el) => isPortalFallbackCandidateImg(el),
+    );
+    if (hasDirectImg) {
+      // 宿主已放入新的直接 <img>，放弃并清理旧一代备份
+      portalFallbackBackupMap.delete(portalEl);
+      return;
+    }
+    const preserved = Array.isArray(backup?.preservedSiblings) ? backup.preservedSiblings : [];
+    const wasRewrittenInPlace = preserved.length > 0
+      && preserved.every((sib) => sib && sib.parentElement !== portalEl);
+    if (wasRewrittenInPlace || portalEl.querySelector?.('picture, svg')) {
+      // Portal 节点被外部就地重写了 innerHTML，丢弃陈旧备份防旧节点回填
+      portalFallbackBackupMap.delete(portalEl);
+      return;
+    }
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const entry = items[i];
+      const imgEl = entry?.node;
+      if (!imgEl) continue;
+      let refNode = null;
+      if (entry.nextSibling && entry.nextSibling.parentElement === portalEl) {
+        refNode = entry.nextSibling;
+      } else {
+        const curKids = Array.isArray(portalEl.children) || portalEl.children?.[Symbol.iterator]
+          ? Array.from(portalEl.children)
+          : [];
+        if (entry.index >= 0 && entry.index < curKids.length) {
+          refNode = curKids[entry.index];
+        }
+      }
+      if (typeof portalEl.insertBefore === 'function') {
+        portalEl.insertBefore(imgEl, refNode);
+      } else {
+        portalEl.appendChild(imgEl);
+      }
+    }
+    portalFallbackBackupMap.delete(portalEl);
+  }
+
+  function mountHostInMessage(mesTextEl, host, anchorQuote, anchorFingerprint, slotGroupId = '') {
+    const portalEl = findSlotPortal(mesTextEl, slotGroupId || host.dataset.cfSlotId);
+    if (portalEl) {
+      cleanupPortalFallbackImages(portalEl);
+      if (host.parentElement !== portalEl) {
+        portalEl.appendChild(host);
+      }
+      host.dataset.cfMountMode = 'portal';
+      host.dataset.cfVariant = 'embedded';
+      portalEl.setAttribute('data-cf-portal-filled', '1');
+      return;
+    }
+    if (host.dataset.cfVariant === 'embedded') {
+      host.removeAttribute('data-cf-variant');
+    }
     const insertPos = getPrefs().insertPosition || 'anchor';
     if (insertPos === 'bottom') {
       insertBeforeTrailingFrontend(mesTextEl, host);
@@ -1332,6 +1525,13 @@ export function createFloorCardManager(deps) {
 
   function ensureHostClearOfTrailingFrontend(mesTextEl, host, allowRelocateAfterBoundary = false) {
     if (!mesTextEl || !host || !host.isConnected) return;
+    const parentIsPortal = Boolean(
+      host.parentElement?.hasAttribute?.('data-cf-slot-portal')
+      ?? (host.parentElement?.getAttribute?.('data-cf-slot-portal') != null),
+    );
+    if (host.dataset.cfMountMode === 'portal' && parentIsPortal) {
+      return;
+    }
     if (hasMatchingAncestorWithin(host, mesTextEl, '.TH-render, .xiaobaix-iframe-wrapper, [data-qy-mount], [data-st-ui]')) {
       insertBeforeTrailingFrontend(mesTextEl, host);
       return;
@@ -1391,46 +1591,80 @@ export function createFloorCardManager(deps) {
         const existingHosts = Array.from(mesTextEl.querySelectorAll(':scope .cf-illust-host'));
         const hostMap = new Map();
         for (const h of existingHosts) {
-          const k = `${h.dataset.cfKind}:${h.dataset.cfSlotId}`;
-          if (h.dataset.cfKind !== 'slot' || h.dataset.cfSwipeId !== String(swipeId) || !desiredKeys.has(k)) {
+          const k = `${h.dataset.cfKind}:${String(h.dataset.cfSlotId || '').trim()}`;
+          if (h.dataset.cfKind !== 'slot' || h.dataset.cfSwipeId !== String(swipeId) || !desiredKeys.has(k) || hostMap.has(k)) {
             h.remove();
           } else {
             hostMap.set(k, h);
           }
         }
 
+        const processedSlotKeys = new Set();
         for (const slot of slots) {
           const key = `slot:${slot.slotGroupId}`;
+          if (processedSlotKeys.has(key)) continue;
+          processedSlotKeys.add(key);
           let host = hostMap.get(key);
           const dirtyKey = `${mesId}:${slot.slotGroupId}`;
+          const { activeVer } = resolveSlotVersions(slot);
+          if (!activeVer) {
+            if (host) host.remove();
+            st.dirtyHosts.delete(dirtyKey);
+            continue;
+          }
           const sig = computeSlotRenderSig(slot, mesId, swipeId);
           if (!host || !host.isConnected) {
             host = createShadowHost('slot', mesId, swipeId, slot.slotGroupId);
             host.dataset.cfRenderSig = sig;
             renderSlotHost(host, mesId, swipeId, slot);
-            const { activeVer } = resolveSlotVersions(slot);
-            if (activeVer) {
-              const sb = extractStoryboardView(activeVer.storyboard);
-              mountHostInMessage(mesTextEl, host, slot.anchorText || sb.anchor_quote, slot.anchorFingerprint);
-            }
+            const sb = extractStoryboardView(activeVer.storyboard);
+            mountHostInMessage(mesTextEl, host, slot.anchorText || sb.anchor_quote, slot.anchorFingerprint, slot.slotGroupId);
             st.dirtyHosts.delete(dirtyKey);
           } else {
             if (host.dataset.cfRenderSig !== sig || st.dirtyHosts.has(dirtyKey)) {
               host.dataset.cfRenderSig = sig;
               renderSlotHost(host, mesId, swipeId, slot);
             }
-            const { activeVer } = resolveSlotVersions(slot);
-            const sb = activeVer ? extractStoryboardView(activeVer.storyboard) : {};
+            const sb = extractStoryboardView(activeVer.storyboard);
             const anchorQuote = slot.anchorText || sb.anchor_quote || '';
-            if (insertPos === 'bottom') {
-              if (host.dataset.cfMountMode !== 'bottom') {
-                mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint);
+            const portalEl = findSlotPortal(mesTextEl, slot.slotGroupId);
+            if (portalEl) {
+              cleanupPortalFallbackImages(portalEl);
+              if (host.parentElement !== portalEl || host.dataset.cfMountMode !== 'portal' || host.dataset.cfVariant !== 'embedded') {
+                mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint, slot.slotGroupId);
+              } else if (portalEl.getAttribute('data-cf-portal-filled') !== '1') {
+                portalEl.setAttribute('data-cf-portal-filled', '1');
               }
-            } else if (host.dataset.cfMountMode !== 'anchor' && anchorQuote) {
-              mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint);
+            } else {
+              if (host.dataset.cfMountMode === 'portal' || host.dataset.cfVariant === 'embedded') {
+                host.removeAttribute('data-cf-variant');
+                mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint, slot.slotGroupId);
+              } else if (insertPos === 'bottom') {
+                if (host.dataset.cfMountMode !== 'bottom') {
+                  mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint, slot.slotGroupId);
+                }
+              } else if (host.dataset.cfMountMode !== 'anchor' && anchorQuote) {
+                mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint, slot.slotGroupId);
+              }
             }
             ensureHostClearOfTrailingFrontend(mesTextEl, host, host.dataset.cfMountMode !== 'anchor');
             st.dirtyHosts.delete(dirtyKey);
+          }
+        }
+
+        for (const portalEl of mesTextEl.querySelectorAll('[data-cf-slot-portal]')) {
+          const hasSlotHost = Array.from(portalEl.querySelectorAll('.cf-illust-host[data-cf-kind="slot"]'))
+            .some((h) => isHostOwnedByPortal(h, portalEl));
+          if (hasSlotHost) {
+            cleanupPortalFallbackImages(portalEl);
+            if (portalEl.getAttribute('data-cf-portal-filled') !== '1') {
+              portalEl.setAttribute('data-cf-portal-filled', '1');
+            }
+          } else {
+            if (portalEl.getAttribute('data-cf-portal-filled') != null) {
+              portalEl.removeAttribute('data-cf-portal-filled');
+            }
+            restorePortalFallbackImages(portalEl);
           }
         }
       } catch (err) {

@@ -1,6 +1,7 @@
 'use strict';
 
 const { splitTopLevelSegments } = require('./dialect-compiler');
+const { extractCharacterNameKeys, buildPlayerKeySet } = require('./schema-guard');
 
 /* ============================================================================
  * 1. 基础分词与权重外壳工具（完全保持 NAI :: / {} / [] 无损）
@@ -610,16 +611,16 @@ function resolveTagConflicts(rawPrompt, { protectedTags = [] } = {}) {
  * ============================================================================ */
 
 function findArchiveCharacter(name, cardArchive) {
-  const q = String(name || '').trim().toLowerCase();
-  if (!q || !cardArchive || typeof cardArchive !== 'object') return null;
+  const queryKeys = extractCharacterNameKeys(name);
+  if (queryKeys.length === 0 || !cardArchive || typeof cardArchive !== 'object') return null;
+  const querySet = new Set(queryKeys);
 
   const list = Array.isArray(cardArchive.characters) ? cardArchive.characters : [];
   for (const c of list) {
     if (!c || typeof c !== 'object') continue;
     const names = [c.name, ...(Array.isArray(c.aliases) ? c.aliases : [])]
-      .map((n) => String(n || '').trim().toLowerCase())
-      .filter(Boolean);
-    if (names.includes(q)) return c;
+      .flatMap((n) => extractCharacterNameKeys(n));
+    if (names.some((k) => querySet.has(k))) return c;
   }
 
   const persona = cardArchive.user_persona || (cardArchive.player ? {
@@ -634,16 +635,20 @@ function findArchiveCharacter(name, cardArchive) {
     persona && (
       persona.default_mode === 'hidden'
       || persona.default_mode === 'none'
+      || cardArchive.player?.enabled === false
       || cardArchive.player?.framePreference === 'hidden'
       || cardArchive.player?.framePreference === 'none'
     ),
   );
 
-  if (persona && !personaHidden && persona.name) {
-    const pNames = [persona.name, ...(Array.isArray(persona.aliases) ? persona.aliases : [])]
-      .map((n) => String(n || '').trim().toLowerCase())
-      .filter(Boolean);
-    if (pNames.includes(q)) return persona;
+  if (persona && !personaHidden) {
+    const pKeys = buildPlayerKeySet(cardArchive);
+    if (Array.isArray(persona.aliases)) {
+      for (const a of persona.aliases) {
+        for (const k of extractCharacterNameKeys(a)) pKeys.add(k);
+      }
+    }
+    if (queryKeys.some((k) => pKeys.has(k))) return persona;
   }
 
   return null;
@@ -846,6 +851,7 @@ function enforceCharacterDnaLock(charObj, storyboardSub, cardArchive) {
       prompt: povRes.prompt,
       presenceMode,
       archiveChar,
+      sbSub: storyboardSub || null,
       protectedTags: explicitProt,
       dnaInjectedCount: 0,
       povStrippedCount: povRes.strippedCount,
@@ -897,8 +903,8 @@ function enforceCharacterDnaLock(charObj, storyboardSub, cardArchive) {
       segs.splice(headIdx + 1, 0, ...missingSegments);
       finalPrompt = segs.join(', ');
     } else {
-      const gender = String(charObj?.gender || archiveChar?.gender || storyboardSub?.gender || 'female').toLowerCase();
-      const head = gender === 'male' ? 'boy' : 'girl';
+      const gender = String(charObj?.gender || archiveChar?.gender || storyboardSub?.gender || '').trim().toLowerCase();
+      const head = gender === 'male' ? 'boy' : (gender === 'female' ? 'girl' : '');
       finalPrompt = [head, ...missingSegments, ...segs].filter(Boolean).join(', ');
     }
   }
@@ -907,6 +913,7 @@ function enforceCharacterDnaLock(charObj, storyboardSub, cardArchive) {
     prompt: finalPrompt,
     presenceMode,
     archiveChar,
+    sbSub: storyboardSub || null,
     protectedTags: Array.from(protectedTags),
     dnaInjectedCount: missingSegments.length,
     povStrippedCount: 0,
@@ -919,8 +926,36 @@ function enforceCharacterDnaLock(charObj, storyboardSub, cardArchive) {
 
 const ZERO_CHAR_STRIP_RE = /^(?:solo|1girl|1boy|(?:[2-9]\d*\+?|multiple)\s*(?:girls?|boys?|people|characters?)|duo|trio|group|couple)$/i;
 const SINGLE_CHAR_STRIP_RE = /^(?:duo|trio|group|couple|(?:[2-9]\d*\+?|multiple)\s*(?:girls?|boys?|people|characters?))$/i;
+const EXPLICIT_GROUP_CONTEXT_RE = /\b(?:(?:[1-9]\d*\+?|multiple)\s*(?:boys?|males?|men|guys?)|threesome|gangbang|group(?:\s+sex)?|orgy|crowd|faceless\s+males?|mmf|disembodied|surrounded\s+by)\b/i;
 const EXTREME_CLOSEUP_RE = /^extreme\s*close-?up$/i;
 const ANY_CLOSEUP_RE = /^(?:extreme\s*)?close-?up$/i;
+const NON_HUMAN_NAME_RE = /^(?:horse|dog|stallion|canine|animal|beast|monster|tentacle|cat|puppy|hound|wolf|fox|dragon|slime)s?$/i;
+const NON_HUMAN_EXPLICIT_ENTITY_RE = /\b(?:stallion|canine|feral|quadruped|golden\s+retriever|tentacles?|slime)\b/i;
+const NON_HUMAN_STANDALONE_SEG_RE = /^(?:horse|dog|stallion|canine|animal|beast|monster|tentacle|cat|puppy|hound|wolf|fox|dragon|slime)s?$/i;
+const HUMAN_WITH_PET_ACTION_RE = /\b(?:walking|holding|petting|leading|feeding|hugging|cuddling|with)\s+(?:a|the|his|her|their|my)?\s*(?:[a-z]+\s+){0,2}(?:dog|horse|cat|puppy|hound|pet)s?\b/i;
+const HUMAN_MARKER_RE = /\b(?:1girl|1boy|girl|boy|woman|man|kemonomimi|horse\s+girl|dog\s+girl|cat\s+girl|fox\s+girl|wolf\s+girl|bunny\s+girl|person|human|androgynous\s+figure)\b/i;
+
+function hasExplicitGroupContext(baseCaption) {
+  return EXPLICIT_GROUP_CONTEXT_RE.test(String(baseCaption || '').replace(/_/g, ' '));
+}
+
+function isNonHumanSlot(meta, charObj) {
+  const rawName = String(meta?.sbSub?.name || meta?.archiveChar?.name || charObj?.name || '').trim();
+  const gender = String(charObj?.gender || meta?.archiveChar?.gender || meta?.sbSub?.gender || '').trim().toLowerCase();
+  const promptText = String(charObj?.prompt || charObj?.char_caption || '').trim();
+  const dnaText = String(meta?.archiveChar?.dna || meta?.archiveChar?.dnaTags || meta?.archiveChar?.appearance || '').trim();
+  const combined = [rawName, promptText, dnaText].filter(Boolean).join(', ');
+  if (NON_HUMAN_NAME_RE.test(rawName)) return true;
+  if (gender === 'animal' || gender === 'beast' || gender === 'creature' || gender === 'object') return true;
+  if (meta?.archiveChar?.is_animal === true) return true;
+  if (HUMAN_MARKER_RE.test(combined)) return false;
+  if (HUMAN_WITH_PET_ACTION_RE.test(combined)) return false;
+  const promptLeaves = extractBareLeaves(promptText);
+  const dnaLeaves = extractBareLeaves(dnaText);
+  const hasAnimalLeaf = [...promptLeaves, ...dnaLeaves].some((leaf) => NON_HUMAN_STANDALONE_SEG_RE.test(leaf));
+  if (hasAnimalLeaf || NON_HUMAN_EXPLICIT_ENTITY_RE.test(combined)) return true;
+  return false;
+}
 
 function filterSegmentsByPredicate(text, predicate) {
   const segs = splitTopLevelSegments(text);
@@ -975,13 +1010,23 @@ function replaceShotTags(text, re, replacement) {
   return { text: out.join(', '), adjusted };
 }
 
-function calibrateCountAndShot(baseCaption, charPrompts, charCount) {
+function calibrateCountAndShot(baseCaption, charPrompts, charCount, { stripSoloPrefixes = (charCount === 1), stripSoloForMultiTrack = (charCount >= 2), allPovOnly = false } = {}) {
   let base = String(baseCaption || '').trim();
   const chars = [...charPrompts];
   let shotAdjusted = 0;
 
+  if (stripSoloForMultiTrack || charCount >= 2) {
+    base = filterSegmentsByPredicate(base, (norm) => norm === 'solo').text;
+    for (let i = 0; i < chars.length; i += 1) {
+      chars[i] = filterSegmentsByPredicate(chars[i], (norm) => norm === 'solo').text;
+    }
+  }
+
   if (charCount === 0) {
     base = filterSegmentsByPredicate(base, (norm) => ZERO_CHAR_STRIP_RE.test(norm)).text;
+    if (allPovOnly) {
+      return { baseCaption: base, charPrompts: chars, shotAdjusted };
+    }
     const bares = new Set(extractBareLeaves(base));
     if (!bares.has('no humans')) {
       base = base ? `no humans, ${base}` : 'no humans';
@@ -990,18 +1035,16 @@ function calibrateCountAndShot(baseCaption, charPrompts, charCount) {
   }
 
   if (charCount === 1) {
-    base = filterSegmentsByPredicate(base, (norm) => SINGLE_CHAR_STRIP_RE.test(norm)).text;
-    // 单人轨剔除误加的 source# / target# / mutual# 前缀
-    chars[0] = splitTopLevelSegments(chars[0])
-      .map((seg) => seg.replace(/\b(?:source|target|mutual)\s*#\s*/gi, ''))
-      .join(', ');
+    if (!hasExplicitGroupContext(base)) {
+      base = filterSegmentsByPredicate(base, (norm) => SINGLE_CHAR_STRIP_RE.test(norm)).text;
+    }
+    if (stripSoloPrefixes && chars.length === 1) {
+      // 单人轨剔除误加的 source# / target# / mutual# 前缀
+      chars[0] = splitTopLevelSegments(chars[0])
+        .map((seg) => seg.replace(/\b(?:source|target|mutual)\s*#\s*/gi, ''))
+        .join(', ');
+    }
     return { baseCaption: base, charPrompts: chars, shotAdjusted };
-  }
-
-  // charCount >= 2：强制从 base_caption 与各角色轨剔除一切 solo
-  base = filterSegmentsByPredicate(base, (norm) => norm === 'solo').text;
-  for (let i = 0; i < chars.length; i += 1) {
-    chars[i] = filterSegmentsByPredicate(chars[i], (norm) => norm === 'solo').text;
   }
 
   if (charCount >= 3) {
@@ -1156,7 +1199,9 @@ function canonicalColorTag(tag) {
   return normalizeTagText(tag).replace(/\bgrey\b/g, 'gray');
 }
 
-function extractPrimaryHairAndEyes(text) {
+const ACTION_OTHER_HAIR_EYE_RE = /\b(?:touching|holding|grabbing|pulling|stroking|brushing|combing|caressing|kissing|sniffing|tugging|petting|patting|twirling|braiding|looking\s+(?:at|into)|staring\s+(?:at|into)|gazing\s+(?:at|into)|target#)\b/i;
+
+function extractPrimaryHairAndEyes(text, { includeAmbiguousSelfMentions = false } = {}) {
   const normList = extractBareLeaves(text);
   const hair = new Set();
   const eyes = new Set();
@@ -1164,16 +1209,24 @@ function extractPrimaryHairAndEyes(text) {
   let hetero = false;
 
   for (const norm of normList) {
-    if (/^(?:multicolored hair|two-tone hair|gradient hair)$/.test(norm)) multiHair = true;
-    if (norm === 'heterochromia') hetero = true;
+    const cleanNorm = norm.replace(/^(?:source|mutual)\s*#\s*/i, '');
+    if (/^(?:multicolored hair|two-tone hair|gradient hair)$/.test(cleanNorm)) multiHair = true;
+    if (cleanNorm === 'heterochromia') hetero = true;
+    if (/^target\s*#/i.test(norm) || /\btarget\s*#/i.test(norm)) continue;
+    if (ACTION_OTHER_HAIR_EYE_RE.test(cleanNorm)) {
+      const hasExplicitOther = /\b(?:other|another|someone|partner|target#)\b/i.test(cleanNorm);
+      const hasExplicitOwn = /\b(?:own|self|my)\b/i.test(cleanNorm);
+      if (hasExplicitOther) continue;
+      if (!hasExplicitOwn && !includeAmbiguousSelfMentions) continue;
+    }
 
     for (const col of HAIR_COLORS_LIST) {
-      if (wordRe(`${col} hair`).test(norm) && !HAIR_NOT_ACCESSORY.test(norm)) {
+      if (wordRe(`${col} hair`).test(cleanNorm) && !HAIR_NOT_ACCESSORY.test(cleanNorm)) {
         hair.add(canonicalColorTag(`${col} hair`));
       }
     }
     for (const eyeTag of EYE_COLORS_LIST) {
-      if (wordRe(eyeTag).test(norm)) {
+      if (wordRe(eyeTag).test(cleanNorm)) {
         eyes.add(canonicalColorTag(eyeTag));
       }
     }
@@ -1276,11 +1329,17 @@ function composeSmartUc(frame, charMetas, { stripUcTags = [], charStripUcList = 
     }
   }
 
-  // 3. 单人且非 pov_ambient 局部互动时防鬼影路人
-  const allFeaturedSingle = charCount === 1 && charMetas[0]?.presenceMode !== 'pov_ambient';
+  // 3. 单人且非 pov_ambient、非非人槽、且无显式多人/男性群像信号时防鬼影路人
+  const explicitGroup = hasExplicitGroupContext(frame.base_caption);
+  const allFeaturedSingle = charCount === 1
+    && charMetas[0]?.presenceMode !== 'pov_ambient'
+    && !isNonHumanSlot(charMetas[0], frame.characters[0])
+    && !explicitGroup;
   if (allFeaturedSingle) {
     pushGlobalNeg('duo');
     pushGlobalNeg('2people');
+    pushGlobalNeg('couple');
+    pushGlobalNeg('multiple people');
   }
 
   frame.negative_extra = negExtraParts.join(', ');
@@ -1288,8 +1347,9 @@ function composeSmartUc(frame, charMetas, { stripUcTags = [], charStripUcList = 
     frame.negative_prompt = frame.negative_extra;
   }
 
-  // 4. 提取所有 featured 角色主发色与主瞳色，做多人跨轨防串色（grey/gray 统一归一）
+  // 4. 提取所有人类 featured 角色主发色与主瞳色，做多人跨轨防串色（grey/gray 统一归一）
   const featuredIndices = [];
+  const charSelfGuardColors = [];
   const charColorProfiles = charMetas.map((meta, idx) => {
     const c = frame.characters[idx];
     const dnaSource = [
@@ -1297,7 +1357,8 @@ function composeSmartUc(frame, charMetas, { stripUcTags = [], charStripUcList = 
       c?.prompt || '',
     ].filter(Boolean).join(', ');
     const profile = extractPrimaryHairAndEyes(dnaSource);
-    if (meta?.presenceMode !== 'pov_ambient') {
+    charSelfGuardColors.push(extractPrimaryHairAndEyes(dnaSource, { includeAmbiguousSelfMentions: true }));
+    if (meta?.presenceMode !== 'pov_ambient' && !isNonHumanSlot(meta, c)) {
       featuredIndices.push(idx);
     }
     return profile;
@@ -1323,16 +1384,17 @@ function composeSmartUc(frame, charMetas, { stripUcTags = [], charStripUcList = 
     const ucParts = cleaned.uc ? splitTopLevelSegments(cleaned.uc) : [];
     const ucSeen = cleaned.seen;
     const selfProf = charColorProfiles[i];
+    const selfGuard = charSelfGuardColors[i];
     const crossAddedForChar = [];
 
-    if (featuredIndices.length >= 2 && charMetas[i]?.presenceMode !== 'pov_ambient') {
+    if (featuredIndices.length >= 2 && charMetas[i]?.presenceMode !== 'pov_ambient' && !isNonHumanSlot(charMetas[i], c)) {
       for (const j of featuredIndices) {
         if (i === j) continue;
         const otherProf = charColorProfiles[j];
         if (!selfProf.multiHair) {
           for (const hTag of otherProf.hair) {
             const canonH = canonicalColorTag(hTag);
-            if (!selfProf.hair.has(canonH) && !charStripSet.has(canonH) && !ucSeen.has(canonH)) {
+            if (!selfProf.hair.has(canonH) && !selfGuard.hair.has(canonH) && !charStripSet.has(canonH) && !ucSeen.has(canonH)) {
               ucSeen.add(canonH);
               ucParts.push(hTag);
               crossAddedForChar.push(hTag);
@@ -1343,7 +1405,7 @@ function composeSmartUc(frame, charMetas, { stripUcTags = [], charStripUcList = 
         if (!selfProf.hetero) {
           for (const eTag of otherProf.eyes) {
             const canonE = canonicalColorTag(eTag);
-            if (!selfProf.eyes.has(canonE) && !charStripSet.has(canonE) && !ucSeen.has(canonE)) {
+            if (!selfProf.eyes.has(canonE) && !selfGuard.eyes.has(canonE) && !charStripSet.has(canonE) && !ucSeen.has(canonE)) {
               ucSeen.add(canonE);
               ucParts.push(eTag);
               crossAddedForChar.push(eTag);
@@ -1373,17 +1435,18 @@ function composeSmartUc(frame, charMetas, { stripUcTags = [], charStripUcList = 
 
 function lookupCharacterGuard(charObj, sbSub, archiveChar, characterGuards) {
   if (!characterGuards || typeof characterGuards !== 'object') return null;
-  const candidateNames = new Set([
+  const candidateKeys = new Set([
     charObj?.name,
     sbSub?.name,
     archiveChar?.name,
     ...(Array.isArray(archiveChar?.aliases) ? archiveChar.aliases : []),
-  ].map((n) => String(n || '').trim().toLowerCase()).filter(Boolean));
-  if (candidateNames.size === 0) return null;
+  ].flatMap((n) => extractCharacterNameKeys(n)));
+  if (candidateKeys.size === 0) return null;
 
   for (const [guardKey, guardVal] of Object.entries(characterGuards)) {
-    const cleanKey = String(guardKey || '').trim().toLowerCase();
-    if (cleanKey && candidateNames.has(cleanKey) && guardVal && typeof guardVal === 'object') {
+    if (!guardVal || typeof guardVal !== 'object') continue;
+    const gKeys = extractCharacterNameKeys(guardKey);
+    if (gKeys.some((k) => candidateKeys.has(k))) {
       return guardVal;
     }
   }
@@ -1420,15 +1483,68 @@ function polishExpandedFrame(
     durationMs: 0,
   };
 
-  // Step 1: 角色 DNA 强制锁死 / POV 去五官保护
+  // Step 1: 角色 DNA 强制锁死 / POV 去五官保护（两轮匹配防乱序音译轨道错拿到 pov_ambient 槽位）
   const charMetas = [];
-  const charSbSubs = [];
+  const matchedSbByCharIdx = new Array(rawChars.length).fill(null);
+  const usedSbIndices = new Set();
+
+  const buildSbSubKeySet = (sub) => {
+    const keys = new Set();
+    if (!sub || typeof sub !== 'object') return keys;
+    for (const k of extractCharacterNameKeys(sub.name)) keys.add(k);
+    const arch = findArchiveCharacter(sub.name, cardArchive);
+    if (arch) {
+      for (const n of [arch.name, ...(Array.isArray(arch.aliases) ? arch.aliases : [])]) {
+        for (const k of extractCharacterNameKeys(n)) keys.add(k);
+      }
+    }
+    return keys;
+  };
+  const sbKeySets = sbSubs.map(buildSbSubKeySet);
+  const pKeys = buildPlayerKeySet(cardArchive);
+
+  // Pass 1: 名称/别名/玩家精确配对
+  rawChars.forEach((ch, idx) => {
+    const cName = String(ch?.name || '').trim();
+    if (!cName) return;
+    const cKeys = extractCharacterNameKeys(cName);
+    const isPlayer = cKeys.some((k) => pKeys.has(k));
+    const hitIdx = sbSubs.findIndex((s, sIdx) => {
+      if (usedSbIndices.has(sIdx)) return false;
+      if (cKeys.some((k) => sbKeySets[sIdx].has(k))) return true;
+      if (isPlayer && extractCharacterNameKeys(s?.name).some((k) => pKeys.has(k))) return true;
+      return false;
+    });
+    if (hitIdx >= 0) {
+      usedSbIndices.add(hitIdx);
+      matchedSbByCharIdx[idx] = sbSubs[hitIdx];
+    }
+  });
+
+  // Pass 2: 音译/匿名未匹配轨道按特征与未占用池顺序补位
+  rawChars.forEach((ch, idx) => {
+    if (matchedSbByCharIdx[idx]) return;
+    const rawPrompt = String(ch?.prompt ?? ch?.char_caption ?? ch?.caption ?? '');
+    const looksPov = /\b(?:pov|head\s+out\s+of\s+frame|faceless\s+(?:male|female))\b/i.test(rawPrompt);
+    let freeIdx = -1;
+    if (!usedSbIndices.has(idx) && sbSubs[idx] && (sbSubs[idx].presence_mode === 'pov_ambient') === looksPov) {
+      freeIdx = idx;
+    } else {
+      freeIdx = sbSubs.findIndex((s, sIdx) => !usedSbIndices.has(sIdx) && (s?.presence_mode === 'pov_ambient') === looksPov);
+      if (freeIdx < 0) {
+        freeIdx = sbSubs.findIndex((_, sIdx) => !usedSbIndices.has(sIdx));
+      }
+    }
+    if (freeIdx >= 0) {
+      usedSbIndices.add(freeIdx);
+      matchedSbByCharIdx[idx] = sbSubs[freeIdx];
+    }
+  });
+
+  const charSbSubs = matchedSbByCharIdx;
   const characters = rawChars.map((ch, idx) => {
     const c = ch && typeof ch === 'object' ? { ...ch } : {};
-    const sbSub = sbSubs.find((s) => s?.name && c.name && String(s.name).trim().toLowerCase() === String(c.name).trim().toLowerCase())
-      || sbSubs[idx]
-      || null;
-    charSbSubs.push(sbSub);
+    const sbSub = charSbSubs[idx] || null;
     const lockRes = enforceCharacterDnaLock(c, sbSub, cardArchive);
     report.dnaInjected += lockRes.dnaInjectedCount;
     report.povStripped += lockRes.povStrippedCount;
@@ -1440,7 +1556,7 @@ function polishExpandedFrame(
     return c;
   });
 
-  // Step 2: 17 簇互斥冲突消解（聚合 frame + subjects explicit_locks，并按 characterGuards 隔离角色级世界书护栏）
+  // Step 2: 17 簇互斥冲突消解（聚合 frame + 已建轨 subjects explicit_locks，并按 characterGuards 隔离角色级世界书护栏）
   const hasScopedGuards = Boolean(worldbookGuards && worldbookGuards.characterGuards && typeof worldbookGuards.characterGuards === 'object');
   const legacyProtectedTags = Array.isArray(worldbookGuards?.extraProtectedTags) ? worldbookGuards.extraProtectedTags : [];
   const legacyStripUcTags = Array.isArray(worldbookGuards?.stripUcTags) ? worldbookGuards.stripUcTags : [];
@@ -1453,7 +1569,7 @@ function polishExpandedFrame(
 
   const frameExplicitLocks = [
     ...extractExplicitLockEnglishTags(storyboardFrame?.explicit_locks),
-    ...sbSubs.flatMap((s) => extractExplicitLockEnglishTags(s?.explicit_locks)),
+    ...charSbSubs.filter(Boolean).flatMap((s) => extractExplicitLockEnglishTags(s?.explicit_locks)),
     ...rawChars.flatMap((c) => extractExplicitLockEnglishTags(c?.explicit_locks)),
   ];
   const baseGlobalProt = [
@@ -1489,11 +1605,15 @@ function polishExpandedFrame(
     report.conflictsResolved += cConflictRes.resolved;
   }
 
-  // Step 3: 人数 × 景别防糊脸校准与单多人一致性
+  // Step 3: 人数 × 景别防糊脸校准与单多人一致性（不将 pov_ambient 局部手/背影或非人槽算入完整露脸人数，但多轨混帧仍剥离互斥 solo）
+  const nonPovHumanCount = charMetas.filter((m, idx) => m?.presenceMode !== 'pov_ambient' && !isNonHumanSlot(m, characters[idx])).length;
+  const nonPovTotalCount = charMetas.filter((m) => m?.presenceMode !== 'pov_ambient').length;
+  const allPovOnly = characters.length > 0 && nonPovTotalCount === 0;
   const calibrated = calibrateCountAndShot(
     baseCaption,
     characters.map((c) => c.prompt),
-    characters.length,
+    nonPovHumanCount,
+    { stripSoloPrefixes: characters.length === 1, stripSoloForMultiTrack: characters.length >= 2, allPovOnly },
   );
   baseCaption = calibrated.baseCaption;
   report.shotAdjusted += calibrated.shotAdjusted;
@@ -1584,7 +1704,10 @@ function polishExpandedPlan(
   };
 
   cloned.frames = rawFrames.map((f, idx) => {
-    const sbFrame = sbFrames.find((sf) => sf?.frame_id && f?.frame_id && sf.frame_id === f.frame_id)
+    const fIdNorm = String(f?.frame_id || '').trim().toLowerCase();
+    const sbFrame = (fIdNorm
+      ? sbFrames.find((sf) => String(sf?.frame_id || '').trim().toLowerCase() === fIdNorm)
+      : null)
       || sbFrames[idx]
       || null;
     const polished = polishExpandedFrame(f, {

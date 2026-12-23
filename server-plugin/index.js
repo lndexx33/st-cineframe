@@ -46,6 +46,7 @@ const {
   getJob,
   listJobs,
   ackJob,
+  serializeJobSummary,
   waitForJob,
   cancelJob,
   buildStagePrompt,
@@ -69,9 +70,17 @@ const {
 } = require('./core/worldbook-writer');
 const { slugifyCardName } = require('./core/step1-card-recognizer');
 
+let pkg = { version: '0.0.0' };
+try {
+  pkg = require('./package.json');
+} catch {
+  pkg = { version: '0.0.0' };
+}
+
 const info = {
   id: 'cineframe',
   name: '绘幕 (CineFrame)',
+  version: pkg.version,
   description: 'SillyTavern 原生零依赖四步视觉导演与 NAI/ComfyUI 同源生图插件',
 };
 
@@ -97,6 +106,13 @@ function sanitizeSafeSegment(raw) {
 
 async function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+    const byteLen = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+    if (byteLen > maxBytes) {
+      throw Object.assign(new Error(`请求体超过大小限制 (${maxBytes} bytes)`), {
+        statusCode: 413,
+        code: 'ERR_PAYLOAD_TOO_LARGE',
+      });
+    }
     return req.body;
   }
   if (req.readableEnded) {
@@ -238,6 +254,7 @@ async function init(router) {
       res.json({
         ok: true,
         plugin: info,
+        serverVersion: pkg.version,
         promptVersion: PROMPT_TEMPLATE_VERSION,
         config: maskConfigSecrets(latestCfg),
         builtinWriterPresets: BUILTIN_WRITER_PRESETS,
@@ -909,21 +926,28 @@ async function init(router) {
       secrets = collectConfigSecrets(loadUserConfig(userDirs));
       const body = await readJsonBody(req);
       const job = startJob(body, userDirs);
-      const shouldWait = (Number(body.startStep) === 1 && Number(body.stopAfterStep) === 1) || body.wait === true;
+      const effStartStep = Math.max(1, Math.min(4, Number(body.startStep) || 1));
+      const shouldWait = (effStartStep === 1 && Number(body.stopAfterStep) === 1) || body.wait === true || body.wait === 'true';
       if (shouldWait) {
         const doneJob = await waitForJob(job.id);
-        if (doneJob?.status === 'failed') {
+        if (!doneJob) {
+          return res.status(404).json({ ok: false, error: '任务已过期或不存在', jobId: job.id });
+        }
+        const doneSummary = serializeJobSummary(doneJob);
+        if (doneJob.status === 'failed') {
           return res.status(400).json({
             ok: false,
             error: doneJob.error || '任务执行失败',
+            code: doneJob.errorCode || 'JOB_ERROR',
             jobId: doneJob.id,
-            job: doneJob,
+            job: doneSummary,
+            images: Array.isArray(doneJob.images) ? doneJob.images : [],
           });
         }
         return res.json({
           ok: true,
           jobId: doneJob.id,
-          job: doneJob,
+          job: doneSummary,
           status: doneJob.status,
           completed: doneJob.status === 'completed',
           skipped: Boolean(doneJob.skipped),
@@ -935,7 +959,7 @@ async function init(router) {
           images: doneJob.images || [],
         });
       }
-      res.json({ ok: true, jobId: job.id, job });
+      res.json({ ok: true, jobId: job.id, job: serializeJobSummary(job) });
     } catch (err) {
       res.status(err.statusCode || 400).json({ ok: false, error: redactSecrets(err.message, secrets) });
     }
@@ -971,7 +995,7 @@ async function init(router) {
       const userDirs = resolveUserDirs(req);
       const job = getJob(req.params.jobId, userDirs.userRoot);
       if (!job) return res.status(404).json({ ok: false, error: '任务不存在或已过期' });
-      res.json({ ok: true, job });
+      res.json({ ok: true, job: serializeJobSummary(job) });
     } catch (err) {
       res.status(err.statusCode || 400).json({ ok: false, error: err.message });
     }
@@ -1061,7 +1085,8 @@ async function init(router) {
     if (!slug || !imageId) return res.status(400).send('Bad Request');
 
     const baseDir = path.resolve(userDirs.imagesBaseDir, slug);
-    const candidates = path.extname(imageId)
+    const hasImgExt = /\.(?:png|jpe?g|webp|gif)$/i.test(imageId);
+    const candidates = hasImgExt
       ? [imageId]
       : [`${imageId}.png`, `${imageId}.jpg`, `${imageId}.jpeg`, `${imageId}.webp`, `${imageId}.gif`];
 

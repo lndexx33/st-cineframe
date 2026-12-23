@@ -41,7 +41,7 @@ async function runHooks(stage, initialPayload, context = {}) {
   let current = initialPayload;
   for (const fn of registeredHooks[stage]) {
     const next = await fn(current, context);
-    if (next !== undefined) current = next;
+    if (next !== undefined && next !== null) current = next;
   }
   return current;
 }

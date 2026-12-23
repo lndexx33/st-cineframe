@@ -2,8 +2,9 @@
  * 绘幕 (CineFrame) v2.0 总控页签 (tabs/tab-director.js)
  * 四步流水线态势 + 快捷开拍 + 核心画风画幅检视 + 引擎高阶参数 + 导演调度 + 试拍沙盒
  */
-import { svgIcon } from '../icons.js?v=2.1.4';
+import { svgIcon } from '../icons.js?v=2.1.6';
 import {
+  CHARACTER_SCOPE_OPTIONS,
   COMFY_SAMPLERS,
   COMFY_SCHEDULERS,
   NAI_MODELS,
@@ -13,14 +14,12 @@ import {
   NAI_UC_PRESETS,
   SHOT_PRESETS,
   escapeHtml,
-} from '../shared.js?v=2.1.4';
-
-const CHARACTER_SCOPE_OPTIONS = [
-  { value: 'all', label: '不限（人物与空境皆可）' },
-  { value: 'characters_only', label: '仅有人物登场时' },
-  { value: 'female_only', label: '仅含女性角色登场时' },
-  { value: 'male_only', label: '仅含男性角色登场时' },
-];
+  isWbCharacterScope,
+  normalizeCharacterScope,
+  normalizeGeneralCharacterScope,
+  normalizeMaxFrames,
+  normalizeWbCharacterScope,
+} from '../shared.js?v=2.1.6';
 
 const PAUSE_MODE_OPTIONS = [
   { value: 'none', label: '一气呵成' },
@@ -213,10 +212,10 @@ export function createDirectorTab(uiCtx) {
     if (curJob.jobId !== reviewDraftJobId) {
       reviewDraftJobId = curJob.jobId;
       reviewStoryboardDraft = curJob.status === 'paused_step2'
-        ? normalizeStoryboardForEditor(curJob.storyboard)
+        ? (curJob._draftStoryboard ? cloneJsonSafe(curJob._draftStoryboard) : normalizeStoryboardForEditor(curJob.storyboard))
         : null;
       reviewExpandedDraft = curJob.status === 'paused_step3'
-        ? normalizeExpandedForEditor(curJob.expandedFrames, curJob.storyboard)
+        ? (curJob._draftExpandedFrames ? cloneJsonSafe(curJob._draftExpandedFrames) : normalizeExpandedForEditor(curJob.expandedFrames, curJob.storyboard))
         : null;
     }
   }
@@ -311,6 +310,10 @@ export function createDirectorTab(uiCtx) {
               </div>
             `;
           }).join('<div class="cf-divider"></div>')}
+          <div class="cf-field">
+            <label class="cf-label" for="cf-rev2-demand">附加画面需求 (可选)</label>
+            <input id="cf-rev2-demand" class="cf-input" type="text" data-cf-rev-demand="${escapeHtml(curJob.jobId)}" value="${escapeHtml(curJob.userDemand || '')}" placeholder="例如：雨夜打伞、特写眼神、暖色调光影..." />
+          </div>
           <div class="cf-cluster">
             <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-dir-act="confirm-step2" data-job-id="${escapeHtml(curJob.jobId)}">
               ${svgIcon('play', { size: 12 })}<span>确认并继续扩词出图</span>
@@ -356,6 +359,10 @@ export function createDirectorTab(uiCtx) {
               </div>
             </div>
           `).join('<div class="cf-divider"></div>')}
+          <div class="cf-field">
+            <label class="cf-label" for="cf-rev3-demand">附加画面需求 (可选)</label>
+            <input id="cf-rev3-demand" class="cf-input" type="text" data-cf-rev-demand="${escapeHtml(curJob.jobId)}" value="${escapeHtml(curJob.userDemand || '')}" placeholder="继续或退回重扩词时保留的画面要求..." />
+          </div>
           <div class="cf-cluster">
             <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-dir-act="confirm-step3" data-job-id="${escapeHtml(curJob.jobId)}">
               ${svgIcon('play', { size: 12 })}<span>确认并开始出图</span>
@@ -426,16 +433,19 @@ export function createDirectorTab(uiCtx) {
     const comfyReady = Boolean(savedComfy.baseUrl);
     const engineReady = engine === 'comfyui' ? comfyReady : naiReady;
 
-    const activeWb = st.activeWorldbook;
+    const activeWb = (st.wbDirty && st.editingWorldbook?.id && st.activeWorldbook?.id === st.editingWorldbook.id)
+      ? st.editingWorldbook
+      : st.activeWorldbook;
     const wbEnabledCount = activeWb
       ? (Array.isArray(activeWb.entries)
         ? activeWb.entries.filter((e) => e && e.enabled !== false).length
         : (activeWb.enabledEntryCount ?? 0))
       : 0;
     const hasWb = Boolean(activeWb && activeWb.id);
+    const wbDirtySuffix = st.wbDirty ? ' · 草稿未保存' : '';
     const step1Sub = hasWb
-      ? `${activeWb.name || '未命名'} (${wbEnabledCount}条)`
-      : '原卡直出';
+      ? `${activeWb.name || '未命名'} (${wbEnabledCount}条)${wbDirtySuffix}`
+      : `原卡直出${wbDirtySuffix}`;
 
     const step2Sub = `${uiCtx.resolveSlotLabel('step2')}${prefs.pauseMode === 'after_step2' ? ' · 暂停' : ''}`;
     const step3Sub = `${uiCtx.resolveSlotLabel('step3')}${prefs.pauseMode === 'after_step3' ? ' · 暂停' : ''}`;
@@ -466,7 +476,7 @@ export function createDirectorTab(uiCtx) {
     const sizeMode = prefs.sizeMode || prefs.resolutionMode || 'auto';
     const enrichmentLevel = prefs.enrichmentLevel || srv.enrichmentLevel || 'cinematic';
     const promptFormat = prefs.promptFormat || srv.promptFormat || 'mixed';
-    const maxFrames = Number(prefs.maxFrames) === 2 ? 2 : 1;
+    const maxFrames = normalizeMaxFrames(prefs.maxFrames, 1);
     const contextFloors = Number.isFinite(Number(prefs.contextFloors)) ? Number(prefs.contextFloors) : 4;
     const naiModelId = String(nai.model || 'nai-diffusion-5-full');
     const isNaiV3 = naiModelId === 'nai-diffusion-3';
@@ -813,7 +823,7 @@ export function createDirectorTab(uiCtx) {
               <label class="cf-row-label" for="cf-dir-scope">出图角色范围</label>
               <div class="cf-row-ctrl">
                 <select id="cf-dir-scope" class="cf-select" data-cf-dir-pref="characterScope">
-                  ${CHARACTER_SCOPE_OPTIONS.map((o) => `<option value="${escapeHtml(o.value)}" ${(prefs.characterScope || 'all') === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
+                  ${CHARACTER_SCOPE_OPTIONS.map((o) => `<option value="${escapeHtml(o.value)}" ${normalizeCharacterScope(prefs.characterScope, 'all') === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
                 </select>
               </div>
             </div>
@@ -858,8 +868,7 @@ export function createDirectorTab(uiCtx) {
               <span class="cf-row-label" id="cf-dir-frames-lbl">单楼上限张数</span>
               <div class="cf-row-ctrl">
                 <div class="cf-seg" role="group" aria-labelledby="cf-dir-frames-lbl">
-                  <button type="button" class="cf-seg-btn cf-num" data-cf-dir-seg="maxFrames" data-val="1" aria-pressed="${maxFrames === 1}">1 张</button>
-                  <button type="button" class="cf-seg-btn cf-num" data-cf-dir-seg="maxFrames" data-val="2" aria-pressed="${maxFrames === 2}">2 张</button>
+                  ${[1, 2, 3, 4].map((n) => `<button type="button" class="cf-seg-btn cf-num" data-cf-dir-seg="maxFrames" data-val="${n}" aria-pressed="${maxFrames === n}">${n} 张</button>`).join('')}
                 </div>
               </div>
             </div>
@@ -991,6 +1000,33 @@ export function createDirectorTab(uiCtx) {
       }, opts);
     });
 
+    const touchCurrentPausedJob = (jobId = reviewDraftJobId) => {
+      if (!jobId) return;
+      const curJob = uiCtx.getState()?.activeJobs?.get?.(jobId);
+      if (curJob && curJob.status?.startsWith?.('paused')) {
+        curJob.pausedAt = Date.now();
+        if (curJob.status === 'paused_step2' && reviewStoryboardDraft) {
+          curJob._draftStoryboard = reviewStoryboardDraft;
+        } else if (curJob.status === 'paused_step3' && reviewExpandedDraft) {
+          curJob._draftExpandedFrames = reviewExpandedDraft;
+        }
+      }
+      uiCtx.deps?.touchPausedJob?.(jobId);
+    };
+
+    rootEl.querySelectorAll('[data-cf-rev-demand]').forEach((el) => {
+      const syncDemand = () => {
+        const jid = el.dataset.cfRevDemand || reviewDraftJobId;
+        const curJob = uiCtx.getState()?.activeJobs?.get?.(jid);
+        if (curJob) {
+          curJob.userDemand = el.value;
+          touchCurrentPausedJob(jid);
+        }
+      };
+      el.addEventListener('input', syncDemand, opts);
+      el.addEventListener('change', syncDemand, opts);
+    });
+
     rootEl.querySelectorAll('[data-cf-rev2-frame]').forEach((el) => {
       const syncField = () => {
         if (!reviewStoryboardDraft?.frames) return;
@@ -1010,6 +1046,7 @@ export function createDirectorTab(uiCtx) {
         } else {
           frame[field] = el.value;
         }
+        touchCurrentPausedJob(reviewDraftJobId);
       };
       el.addEventListener('input', syncField, opts);
       el.addEventListener('change', syncField, opts);
@@ -1036,6 +1073,7 @@ export function createDirectorTab(uiCtx) {
           sub.expression_and_gaze = val;
           sub.expression = val;
         }
+        touchCurrentPausedJob(reviewDraftJobId);
       };
       el.addEventListener('input', syncSub, opts);
       el.addEventListener('change', syncSub, opts);
@@ -1044,13 +1082,22 @@ export function createDirectorTab(uiCtx) {
     rootEl.querySelector('[data-cf-dir-act="confirm-step2"]')?.addEventListener('click', (e) => {
       const jid = e.currentTarget.dataset.jobId;
       const job = uiCtx.getState()?.activeJobs?.get?.(jid);
-      if (!job) return;
-      const editedSb = reviewStoryboardDraft || normalizeStoryboardForEditor(job.storyboard);
+      if (!job) {
+        uiCtx.showToast?.('该审片任务已超时或已结束，请重新发起配图', 'warn');
+        requestRender();
+        return;
+      }
+      touchCurrentPausedJob(jid);
+      const demandEl = rootEl.querySelector(`[data-cf-rev-demand="${jid}"]`);
+      const nextDemand = demandEl ? demandEl.value : (job.userDemand || '');
+      const editedSb = reviewStoryboardDraft || job._draftStoryboard || normalizeStoryboardForEditor(job.storyboard);
       uiCtx.deps.onContinueFromStep2?.({
         jobId: jid,
         mesId: job.mesId,
         swipeId: job.swipeId,
         slotGroupId: job.slotGroupId,
+        userDemand: nextDemand,
+        seed: job.seed ?? '',
         storyboard: cloneJsonSafe(editedSb),
       });
     }, opts);
@@ -1058,13 +1105,23 @@ export function createDirectorTab(uiCtx) {
     rootEl.querySelector('[data-cf-dir-act="rerun-step2"]')?.addEventListener('click', (e) => {
       const jid = e.currentTarget.dataset.jobId;
       const job = uiCtx.getState()?.activeJobs?.get?.(jid);
-      if (!job) return;
+      if (!job) {
+        uiCtx.showToast?.('该审片任务已超时或已结束，请重新发起配图', 'warn');
+        requestRender();
+        return;
+      }
+      touchCurrentPausedJob(jid);
+      const demandEl = rootEl.querySelector(`[data-cf-rev-demand="${jid}"]`);
+      const nextDemand = demandEl ? demandEl.value : (job.userDemand || '');
+      const editedSb = reviewStoryboardDraft || job._draftStoryboard || normalizeStoryboardForEditor(job.storyboard);
       uiCtx.deps.onRerunStep2?.({
         jobId: jid,
         mesId: job.mesId,
         swipeId: job.swipeId,
         slotGroupId: job.slotGroupId,
-        userDemand: job.userDemand || '',
+        userDemand: nextDemand,
+        seed: job.seed ?? '',
+        storyboard: cloneJsonSafe(editedSb),
       });
     }, opts);
 
@@ -1081,6 +1138,7 @@ export function createDirectorTab(uiCtx) {
         } else {
           frame[field] = el.value;
         }
+        touchCurrentPausedJob(reviewDraftJobId);
       }, opts);
     });
 
@@ -1098,19 +1156,29 @@ export function createDirectorTab(uiCtx) {
           frame.characters[Number(cIdxStr)].char_caption = el.value;
           frame.characters[Number(cIdxStr)].prompt = el.value;
         }
+        touchCurrentPausedJob(reviewDraftJobId);
       }, opts);
     });
 
     rootEl.querySelector('[data-cf-dir-act="confirm-step3"]')?.addEventListener('click', (e) => {
       const jid = e.currentTarget.dataset.jobId;
       const job = uiCtx.getState()?.activeJobs?.get?.(jid);
-      if (!job) return;
-      const editedFrames = reviewExpandedDraft || normalizeExpandedForEditor(job.expandedFrames, job.storyboard);
+      if (!job) {
+        uiCtx.showToast?.('该审片任务已超时或已结束，请重新发起配图', 'warn');
+        requestRender();
+        return;
+      }
+      touchCurrentPausedJob(jid);
+      const demandEl = rootEl.querySelector(`[data-cf-rev-demand="${jid}"]`);
+      const nextDemand = demandEl ? demandEl.value : (job.userDemand || '');
+      const editedFrames = reviewExpandedDraft || job._draftExpandedFrames || normalizeExpandedForEditor(job.expandedFrames, job.storyboard);
       uiCtx.deps.onContinueFromStep3?.({
         jobId: jid,
         mesId: job.mesId,
         swipeId: job.swipeId,
         slotGroupId: job.slotGroupId,
+        userDemand: nextDemand,
+        seed: job.seed ?? '',
         storyboard: job.storyboard,
         expandedFrames: cloneJsonSafe(editedFrames),
       });
@@ -1119,12 +1187,21 @@ export function createDirectorTab(uiCtx) {
     rootEl.querySelector('[data-cf-dir-act="rerun-step3"]')?.addEventListener('click', (e) => {
       const jid = e.currentTarget.dataset.jobId;
       const job = uiCtx.getState()?.activeJobs?.get?.(jid);
-      if (!job) return;
+      if (!job) {
+        uiCtx.showToast?.('该审片任务已超时或已结束，请重新发起配图', 'warn');
+        requestRender();
+        return;
+      }
+      touchCurrentPausedJob(jid);
+      const demandEl = rootEl.querySelector(`[data-cf-rev-demand="${jid}"]`);
+      const nextDemand = demandEl ? demandEl.value : (job.userDemand || '');
       uiCtx.deps.onRerunStep3?.({
         jobId: jid,
         mesId: job.mesId,
         swipeId: job.swipeId,
         slotGroupId: job.slotGroupId,
+        userDemand: nextDemand,
+        seed: job.seed ?? '',
         storyboard: job.storyboard,
       });
     }, opts);
@@ -1214,7 +1291,20 @@ export function createDirectorTab(uiCtx) {
           return;
         }
         const prevPrefVal = prefs[key];
-        prefs[key] = key === 'contextFloors' ? Number(raw) : raw;
+        if (key === 'characterScope') {
+          const nextScope = normalizeCharacterScope(raw, 'all');
+          if (!isWbCharacterScope(nextScope)) {
+            prefs.prevGeneralCharacterScope = normalizeGeneralCharacterScope(nextScope, 'all');
+          } else {
+            prefs.prevWbCharacterScope = normalizeWbCharacterScope(nextScope, 'wb_enabled_solo');
+          }
+          prefs.characterScope = nextScope;
+          uiCtx.savePrefs();
+          uiCtx.render();
+          return;
+        } else {
+          prefs[key] = key === 'contextFloors' ? Number(raw) : raw;
+        }
         uiCtx.savePrefs();
         if (key === 'chainOverride') {
           const prevChainId = srv.activeChainId;
@@ -1384,7 +1474,7 @@ export function createDirectorTab(uiCtx) {
       btn.addEventListener('click', async () => {
         const key = btn.dataset.cfDirSeg;
         const raw = btn.dataset.val;
-        const val = key === 'maxFrames' ? Number(raw) : raw;
+        const val = key === 'maxFrames' ? normalizeMaxFrames(raw, 1) : raw;
         if (prefs[key] === val) return;
         const prevPrefVal = prefs[key];
         prefs[key] = val;

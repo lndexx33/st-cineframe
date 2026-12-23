@@ -10,10 +10,11 @@ const {
   normalizeGender,
   dedupeTagsJoin,
   deepClone,
+  extractCharacterNameKeys,
 } = require('./schema-guard');
 const { expandChineseVisualSynonyms } = require('./vault-matcher');
 const { loadAvailablePacks } = require('./pack-registry');
-const { slugifyCardName } = require('./step1-card-recognizer');
+const { slugifyCardName, stripCardVersionSuffix } = require('./step1-card-recognizer');
 
 const MIGRATION_MARKER = '.migrated_v13';
 
@@ -35,6 +36,19 @@ const RX_SIGNAL_RE = /\b(?:nsfw|explicit|sensitive|lingerie|bikini|swimsuit|unde
 function cleanStr(val, fallback = '') {
   if (val == null) return fallback;
   return String(val).trim();
+}
+
+function normalizeExactNameKey(raw) {
+  return cleanStr(raw)
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/【/g, '[')
+    .replace(/】/g, ']')
+    .replace(/\u3000/g, ' ')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([()[\]])\s*/g, '$1')
+    .trim();
 }
 
 function clamp(n, min, max) {
@@ -254,6 +268,18 @@ function normalizeWorldbookEntry(raw, idx = 0, existing = null) {
   return loreOut;
 }
 
+function hasMeaningfulPlayerEntry(pe) {
+  if (!pe || typeof pe !== 'object') return false;
+  const hasOutfits = (Array.isArray(pe.baseOutfits) && pe.baseOutfits.some((o) => cleanStr(o?.label || o?.name || o?.tagsEn || o?.tags)))
+    || (Array.isArray(pe.outfits) && pe.outfits.some((o) => cleanStr(o?.label || o?.name || o?.tagsEn || o?.tags)));
+  return Boolean(
+    cleanStr(pe.name)
+    || cleanStr(pe.dnaTags || pe.dna || pe.appearance)
+    || cleanStr(pe.appearanceCn || pe.appearance_cn)
+    || hasOutfits,
+  );
+}
+
 function normalizePlayerEntry(rawPlayer, existingPlayer = null) {
   const src = rawPlayer && typeof rawPlayer === 'object' ? rawPlayer : {};
   const ex = existingPlayer && typeof existingPlayer === 'object' ? existingPlayer : {};
@@ -278,6 +304,10 @@ function normalizePlayerEntry(rawPlayer, existingPlayer = null) {
   const locked = src.locked !== undefined
     ? Boolean(src.locked)
     : Boolean(ex.locked);
+  const rawPlayerOutfits = src.baseOutfits !== undefined
+    ? src.baseOutfits
+    : (src.outfits !== undefined ? src.outfits : ex.baseOutfits);
+  const playerBaseOutfits = normalizeBaseOutfits(rawPlayerOutfits);
 
   return {
     enabled,
@@ -287,6 +317,7 @@ function normalizePlayerEntry(rawPlayer, existingPlayer = null) {
     framePreference,
     appearanceCn,
     dnaTags,
+    ...(playerBaseOutfits.length > 0 ? { baseOutfits: playerBaseOutfits } : {}),
   };
 }
 
@@ -970,10 +1001,31 @@ function resolveWorldbooksForCard({ cardSlug = '', cardName = '', cfg = {}, user
   const cleanName = cleanStr(cardName);
   const map = (cfg && cfg.cardWorldbookMap && typeof cfg.cardWorldbookMap === 'object') ? cfg.cardWorldbookMap : {};
 
+  const baseName = cleanName ? stripCardVersionSuffix(cleanName) : '';
+  const baseSlugFromSlug = cleanSlug ? stripCardVersionSuffix(cleanSlug) : '';
+  const baseNormSlug = baseSlugFromSlug ? slugifyCardName(baseSlugFromSlug) : '';
+  const baseSlugFromName = baseName ? slugifyCardName(baseName) : '';
+  const baseSlugSet = new Set(
+    [baseSlugFromSlug, baseNormSlug, baseSlugFromName].map((s) => cleanStr(s)).filter(Boolean),
+  );
+  const baseSlugLowSet = new Set(Array.from(baseSlugSet).map((s) => s.toLowerCase()));
+
   let primaryBook = null;
   let matchReason = 'none';
 
-  const mappedId = cleanStr(map[cleanSlug] || (normSlug ? map[normSlug] : ''));
+  // 1. cardWorldbookMap 显式映射（精确键第一优先级 -> 大小写不敏感精确匹配 -> 剥离版本后缀二次比对）
+  const slugLow = cleanSlug.toLowerCase();
+  const normSlugLow = normSlug.toLowerCase();
+  let mappedId = cleanStr(map[cleanSlug] || (normSlug ? map[normSlug] : ''));
+  if (!mappedId && (slugLow || normSlugLow)) {
+    for (const [k, v] of Object.entries(map)) {
+      const kl = cleanStr(k).toLowerCase();
+      if (kl === slugLow || (normSlugLow && slugifyCardName(cleanStr(k)).toLowerCase() === normSlugLow)) {
+        mappedId = cleanStr(v);
+        break;
+      }
+    }
+  }
   if (mappedId === '__none__') {
     primaryBook = null;
     matchReason = 'unbound_explicit';
@@ -985,8 +1037,53 @@ function resolveWorldbooksForCard({ cardSlug = '', cardName = '', cfg = {}, user
     }
   }
 
+  if (!primaryBook && matchReason !== 'unbound_explicit' && baseSlugSet.size > 0) {
+    let baseMappedId = '';
+    let matchedBaseNone = false;
+    let matchedBaseBind = '';
+    for (const bs of baseSlugSet) {
+      const val = cleanStr(map[bs]);
+      if (val === '__none__') {
+        matchedBaseNone = true;
+      } else if (val && !matchedBaseBind) {
+        matchedBaseBind = val;
+      }
+    }
+    if (!matchedBaseNone) {
+      for (const [k, v] of Object.entries(map)) {
+        const kBase = stripCardVersionSuffix(k);
+        const kBaseSlug = kBase ? slugifyCardName(kBase) : '';
+        if (
+          (kBase && (baseSlugSet.has(kBase) || baseSlugLowSet.has(kBase.toLowerCase())))
+          || (kBaseSlug && (baseSlugSet.has(kBaseSlug) || baseSlugLowSet.has(kBaseSlug.toLowerCase())))
+        ) {
+          const val = cleanStr(v);
+          if (val === '__none__') {
+            matchedBaseNone = true;
+            break;
+          }
+          if (val && !matchedBaseBind) {
+            matchedBaseBind = val;
+          }
+        }
+      }
+    }
+    baseMappedId = matchedBaseNone ? '__none__' : matchedBaseBind;
+    if (baseMappedId === '__none__') {
+      primaryBook = null;
+      matchReason = 'unbound_explicit';
+    } else if (baseMappedId) {
+      const found = getWorldbook(userDirs, baseMappedId);
+      if (found) {
+        primaryBook = found;
+        matchReason = 'explicit_bind';
+      }
+    }
+  }
+
   const allBooks = readAllWorldbooksSync(userDirs);
 
+  // 2. boundCards 绑卡字段（精确匹配第一优先级 -> 大小写不敏感精确匹配 -> 剥离版本后缀二次比对）
   if (!primaryBook && matchReason !== 'unbound_explicit') {
     if (cleanSlug || normSlug) {
       const boundMatch = allBooks.find((b) => {
@@ -995,6 +1092,13 @@ function resolveWorldbooksForCard({ cardSlug = '', cardName = '', cfg = {}, user
           const cs = cleanStr(c);
           return cs === cleanSlug || (normSlug && slugifyCardName(cs) === normSlug);
         });
+      }) || allBooks.find((b) => {
+        const list = Array.isArray(b.boundCards) ? b.boundCards : [];
+        return list.some((c) => {
+          const cs = cleanStr(c);
+          const csLow = cs.toLowerCase();
+          return csLow === slugLow || (normSlugLow && slugifyCardName(cs).toLowerCase() === normSlugLow);
+        });
       });
       if (boundMatch) {
         primaryBook = boundMatch;
@@ -1002,6 +1106,32 @@ function resolveWorldbooksForCard({ cardSlug = '', cardName = '', cfg = {}, user
       }
     }
 
+    if (!primaryBook && baseSlugSet.size > 0) {
+      const boundBaseMatch = allBooks.find((b) => {
+        const list = Array.isArray(b.boundCards) ? b.boundCards : [];
+        return list.some((c) => {
+          const cs = cleanStr(c);
+          if (!cs) return false;
+          const csSlug = slugifyCardName(cs);
+          const csBase = stripCardVersionSuffix(cs);
+          const csBaseSlug = csBase ? slugifyCardName(csBase) : '';
+          return (
+            baseSlugSet.has(cs)
+            || baseSlugLowSet.has(cs.toLowerCase())
+            || baseSlugSet.has(csSlug)
+            || baseSlugLowSet.has(csSlug.toLowerCase())
+            || (csBase && (baseSlugSet.has(csBase) || baseSlugLowSet.has(csBase.toLowerCase())))
+            || (csBaseSlug && (baseSlugSet.has(csBaseSlug) || baseSlugLowSet.has(csBaseSlug.toLowerCase())))
+          );
+        });
+      });
+      if (boundBaseMatch) {
+        primaryBook = boundBaseMatch;
+        matchReason = 'bound_card';
+      }
+    }
+
+    // 3. cardAliases / b.name 别名匹配（精确匹配第一优先级 -> 剥离版本后缀二次比对）
     if (!primaryBook && (cleanName || cleanSlug)) {
       const probes = [cleanName, cleanSlug, normSlug].map((s) => s.toLowerCase()).filter(Boolean);
       const aliasMatch = allBooks.find((b) => {
@@ -1015,6 +1145,35 @@ function resolveWorldbooksForCard({ cardSlug = '', cardName = '', cfg = {}, user
       });
       if (aliasMatch) {
         primaryBook = aliasMatch;
+        matchReason = 'alias_match';
+      }
+    }
+
+    if (!primaryBook && (baseName || baseSlugLowSet.size > 0)) {
+      const baseProbes = Array.from(new Set([
+        baseName.toLowerCase(),
+        ...baseSlugLowSet,
+      ].filter(Boolean)));
+      const aliasBaseMatch = allBooks.find((b) => {
+        const bookNameRaw = cleanStr(b.name);
+        const bookNameLow = bookNameRaw.toLowerCase();
+        const bookBaseLow = stripCardVersionSuffix(bookNameRaw.replace(/\s*·\s*绘图世界书$/i, '')).toLowerCase();
+        const aliases = (b.cardAliases || []).map((a) => cleanStr(a)).filter(Boolean);
+        const aliasLows = new Set();
+        for (const a of aliases) {
+          aliasLows.add(a.toLowerCase());
+          const aBase = stripCardVersionSuffix(a).toLowerCase();
+          if (aBase) aliasLows.add(aBase);
+        }
+        return baseProbes.some((p) => (
+          aliasLows.has(p)
+          || bookNameLow === p
+          || bookNameLow === `${p} · 绘图世界书`
+          || bookBaseLow === p
+        ));
+      });
+      if (aliasBaseMatch) {
+        primaryBook = aliasBaseMatch;
         matchReason = 'alias_match';
       }
     }
@@ -1068,7 +1227,7 @@ function isPureAsciiKeyword(k) {
 
 function matchAsciiBounded(key, text) {
   const pattern = escapeRegExp(key).replace(/\s+/g, '\\s+');
-  const re = new RegExp(`(?<![a-z0-9_])${pattern}(?![a-z0-9_])`, 'i');
+  const re = new RegExp(`(?<![a-z0-9_-])${pattern}(?![a-z0-9_-])`, 'i');
   return re.test(text);
 }
 
@@ -1104,6 +1263,10 @@ function matchCharNameInText(name, rawText) {
       `(?:^|[\\s\\p{P}小阿老])${esc}(?:$|[\\s\\p{P}的说问道笑叹看望走站坐抬低轻微啊呀呢吧吗姐哥弟妹君酱桑氏])`,
       'u',
     );
+    return re.test(rawText);
+  }
+  if (/^[a-z]$/i.test(k)) {
+    const re = new RegExp(`(?<![a-z0-9_-])${escapeRegExp(k)}(?![a-z0-9_-])`, 'i');
     return re.test(rawText);
   }
   return matchKeyInText(k, rawText, '');
@@ -1174,31 +1337,56 @@ function mapCharacterEntryToArchive(entry) {
   };
 }
 
+function resolvePlayerDisplayName(rawName, fallbackPersonaName = '') {
+  const s = cleanStr(rawName);
+  if (!s || /^\{\{\s*user\s*\}\}$/i.test(s)) {
+    const fb = cleanStr(fallbackPersonaName);
+    if (fb && !/^\{\{\s*user\s*\}\}$/i.test(fb)) return fb;
+    return 'User';
+  }
+  return s;
+}
+
 function convertWorldbookToCardArchive(book, { cardSlug = '', cardName = '' } = {}) {
   if (!book || typeof book !== 'object') return null;
   const entries = Array.isArray(book.entries) ? book.entries : [];
   const characters = entries
-    .filter((e) => e && e.kind === 'character' && e.enabled !== false)
+    .filter((e) => e && e.kind === 'character' && e.enabled !== false && cleanStr(e.name))
     .map(mapCharacterEntryToArchive);
 
   const worldLore = entries.find((e) => e && e.kind === 'lore' && e.enabled !== false && e.category === 'world' && cleanStr(e.contentStep2));
   const worldTone = worldLore ? cleanStr(worldLore.contentStep2) : '';
 
-  const pe = book.playerEntry && book.playerEntry.enabled !== false && (book.playerEntry.name || book.playerEntry.dnaTags)
-    ? book.playerEntry
+  const rawPe = book.playerEntry && typeof book.playerEntry === 'object' ? book.playerEntry : null;
+  const rawPePref = rawPe ? normalizeFramePreference(rawPe.framePreference, 'auto') : 'auto';
+  const peHasContent = hasMeaningfulPlayerEntry(rawPe);
+  const isRawPeHidden = Boolean(
+    rawPe && (rawPePref === 'hidden' || (peHasContent && rawPe.enabled === false)),
+  );
+  const pe = (!isRawPeHidden && rawPe && peHasContent)
+    ? rawPe
     : null;
-  const prefNorm = pe ? normalizeFramePreference(pe.framePreference, 'auto') : 'auto';
+  const prefNorm = isRawPeHidden
+    ? 'hidden'
+    : (pe ? rawPePref : (rawPe && rawPe.enabled !== false ? rawPePref : 'auto'));
   const isPlayerHidden = prefNorm === 'hidden';
+  const resolvedName = resolvePlayerDisplayName(pe ? pe.name : (isRawPeHidden ? rawPe?.name : ''), '');
 
   const userPersona = pe ? {
-    name: pe.name || 'User',
+    name: resolvedName,
     gender: pe.gender || 'other',
     dna: isPlayerHidden ? '' : (pe.dnaTags || ''),
     default_mode: mapPrefToLegacyMode(prefNorm),
     appearanceCn: isPlayerHidden ? '' : (pe.appearanceCn || ''),
-  } : { name: 'User', gender: 'other', dna: '', default_mode: 'auto' };
+  } : {
+    name: resolvedName,
+    gender: (isRawPeHidden ? rawPe?.gender : '') || 'other',
+    dna: '',
+    default_mode: isPlayerHidden ? 'hidden' : 'auto',
+  };
 
   const player = {
+    enabled: !isRawPeHidden,
     name: userPersona.name,
     gender: userPersona.gender,
     appearance: userPersona.dna,
@@ -1241,14 +1429,15 @@ function resolveLoreTargetCharacters(lore, charPool) {
     const charNames = [entry.name, ...(Array.isArray(entry.aliases) ? entry.aliases : [])]
       .map((n) => cleanStr(n))
       .filter(Boolean);
+    const charKeyList = Array.from(new Set(charNames.flatMap((n) => extractCharacterNameKeys(n))));
     if (explicitTargets.length > 0) {
-      const charLowSet = new Set(charNames.map((n) => n.toLowerCase()));
-      if (explicitTargets.some((t) => charLowSet.has(cleanStr(t).toLowerCase()))) {
+      const charKeySet = new Set(charKeyList);
+      if (explicitTargets.some((t) => extractCharacterNameKeys(t).some((k) => charKeySet.has(k)))) {
         matchedNames.add(entry.name);
         continue;
       }
     }
-    if (combinedHeader && charNames.some((n) => matchCharNameInText(n, combinedHeader))) {
+    if (combinedHeader && charKeyList.some((n) => matchCharNameInText(n, combinedHeader))) {
       matchedNames.add(entry.name);
     }
   }
@@ -1298,21 +1487,117 @@ function activateWorldbookContext({
     ? expandChineseVisualSynonyms(targetText)
     : targetText;
 
-  // 合并词条池：主书优先，随后全局书
+  // 合并词条池：主书优先，随后全局书（同时采集 enabledRoster 与 disabledRoster）
   const charPool = [];
   const lorePool = [];
   const seenCharNames = new Set();
+  const enabledRoster = [];
+  const enabledRosterByKey = new Map();
+  const rawDisabledChars = [];
+  const primaryEnabledExactNames = new Set();
+  const primaryDisabledExactNames = new Set();
+
+  const mergeOutfitsByLabel = (baseList = [], extraList = []) => {
+    const out = Array.isArray(baseList) ? baseList.map((o) => ({ ...o })) : [];
+    const seenLabels = new Map();
+    out.forEach((o, idx) => {
+      const lbl = cleanStr(o?.label || o?.name).toLowerCase();
+      if (lbl && !seenLabels.has(lbl)) seenLabels.set(lbl, idx);
+    });
+    for (const o of (Array.isArray(extraList) ? extraList : [])) {
+      const lbl = cleanStr(o?.label || o?.name).toLowerCase();
+      if (!lbl || !seenLabels.has(lbl)) {
+        if (lbl) seenLabels.set(lbl, out.length);
+        out.push(o);
+      } else {
+        const idx = seenLabels.get(lbl);
+        const exO = out[idx];
+        const exTags = cleanStr(exO?.tagsEn);
+        const newTags = cleanStr(o?.tagsEn);
+        if (newTags && (!exTags || newTags.length > exTags.length)) {
+          out[idx] = {
+            ...exO,
+            tagsEn: newTags,
+            sceneHint: cleanStr(exO?.sceneHint) || cleanStr(o?.sceneHint),
+          };
+        } else if (!cleanStr(exO?.sceneHint) && cleanStr(o?.sceneHint)) {
+          out[idx] = { ...exO, sceneHint: cleanStr(o.sceneHint) };
+        }
+      }
+    }
+    return out;
+  };
 
   const collectFromBook = (book, isPrimary) => {
     if (!book || !Array.isArray(book.entries)) return;
     for (let i = 0; i < book.entries.length; i += 1) {
       const ent = book.entries[i];
-      if (!ent || ent.enabled === false) continue;
+      if (!ent) continue;
+      if (ent.enabled === false) {
+        if (ent.kind === 'character') {
+          const disClean = cleanStr(ent.name);
+          const disKey = normalizeExactNameKey(disClean);
+          if (isPrimary && disKey) {
+            primaryDisabledExactNames.add(disKey);
+          }
+          rawDisabledChars.push(ent);
+        }
+        continue;
+      }
       if (ent.kind === 'character') {
-        const keyName = cleanStr(ent.name).toLowerCase();
-        if (keyName && seenCharNames.has(keyName)) continue;
-        if (keyName) seenCharNames.add(keyName);
-        charPool.push({ entry: ent, isPrimary, idx: i });
+        const cleanName = cleanStr(ent.name);
+        if (!cleanName) continue;
+        const keyName = normalizeExactNameKey(cleanName);
+        if (isPrimary) {
+          primaryEnabledExactNames.add(keyName);
+        } else if (primaryDisabledExactNames.has(keyName) && !primaryEnabledExactNames.has(keyName)) {
+          // 主书明确禁用的同名角色不得被全局附加书反向复活
+          continue;
+        }
+        const entAliases = normalizeStringArray(ent.aliases || []).filter((a) => {
+          const aKey = normalizeExactNameKey(a);
+          if (!aKey || aKey === keyName) return false;
+          if (!isPrimary && primaryDisabledExactNames.has(aKey) && !primaryEnabledExactNames.has(aKey)) return false;
+          return true;
+        });
+        if (seenCharNames.has(keyName)) {
+          const existingRoster = enabledRosterByKey.get(keyName);
+          if (existingRoster) {
+            const aliasSet = new Set(existingRoster.aliases.map((a) => normalizeExactNameKey(a)));
+            for (const a of entAliases) {
+              const al = normalizeExactNameKey(a);
+              if (al && al !== keyName && !aliasSet.has(al)) {
+                aliasSet.add(al);
+                existingRoster.aliases.push(a);
+              }
+            }
+            if (!existingRoster.gender && ent.gender) existingRoster.gender = ent.gender;
+            const poolItem = charPool.find((cp) => normalizeExactNameKey(cp.entry?.name) === keyName);
+            if (poolItem) {
+              poolItem.entry = {
+                ...poolItem.entry,
+                aliases: [...existingRoster.aliases],
+                gender: poolItem.entry.gender || ent.gender || '',
+                dnaTags: poolItem.entry.dnaTags || ent.dnaTags || '',
+                appearanceCn: poolItem.entry.appearanceCn || ent.appearanceCn || '',
+                defaultUc: poolItem.entry.defaultUc || ent.defaultUc || '',
+                baseOutfits: mergeOutfitsByLabel(poolItem.entry.baseOutfits, ent.baseOutfits),
+              };
+            }
+          }
+          continue;
+        }
+        seenCharNames.add(keyName);
+        charPool.push({ entry: { ...ent, aliases: [...entAliases] }, isPrimary, idx: i });
+        const rosterItem = {
+          id: cleanStr(ent.id),
+          name: cleanName,
+          aliases: entAliases,
+          gender: ent.gender || '',
+          isPrimary: Boolean(isPrimary),
+        };
+        enabledRoster.push(rosterItem);
+        enabledRosterByKey.set(keyName, rosterItem);
       } else {
         lorePool.push({ entry: ent, isPrimary, idx: i });
       }
@@ -1324,12 +1609,109 @@ function activateWorldbookContext({
     collectFromBook(gb, false);
   }
 
-  // 1. 激活角色条目（仅在未命中任何已知角色且总角色池 <= 3 时启用候选兜底，避免独处场景误拉未出场角色）
+  // 跨书/同书同名保护：enabledExactKeySet 仅收录启用角色的规范主名（绝不混入别名），避免全局别名反吞主书禁用角色；enabledAliasExactSet 用于剥离禁用角色上的撞名别名
+  const enabledExactKeySet = new Set();
+  const enabledAliasExactSet = new Set();
+  for (const r of enabledRoster) {
+    const exactLow = normalizeExactNameKey(r.name);
+    if (exactLow) {
+      enabledExactKeySet.add(exactLow);
+      enabledAliasExactSet.add(exactLow);
+    }
+    for (const al of (r.aliases || [])) {
+      const alLow = normalizeExactNameKey(al);
+      if (alLow && !primaryDisabledExactNames.has(alLow)) {
+        enabledAliasExactSet.add(alLow);
+      }
+    }
+  }
+
+  const disabledRoster = [];
+  const disabledRosterByKey = new Map();
+  for (const ent of rawDisabledChars) {
+    const cleanName = cleanStr(ent.name);
+    if (!cleanName) continue;
+    const exactLow = normalizeExactNameKey(cleanName);
+    if (enabledExactKeySet.has(exactLow)) continue;
+
+    const safeAliases = normalizeStringArray(ent.aliases || []).filter((alias) => {
+      const alLow = normalizeExactNameKey(alias);
+      if (!alLow || alLow === exactLow) return false;
+      return !enabledAliasExactSet.has(alLow);
+    });
+
+    const keyName = exactLow;
+    const existingDisabled = disabledRosterByKey.get(keyName);
+    if (existingDisabled) {
+      const aliasSet = new Set(existingDisabled.aliases.map((a) => normalizeExactNameKey(a)));
+      for (const a of safeAliases) {
+        const al = normalizeExactNameKey(a);
+        if (al && al !== keyName && !aliasSet.has(al)) {
+          aliasSet.add(al);
+          existingDisabled.aliases.push(a);
+        }
+      }
+      continue;
+    }
+
+    const disabledItem = {
+      id: cleanStr(ent.id),
+      name: cleanName,
+      aliases: safeAliases,
+      gender: ent.gender || '',
+    };
+    disabledRoster.push(disabledItem);
+    disabledRosterByKey.set(keyName, disabledItem);
+  }
+
+  const disabledExactKeySet = new Set();
+  const disabledAllKeySet = new Set();
+  for (const d of disabledRoster) {
+    for (const n of [d.name, ...(d.aliases || [])]) {
+      const exactLow = normalizeExactNameKey(n);
+      if (exactLow) disabledExactKeySet.add(exactLow);
+      for (const k of extractCharacterNameKeys(n)) {
+        disabledAllKeySet.add(k);
+      }
+    }
+  }
+
+  // 从全局/在册启用角色的 aliases 中剥离撞车被主书禁用的名字，并建立 enabledKeySet
+  const enabledKeySet = new Set();
+  for (const r of enabledRoster) {
+    if (!r.isPrimary && Array.isArray(r.aliases) && r.aliases.length > 0) {
+      r.aliases = r.aliases.filter((a) => !disabledExactKeySet.has(normalizeExactNameKey(a)));
+      const poolItem = charPool.find((cp) => cp.entry?.id === r.id && cp.entry?.name === r.name);
+      if (poolItem) poolItem.entry.aliases = [...r.aliases];
+    }
+    for (const n of [r.name, ...(r.aliases || [])]) {
+      for (const k of extractCharacterNameKeys(n)) {
+        enabledKeySet.add(k);
+      }
+    }
+  }
+
+  // 1. 激活角色条目（支持带括号后缀条目通过裸名在正文中激活，同时避免与已禁用独立原名冲突）
   const directMatchedChars = [];
   const unmatchedPoolChars = [];
   for (const { entry } of charPool) {
-    const names = [entry.name, ...(Array.isArray(entry.aliases) ? entry.aliases : [])].filter(Boolean);
-    const hitInText = names.some((n) => matchCharNameInText(n, scanText));
+    const rawNames = [entry.name, ...(Array.isArray(entry.aliases) ? entry.aliases : [])].filter(Boolean);
+    const probeNames = [];
+    const probeSeen = new Set();
+    for (const rn of rawNames) {
+      const rnLow = cleanStr(rn).toLowerCase().replace(/\s+/g, ' ');
+      if (rnLow && !probeSeen.has(rnLow)) {
+        probeSeen.add(rnLow);
+        probeNames.push(rn);
+      }
+      for (const k of extractCharacterNameKeys(rn)) {
+        if (!probeSeen.has(k) && !disabledExactKeySet.has(k)) {
+          probeSeen.add(k);
+          probeNames.push(k);
+        }
+      }
+    }
+    const hitInText = probeNames.some((n) => matchCharNameInText(n, scanText));
     if (entry.triggerMode === 'constant' || hitInText) {
       directMatchedChars.push(entry);
     } else {
@@ -1345,13 +1727,22 @@ function activateWorldbookContext({
     ? []
     : (charPool.length <= 3 ? unmatchedPoolChars : []);
 
-  // 2. 激活 Lore 词条（常驻 + 绿灯关键词）
+  // 2. 激活 Lore 词条（常驻 + 绿灯关键词，并过滤全员已禁用的角色专属 Lore）
   const constantLore = [];
   const matchedKeywordCandidates = [];
 
   for (let i = 0; i < lorePool.length; i += 1) {
     const { entry, isPrimary } = lorePool[i];
     if (entry.ratingGate === 'rx_only' && !allowRx) continue;
+    const targetChars = Array.isArray(entry.targetCharacters) ? entry.targetCharacters.filter(Boolean) : [];
+    if (targetChars.length > 0) {
+      const anyEnabledTarget = targetChars.some((t) => {
+        const tKeys = extractCharacterNameKeys(t);
+        return tKeys.some((k) => enabledExactKeySet.has(k) || (enabledKeySet.has(k) && !disabledExactKeySet.has(k)));
+      });
+      const anyDisabledTarget = targetChars.some((t) => extractCharacterNameKeys(t).some((k) => disabledAllKeySet.has(k)));
+      if (!anyEnabledTarget && anyDisabledTarget) continue;
+    }
 
     if (entry.triggerMode === 'constant') {
       constantLore.push({ entry, isPrimary, order: Number(entry.order) || 0, seq: i });
@@ -1482,28 +1873,56 @@ function activateWorldbookContext({
   const step3LoreBlock = step3Lines.join('\n');
 
   // 4. 组装与下游兼容的 resolvedArchive
-  const activePlayerSource = (primaryBook?.playerEntry?.enabled && (primaryBook.playerEntry.name || primaryBook.playerEntry.dnaTags))
-    ? primaryBook.playerEntry
-    : (globalBooks || []).map((b) => b.playerEntry).find((pe) => pe?.enabled && (pe.name || pe.dnaTags)) || null;
-  const activePrefNorm = activePlayerSource ? normalizeFramePreference(activePlayerSource.framePreference, 'auto') : 'auto';
-  const isActivePlayerHidden = activePrefNorm === 'hidden';
+  const rawPrimaryPlayer = primaryBook?.playerEntry || null;
+  const primaryPlayerPref = rawPrimaryPlayer ? normalizeFramePreference(rawPrimaryPlayer.framePreference, 'auto') : 'auto';
+  const primaryPlayerHasContent = hasMeaningfulPlayerEntry(rawPrimaryPlayer);
+  const primaryPlayerLockedHidden = Boolean(
+    rawPrimaryPlayer && (
+      primaryPlayerPref === 'hidden'
+      || (primaryPlayerHasContent && rawPrimaryPlayer.enabled === false)
+    ),
+  );
+  const globalPlayerCandidates = (globalBooks || [])
+    .map((b) => b.playerEntry)
+    .filter((pe) => pe && hasMeaningfulPlayerEntry(pe));
+  const rawGlobalPlayer = globalPlayerCandidates
+    .find((pe) => pe.enabled !== false && normalizeFramePreference(pe.framePreference, 'auto') !== 'hidden') || null;
+  const globalPlayerLockedHidden = !rawGlobalPlayer && globalPlayerCandidates.some(
+    (pe) => pe.enabled === false || normalizeFramePreference(pe.framePreference, 'auto') === 'hidden',
+  );
+  const anyPlayerLockedHidden = primaryPlayerLockedHidden || (!primaryPlayerHasContent && globalPlayerLockedHidden);
+  const activePlayerSource = anyPlayerLockedHidden
+    ? null
+    : ((rawPrimaryPlayer && rawPrimaryPlayer.enabled !== false && primaryPlayerHasContent)
+      ? rawPrimaryPlayer
+      : rawGlobalPlayer);
+  const activePrefNorm = anyPlayerLockedHidden
+    ? 'hidden'
+    : (activePlayerSource
+      ? normalizeFramePreference(activePlayerSource.framePreference, 'auto')
+      : (rawPrimaryPlayer && rawPrimaryPlayer.enabled !== false ? primaryPlayerPref : 'auto'));
+  const isActivePlayerHidden = activePrefNorm === 'hidden' || anyPlayerLockedHidden;
 
+  const hiddenPlayerRef = primaryPlayerLockedHidden
+    ? rawPrimaryPlayer
+    : (globalPlayerLockedHidden ? globalPlayerCandidates[0] : null);
   const userPersona = activePlayerSource
     ? {
-      name: activePlayerSource.name || 'User',
+      name: resolvePlayerDisplayName(activePlayerSource.name, input?.userPersonaName),
       gender: activePlayerSource.gender || 'other',
       dna: isActivePlayerHidden ? '' : (activePlayerSource.dnaTags || ''),
       default_mode: mapPrefToLegacyMode(activePrefNorm),
       appearanceCn: isActivePlayerHidden ? '' : (activePlayerSource.appearanceCn || ''),
     }
     : {
-      name: cleanStr(input?.userPersonaName || 'User'),
-      gender: 'other',
+      name: resolvePlayerDisplayName(anyPlayerLockedHidden ? hiddenPlayerRef?.name : '', input?.userPersonaName),
+      gender: (anyPlayerLockedHidden ? hiddenPlayerRef?.gender : '') || 'other',
       dna: '',
-      default_mode: 'auto',
+      default_mode: anyPlayerLockedHidden ? 'hidden' : 'auto',
     };
 
   const player = {
+    enabled: !anyPlayerLockedHidden,
     name: userPersona.name,
     gender: userPersona.gender,
     appearance: userPersona.dna,
@@ -1544,6 +1963,9 @@ function activateWorldbookContext({
     stripUcTags: Array.from(globalLoreStripUcSet),
   };
 
+  const isSmallRosterFallback = Boolean(smallRosterCandidateMode);
+  const directMatchedCharacterNames = directMatchedChars.map((c) => c.name);
+
   const activeSummary = {
     fallbackMode,
     matchReason,
@@ -1551,6 +1973,10 @@ function activateWorldbookContext({
     primaryBookName: primaryBook?.name || '',
     globalBookIds: (globalBooks || []).map((b) => b.id),
     globalBookNames: (globalBooks || []).map((b) => b.name),
+    enabledRoster,
+    disabledRoster,
+    isSmallRosterFallback,
+    directMatchedCharacterNames,
     activatedCharacters: activatedCharacters.map((c) => ({
       id: c.id,
       name: c.name,
@@ -1580,6 +2006,10 @@ function activateWorldbookContext({
     stripUcTags,
     characterGuards,
     globalLoreGuards,
+    enabledRoster,
+    disabledRoster,
+    isSmallRosterFallback,
+    directMatchedCharacterNames,
     candidateCharacters: candidateCharacters.map(mapCharacterEntryToArchive),
     worldbookGuards: {
       extraProtectedTags,

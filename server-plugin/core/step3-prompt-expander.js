@@ -14,6 +14,11 @@ const {
   normalizeEnrichmentLevel,
   normalizePromptFormat,
   resolveEffectiveReasoningEffort,
+  extractCharacterNameKeys,
+  buildPlayerKeySet,
+  buildRosterKeySet,
+  buildTermRegex,
+  resolveEffectiveCharacterScope,
 } = require('./schema-guard');
 const vaultMatcher = require('./vault-matcher');
 const { polishExpandedPlan, extractExplicitLockEnglishTags } = require('./prompt-polisher');
@@ -35,15 +40,119 @@ function formatStateSummaryForStep3(mvuStateSummary, stateVars) {
   return '';
 }
 
-function pickBestOutfitForCharacter(safeOutfits = [], frames = [], charNames = []) {
+const EXTERNAL_OUTFIT_MARKER_RE = /\[外部专属换装\]|英文穿搭\s*[:：]/i;
+
+function matchOutfitNameKeysInText(textLow, keys = []) {
+  if (!textLow || !keys.length) return false;
+  return keys.some((k) => {
+    if (!k) return false;
+    if (/^[a-z0-9]$/i.test(k)) {
+      const esc = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?<![a-z0-9_-])${esc}(?![a-z0-9_-])`, 'i').test(textLow);
+    }
+    if (/^[a-z0-9][a-z0-9 _-]*$/i.test(k)) {
+      const esc = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?<![a-z0-9_-])${esc}(?![a-z0-9_-])`, 'i').test(textLow);
+    }
+    if (/^[\u4e00-\u9fff]$/.test(k)) {
+      return false;
+    }
+    const esc = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<![\\u4e00-\\u9fff])${esc}(?=$|[^\\u4e00-\\u9fff]|[的穿换戴着正已在与和跟同从将把被向对给是])`, 'i').test(textLow);
+  });
+}
+
+function resolveExternalOutfitSignals(charNames = [], otherCharNames = [], opts = {}) {
+  const stateSummary = String(opts?.stateSummary || '').trim();
+  const wbCtx = opts?.worldbookCtx || null;
+  const selfKeys = Array.from(new Set(charNames.flatMap((n) => extractCharacterNameKeys(n)))).filter(Boolean);
+  const selfKeySet = new Set(selfKeys);
+  const otherKeys = Array.from(new Set(otherCharNames.flatMap((n) => extractCharacterNameKeys(n))))
+    .filter((k) => k && !selfKeySet.has(k));
+
+  let explicitStateExternal = false;
+  if (stateSummary && EXTERNAL_OUTFIT_MARKER_RE.test(stateSummary)) {
+    const lines = stateSummary.split(/\r?\n/);
+    let currentOwner = '';
+    let matchedSelf = false;
+    let hasUnattributedMarker = false;
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || /^#{1,6}\s|^-{3,}|^={3,}|^【/.test(trimmed)) {
+        currentOwner = '';
+        continue;
+      }
+      const lineLow = rawLine.toLowerCase();
+      const hitsSelf = matchOutfitNameKeysInText(lineLow, selfKeys);
+      const hitsOtherKnown = matchOutfitNameKeysInText(lineLow, otherKeys);
+      const prefixOwnerMatch = /^\s*(?:[-*•]\s*)?([^:：\n]{1,24})\s*[:：]/.exec(rawLine);
+      const lineOwnerText = prefixOwnerMatch ? prefixOwnerMatch[1].trim().toLowerCase() : '';
+      const hasThirdPartyPrefix = Boolean(
+        lineOwnerText
+        && !EXTERNAL_OUTFIT_MARKER_RE.test(lineOwnerText)
+        && matchOutfitNameKeysInText(lineOwnerText, otherKeys),
+      );
+      const hitsOther = hitsOtherKnown || hasThirdPartyPrefix;
+
+      if (hitsSelf && !hitsOther) {
+        currentOwner = 'self';
+      } else if (hitsOther && !hitsSelf) {
+        currentOwner = 'other';
+      } else if (hitsSelf && hitsOther) {
+        currentOwner = 'both';
+      }
+      if (EXTERNAL_OUTFIT_MARKER_RE.test(rawLine)) {
+        if (hitsSelf || currentOwner === 'self' || currentOwner === 'both') {
+          matchedSelf = true;
+        } else if (!hitsOther && currentOwner !== 'other') {
+          hasUnattributedMarker = true;
+        }
+      }
+    }
+    if (matchedSelf || hasUnattributedMarker) {
+      explicitStateExternal = true;
+    }
+  }
+
+  let hasActivatedOutfitLore = Boolean(opts?.hasActivatedOutfitLore);
+  const step3LoreBlock = String(wbCtx?.step3LoreBlock || '').trim();
+  if (!hasActivatedOutfitLore && step3LoreBlock) {
+    const activatedLore = Array.isArray(wbCtx?.activeSummary?.activatedLore)
+      ? wbCtx.activeSummary.activatedLore
+      : null;
+    if (activatedLore) {
+      hasActivatedOutfitLore = activatedLore.some((lore) => {
+        if (!lore || lore.category !== 'outfit' || lore.injectStep3 === false) return false;
+        const titleLow = String(lore.title || '').toLowerCase();
+        const titleHitsSelf = matchOutfitNameKeysInText(titleLow, selfKeys);
+        const titleHitsOther = matchOutfitNameKeysInText(titleLow, otherKeys);
+        if (titleHitsOther && !titleHitsSelf) return false;
+        return true;
+      });
+    } else if (EXTERNAL_OUTFIT_MARKER_RE.test(step3LoreBlock)) {
+      hasActivatedOutfitLore = true;
+    }
+  }
+
+  return { explicitStateExternal, hasActivatedOutfitLore };
+}
+
+function pickBestOutfitForCharacter(safeOutfits = [], frames = [], charNames = [], opts = {}) {
   if (!Array.isArray(safeOutfits) || safeOutfits.length === 0) return null;
-  const nameSet = new Set(charNames.map((n) => String(n || '').trim().toLowerCase()).filter(Boolean));
+  const { explicitStateExternal, hasActivatedOutfitLore } = resolveExternalOutfitSignals(
+    charNames,
+    opts?.otherCharNames || [],
+    opts,
+  );
+  if (explicitStateExternal) return null;
+
+  const nameKeySet = new Set(charNames.flatMap((n) => extractCharacterNameKeys(n)));
   const sceneFragments = [];
   let targetRatingLevel = 0;
 
   for (const f of frames) {
     const subs = Array.isArray(f?.subjects) ? f.subjects : (Array.isArray(f?.characters) ? f.characters : []);
-    const matchedSub = subs.find((s) => nameSet.has(String(s?.name || '').trim().toLowerCase()));
+    const matchedSub = subs.find((s) => extractCharacterNameKeys(s?.name).some((k) => nameKeySet.has(k)));
     if (!matchedSub) continue;
     const fRating = RATING_ORDER[normalizeRating(f?.rating, 'S')] ?? 0;
     if (fRating > targetRatingLevel) targetRatingLevel = fRating;
@@ -59,27 +168,35 @@ function pickBestOutfitForCharacter(safeOutfits = [], frames = [], charNames = [
   const eligible = safeOutfits.filter((o) => (RATING_ORDER[normalizeRating(o?.rating, 'S')] ?? 0) <= targetRatingLevel);
   const candidates = eligible.length > 0 ? eligible : safeOutfits;
   const sceneText = sceneFragments.filter(Boolean).join(' ').toLowerCase();
-  if (!sceneText) return candidates[0] || null;
+  if (!sceneText) {
+    if (hasActivatedOutfitLore) return null;
+    return candidates[0] || null;
+  }
 
   let best = candidates[0] || null;
   let bestScore = -1;
+  let bestKeywordScore = 0;
   for (const o of candidates) {
     const hay = `${o.scene_hint || ''} ${o.name || o.label || ''} ${o.tags || ''}`.toLowerCase();
     const tokens = hay.match(/[\u4e00-\u9fff]{2,}|[a-z0-9_-]{3,}/g) || [];
-    let score = 0;
+    let keywordScore = 0;
     for (const t of tokens) {
-      if (sceneText.includes(t)) score += 2;
+      if (sceneText.includes(t)) keywordScore += 2;
     }
-    if ((RATING_ORDER[normalizeRating(o?.rating, 'S')] ?? 0) === targetRatingLevel) score += 0.5;
+    const score = keywordScore + ((RATING_ORDER[normalizeRating(o?.rating, 'S')] ?? 0) === targetRatingLevel ? 0.5 : 0);
     if (score > bestScore) {
       bestScore = score;
+      bestKeywordScore = keywordScore;
       best = o;
     }
+  }
+  if (bestKeywordScore <= 0 && hasActivatedOutfitLore) {
+    return null;
   }
   return best;
 }
 
-function collectMatchedDnaRecords(storyboard, cardArchive, ratingCap = 'X') {
+function collectMatchedDnaRecords(storyboard, cardArchive, ratingCap = 'X', opts = {}) {
   const frames = Array.isArray(storyboard?.frames) ? storyboard.frames : [];
   const chars = Array.isArray(cardArchive?.characters) ? cardArchive.characters : [];
   const persona = cardArchive?.user_persona || (cardArchive?.player ? {
@@ -92,8 +209,10 @@ function collectMatchedDnaRecords(storyboard, cardArchive, ratingCap = 'X') {
     persona && (
       persona.default_mode === 'hidden'
       || persona.default_mode === 'none'
+      || persona.default_mode === 'off'
       || cardArchive?.player?.framePreference === 'hidden'
       || cardArchive?.player?.framePreference === 'none'
+      || cardArchive?.player?.framePreference === 'off'
     ),
   );
 
@@ -108,18 +227,34 @@ function collectMatchedDnaRecords(storyboard, cardArchive, ratingCap = 'X') {
   for (const f of frames) {
     const subs = Array.isArray(f.subjects) ? f.subjects : (Array.isArray(f.characters) ? f.characters : []);
     for (const s of subs) {
-      if (s?.name) neededNames.add(String(s.name).trim().toLowerCase());
+      if (s?.name) {
+        for (const k of extractCharacterNameKeys(s.name)) {
+          neededNames.add(k);
+        }
+      }
     }
   }
 
   const matched = [];
+  const allArchiveNames = [
+    ...chars.flatMap((ch) => [ch.name, ...(ch.aliases || [])]),
+    persona?.name,
+    cardArchive?.player?.name,
+    cardArchive?.user_persona?.name,
+    '玩家',
+  ].map((n) => String(n || '').trim()).filter(Boolean);
   for (const c of chars) {
-    const allNames = [c.name, ...(c.aliases || [])].map((n) => String(n || '').trim().toLowerCase());
+    const allNames = [c.name, ...(c.aliases || [])].flatMap((n) => extractCharacterNameKeys(n));
+    const allNamesSet = new Set(allNames);
     if (allNames.some((n) => neededNames.has(n))) {
       const safeOutfits = Array.isArray(c.outfits)
         ? c.outfits.filter((o) => (RATING_ORDER[normalizeRating(o?.rating, 'S')] ?? 0) <= maxFrameLevel)
         : [];
-      const matchedOutfit = pickBestOutfitForCharacter(safeOutfits, frames, allNames);
+      const otherCharNames = allArchiveNames.filter((n) => !extractCharacterNameKeys(n).some((k) => allNamesSet.has(k)));
+      const matchedOutfit = pickBestOutfitForCharacter(safeOutfits, frames, [c.name, ...(c.aliases || [])], {
+        ...(opts && typeof opts === 'object' ? opts : {}),
+        otherCharNames,
+      });
       matched.push({
         name: c.name,
         aliases: c.aliases || [],
@@ -136,9 +271,21 @@ function collectMatchedDnaRecords(storyboard, cardArchive, ratingCap = 'X') {
     }
   }
 
-  if (persona && !personaHidden && persona.name && neededNames.has(String(persona.name).trim().toLowerCase())) {
+  const personaHiddenByEnabled = cardArchive?.player?.enabled === false;
+  const wbCtxForKeys = opts?.worldbookCtx || null;
+  const rosterExcludeSets = wbCtxForKeys
+    ? [
+      buildRosterKeySet(wbCtxForKeys.enabledRoster || []),
+      buildRosterKeySet(wbCtxForKeys.disabledRoster || []),
+    ]
+    : [];
+  const personaKeys = (persona && !personaHidden && !personaHiddenByEnabled)
+    ? buildPlayerKeySet(cardArchive, { excludeKeySets: rosterExcludeSets })
+    : new Set();
+  const alreadyMatchedPersona = matched.some((m) => extractCharacterNameKeys(m.name).some((k) => personaKeys.has(k)));
+  if (persona && !personaHidden && !personaHiddenByEnabled && !alreadyMatchedPersona && Array.from(personaKeys).some((k) => neededNames.has(k))) {
     matched.push({
-      name: persona.name,
+      name: persona.name || 'User',
       aliases: [],
       gender: persona.gender || 'other',
       dna: persona.dna || persona.appearance || '',
@@ -288,21 +435,97 @@ function buildStep3PromptPayload(rawStoryboard, cardArchive = null, cfg = {}, pa
   const promptFormat = normalizePromptFormat(ctx.promptFormat ?? cfg.promptFormat, 'mixed');
   const enrichmentLevel = normalizeEnrichmentLevel(ctx.enrichmentLevel ?? cfg.enrichmentLevel, 'cinematic');
 
+  const wbCtx = ctx.worldbookCtx || null;
+  const stateSummary = formatStateSummaryForStep3(ctx.mvuStateSummary, ctx.stateVars);
   const vaultByFrame = buildVaultReferencesForStoryboard(storyboard, ratingCap, ctx);
-  const matchedChars = collectMatchedDnaRecords(storyboard, cardArchive, ratingCap);
+  const matchedChars = collectMatchedDnaRecords(storyboard, cardArchive, ratingCap, {
+    stateSummary,
+    worldbookCtx: wbCtx,
+  });
 
   const rawPrompt = String(cfg?.prompts?.step3 || cfg?.llm?.prompts?.step3 || '').trim();
   const systemPrompt = (rawPrompt && !isLegacyDefaultPrompt('step3', rawPrompt))
     ? rawPrompt
     : DEFAULT_STEP3_EXPAND_PROMPT;
 
+  const scopeForResolution = (ctx.isSlotOverride && !ctx.hasExplicitScopeOverride)
+    ? 'all'
+    : (ctx.triggerScope || ctx.characterScope || cfg.triggerScope || 'all');
+  const { effectiveScope } = resolveEffectiveCharacterScope(scopeForResolution, wbCtx);
+  const disabledRoster = Array.isArray(wbCtx?.disabledRoster) ? wbCtx.disabledRoster : [];
+  const framesWithStripped = (storyboard.frames || []).filter(
+    (f) => (Array.isArray(f?._strippedSubjects) && f._strippedSubjects.length > 0) || f?._scopeMutated,
+  );
+  const needSubjectScopeGuard = framesWithStripped.length > 0
+    || effectiveScope === 'wb_enabled_solo'
+    || effectiveScope === 'wb_enabled_focus'
+    || disabledRoster.length > 0;
+  const scopeGuardLines = [];
+  if (needSubjectScopeGuard) {
+    scopeGuardLines.push(
+      '【角色入轨严格守则（最高优先级防串角约束）】',
+      '仅允许为当前分镜保留的 subjects[] 建 characters[] 轨道与描写人物；分镜描述或楼层原文中提及的被裁除角色/禁用角色严禁写入 base_caption 人数词（如 2girls/2boys/duo）或新建 characters[] 轨道。',
+    );
+    for (const f of (storyboard.frames || [])) {
+      const subs = Array.isArray(f?.subjects) ? f.subjects : [];
+      const keptNames = subs.map((s) => s?.name).filter(Boolean);
+      const strippedNames = Array.isArray(f?._strippedSubjects) ? f._strippedSubjects.filter(Boolean) : [];
+      if (keptNames.length > 0 || strippedNames.length > 0) {
+        const allowedPart = keptNames.length > 0 ? `[${keptNames.join('、')}]` : '[无人物（纯空境）]';
+        const strippedPart = strippedNames.length > 0 ? `；已裁除严禁入轨与计入人数: [${strippedNames.join('、')}]` : '';
+        scopeGuardLines.push(`- 帧 ${f.frame_id || 'f1'} 唯一允许人物轨: ${allowedPart}${strippedPart}`);
+      }
+    }
+    if (disabledRoster.length > 0) {
+      const disNames = disabledRoster.map((d) => d?.name).filter(Boolean);
+      if (disNames.length > 0) {
+        scopeGuardLines.push(`- 禁画角色黑名单（严禁在任何帧建轨或写入画面）: ${disNames.join('、')}`);
+      }
+    }
+  }
+
+  const cleanStoryboardForPrompt = {
+    ...storyboard,
+    frames: (storyboard.frames || []).map((f) => {
+      if (!f || typeof f !== 'object') return f;
+      const { _strippedSubjects, _scopeMutated, ...rest } = f;
+      if (Array.isArray(_strippedSubjects) && _strippedSubjects.length > 0 && rest.anchor_quote) {
+        let cleanedQuote = String(rest.anchor_quote);
+        const keptNamesForMask = (Array.isArray(rest.subjects) ? rest.subjects : [])
+          .map((s) => String(s?.name || '').trim())
+          .filter((n) => n.length >= 2)
+          .sort((a, b) => b.length - a.length);
+        const quoteTokens = [];
+        for (const kn of keptNamesForMask) {
+          const kRe = buildTermRegex(kn);
+          cleanedQuote = cleanedQuote.replace(kRe, (m) => {
+            const idx = quoteTokens.length;
+            quoteTokens.push(m);
+            return `\u0000CFQ${idx}\u0000`;
+          });
+        }
+        for (const sn of _strippedSubjects) {
+          for (const k of extractCharacterNameKeys(sn)) {
+            if (k && k.length >= 2) {
+              const sRe = buildTermRegex(k);
+              cleanedQuote = cleanedQuote.replace(sRe, '').replace(/\s{2,}/g, ' ').trim();
+            }
+          }
+        }
+        cleanedQuote = cleanedQuote.replace(/\u0000CFQ(\d+)\u0000/g, (_, idxStr) => quoteTokens[Number(idxStr)] ?? '');
+        rest.anchor_quote = cleanedQuote;
+      }
+      return rest;
+    }),
+  };
+
   const sections = [];
   if (cardArchive?.world_tone) {
     sections.push(`【世界时空视觉基调（用于光影与环境防穿帮）】\n${cardArchive.world_tone}`);
   }
-  const wbCtx = ctx.worldbookCtx || null;
   sections.push(
-    `【Step 2 中文视听分镜单】\n${JSON.stringify(storyboard, null, 2)}`,
+    `【Step 2 中文视听分镜单】\n${JSON.stringify(cleanStoryboardForPrompt, null, 2)}`,
+    ...(scopeGuardLines.length > 0 ? [scopeGuardLines.join('\n')] : []),
     `【在场角色冻结外貌与审美/衣橱档案（DNA 将由本地引擎强锁兜底，请按 matched_outfit 与 style_archetype 精细扩写穿搭、动力链与微表情）】\n${JSON.stringify(matchedChars, null, 2)}`,
     ...(wbCtx?.step3LoreBlock && String(wbCtx.step3LoreBlock).trim()
       ? [`【绘图世界书 · 本楼高优英文配方（最高优先级采用）】\n${String(wbCtx.step3LoreBlock).trim()}`]
@@ -315,7 +538,6 @@ function buildStep3PromptPayload(rawStoryboard, cardArchive = null, cfg = {}, pa
     sections.push(`【当前楼层正文原文（供核准服饰/道具/神态细节）】\n${targetText}`);
   }
 
-  const stateSummary = formatStateSummaryForStep3(ctx.mvuStateSummary, ctx.stateVars);
   if (stateSummary) {
     sections.push(`【前序场景与人物状态参考】\n${stateSummary}`);
   }
@@ -351,7 +573,11 @@ function verifyExplicitLocksFulfilled(expandedPlan, normSb) {
   const expFrames = Array.isArray(expandedPlan?.frames) ? expandedPlan.frames : [];
   for (let i = 0; i < expFrames.length; i += 1) {
     const ef = expFrames[i];
-    const sf = sbFrames.find((f) => f?.frame_id && ef?.frame_id && f.frame_id === ef.frame_id) || sbFrames[i];
+    const efIdNorm = String(ef?.frame_id || '').trim().toLowerCase();
+    const sf = (efIdNorm
+      ? sbFrames.find((f) => String(f?.frame_id || '').trim().toLowerCase() === efIdNorm)
+      : null)
+      || sbFrames[i];
     if (!sf) continue;
     const subs = Array.isArray(sf.subjects) ? sf.subjects : (Array.isArray(sf.characters) ? sf.characters : []);
     const expectedTags = [
@@ -380,14 +606,20 @@ function parseStep3Output(rawOutput, storyboard, cardArchive, opts = {}) {
     ? storyboard
     : (storyboard && typeof storyboard === 'object' ? normalizeStoryboardPlan(storyboard) : { frames: [] });
   const sbFrames = Array.isArray(normSb?.frames) ? normSb.frames : [];
-  const normalized = normalizeExpandedPrompt(healed.data, normSb, cardArchive, options);
+  const normalized = normalizeExpandedPrompt(healed.data, normSb, cardArchive, {
+    ...options,
+    worldbookCtx: options.worldbookCtx || null,
+    triggerScope: options.triggerScope || 'all',
+    isSlotOverride: Boolean(options.isSlotOverride),
+    hasExplicitScopeOverride: Boolean(options.hasExplicitScopeOverride),
+  });
 
   const warnings = [];
   if (healed.truncated) {
     warnings.push(`Step 3 模型输出发生 EOF 截断（未闭合深度=${healed.unclosedDepth}），已容错补全括号`);
   }
 
-  const maxLimit = Math.max(1, Math.min(2, Number(options.maxFrames || options.maxImagesPerTurn || sbFrames.length || 2)));
+  const maxLimit = Math.max(1, Math.min(4, Math.round(Number(options.maxFrames || options.maxImagesPerTurn || sbFrames.length || 4) || 4)));
   if (Array.isArray(normalized.frames) && normalized.frames.length > maxLimit) {
     warnings.push(`Step 3 产出帧数 (${normalized.frames.length}) 超出上限 (${maxLimit})，已截断多余帧`);
     normalized.frames = normalized.frames.slice(0, maxLimit);
@@ -432,6 +664,10 @@ async function runStep3Expand({
   ratingCap = '',
   promptFormat = '',
   enrichmentLevel = '',
+  maxFrames = 0,
+  triggerScope = '',
+  isSlotOverride = false,
+  hasExplicitScopeOverride = false,
   extraCtx = {},
   profile,
   reasoningEffort,
@@ -450,6 +686,13 @@ async function runStep3Expand({
 
   const resolvedFormat = normalizePromptFormat(promptFormat || extraCtx?.promptFormat || cfg?.promptFormat, 'mixed');
   const resolvedEnrichment = normalizeEnrichmentLevel(enrichmentLevel || extraCtx?.enrichmentLevel || cfg?.enrichmentLevel, 'cinematic');
+  const resolvedTriggerScope = triggerScope || extraCtx?.triggerScope || cfg?.triggerScope || 'all';
+  const resolvedIsSlotOverride = Boolean(isSlotOverride || extraCtx?.isSlotOverride);
+  const resolvedHasExplicitScope = Boolean(hasExplicitScopeOverride || extraCtx?.hasExplicitScopeOverride);
+  const effectiveMaxFrames = Math.max(
+    1,
+    Math.min(4, Math.round(Number(maxFrames || extraCtx?.maxFrames || cfg?.runtime?.maxImagesPerTurn || storyboard.frames.length || 4) || 4)),
+  );
 
   const mergedCtx = Object.assign(
     {},
@@ -462,6 +705,10 @@ async function runStep3Expand({
       ...(stateVars ? { stateVars } : {}),
       ...(userDemand ? { userDemand } : {}),
       ...(ratingCap ? { ratingCap } : {}),
+      triggerScope: resolvedTriggerScope,
+      isSlotOverride: resolvedIsSlotOverride,
+      hasExplicitScopeOverride: resolvedHasExplicitScope,
+      maxFrames: effectiveMaxFrames,
       promptFormat: resolvedFormat,
       enrichmentLevel: resolvedEnrichment,
     },
@@ -470,6 +717,8 @@ async function runStep3Expand({
   onProgress?.({ stage: 'step3', progressText: 'Step 3: 正在召回词料桶并扩充双轨英文提示词...' });
   const promptSpec = buildStep3PromptPayload(storyboard, cardArchive, cfg, packAddendum, mergedCtx);
   const effectiveReasoningEffort = resolveEffectiveReasoningEffort(cfg, 'step3', profile, reasoningEffort);
+  const frameCountForTokens = Math.max(storyboard.frames.length || 1, effectiveMaxFrames);
+  const minTokensFloor = frameCountForTokens >= 4 ? 6144 : (frameCountForTokens >= 3 ? 4096 : 0);
 
   const llmRes = await callLlmStructured({
     profile,
@@ -479,14 +728,19 @@ async function runStep3Expand({
     jailbreakPrompt: promptSpec.jailbreakPrompt,
     signal,
     runtimeCfg: cfg.runtime || {},
+    minTokensFloor,
     reasoningEffort: effectiveReasoningEffort,
   });
 
   const expanded = parseStep3Output(llmRes.text, storyboard, cardArchive, {
     promptFormat: promptSpec.promptFormat,
     enrichmentLevel: promptSpec.enrichmentLevel,
-    maxFrames: Math.min(storyboard.frames.length || 2, Math.max(1, Math.min(2, Number(cfg?.runtime?.maxImagesPerTurn || 2)))),
+    maxFrames: Math.min(storyboard.frames.length || effectiveMaxFrames, effectiveMaxFrames),
     maxImagesPerTurn: cfg?.runtime?.maxImagesPerTurn,
+    worldbookCtx: mergedCtx.worldbookCtx || null,
+    triggerScope: resolvedTriggerScope,
+    isSlotOverride: resolvedIsSlotOverride,
+    hasExplicitScopeOverride: resolvedHasExplicitScope,
     worldbookGuards: worldbookGuards || worldbookCtx?.worldbookGuards || extraCtx?.worldbookCtx?.worldbookGuards || null,
   });
   return {
@@ -498,6 +752,7 @@ async function runStep3Expand({
 }
 
 module.exports = {
+  pickBestOutfitForCharacter,
   collectMatchedDnaRecords,
   extractFallbackVaultQuery,
   buildVaultReferencesForStoryboard,

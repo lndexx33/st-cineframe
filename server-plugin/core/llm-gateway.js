@@ -404,7 +404,7 @@ function pickNextApiKey(raw, cursorIndex = 0) {
 
 function isOpenAiFixedTempModel(modelId) {
   const low = String(modelId || '').toLowerCase();
-  return /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:$|[-_])/.test(low);
+  return /(?:^|[\/\-_:])(?:o1|o3|o4|gpt-5)(?=$|[-_.:])/.test(low);
 }
 
 function isReasoningBudgetModel(modelId, rawBaseUrl = '') {
@@ -594,18 +594,33 @@ function buildLlmHttpSpec(profile, messages, apiKey, overrides = {}) {
     { allowInherit: false, fallback: 'auto' },
   );
 
-  if (!hasExplicitMaxTokens && !prof.lockMaxTokens && isReasoningBudgetModel(model, urlInfo.baseUrl) && maxTokens < 16384) {
+  const minTokensFloor = (overrides.minTokensFloor != null && Number.isFinite(Number(overrides.minTokensFloor)))
+    ? Math.floor(Number(overrides.minTokensFloor))
+    : 0;
+  const isReasoningModel = isReasoningBudgetModel(model, urlInfo.baseUrl);
+  const effortTokenFloor = effort === 'low' ? 4096 : (effort === 'medium' ? 8192 : (effort === 'high' ? 16384 : 0));
+  const neededFloor = Math.max(minTokensFloor, isReasoningModel ? 16384 : 0, effortTokenFloor);
+  if (!hasExplicitMaxTokens && prof.lockMaxTokens && neededFloor > 0 && maxTokens < neededFloor) {
+    warnings.push(`已启用 lockMaxTokens，跳过自动保底升档（当前上限 ${maxTokens}，推荐 >= ${neededFloor}）`);
+  }
+  if (!hasExplicitMaxTokens && !prof.lockMaxTokens && minTokensFloor > 0 && maxTokens < minTokensFloor) {
+    maxTokens = minTokensFloor;
+    warnings.push(`多帧输出已将 max_tokens 自动提升至 ${minTokensFloor} 保底`);
+  }
+
+  if (!hasExplicitMaxTokens && !prof.lockMaxTokens && isReasoningModel && maxTokens < 16384) {
     maxTokens = 16384;
     warnings.push('检测到推理模型，已将 max_tokens 自动提升至 16384 保底');
   }
 
-  const effortTokenFloor = effort === 'low' ? 4096 : (effort === 'medium' ? 8192 : (effort === 'high' ? 16384 : 0));
   if (!hasExplicitMaxTokens && !prof.lockMaxTokens && effortTokenFloor > 0 && maxTokens < effortTokenFloor) {
     maxTokens = effortTokenFloor;
     warnings.push(`当前思考等级 (${effort}) 已将 max_tokens 自动提升至 ${effortTokenFloor} 保底`);
   }
 
-  let temperature = overrides.temperature != null ? overrides.temperature : prof.temperature;
+  let temperature = overrides.temperature === null
+    ? undefined
+    : (overrides.temperature !== undefined ? overrides.temperature : prof.temperature);
   if (temperature != null && isOpenAiFixedTempModel(model)) {
     temperature = undefined;
     warnings.push('该推理模型不支持自定义 temperature，已省略');
@@ -636,16 +651,22 @@ function buildLlmHttpSpec(profile, messages, apiKey, overrides = {}) {
     if (temperature != null && Number.isFinite(Number(temperature))) body.temperature = Number(temperature);
 
     if (effort === 'low' || effort === 'medium' || effort === 'high') {
-      const budget = effort === 'low' ? 1024 : (effort === 'medium' ? 4096 : 10240);
-      body.thinking = { type: 'enabled', budget_tokens: budget };
-      if (Object.prototype.hasOwnProperty.call(body, 'temperature')) {
-        delete body.temperature;
-        warnings.push('Anthropic 开启思考模式不支持自定义 temperature，已自动省略');
+      let budget = effort === 'low' ? 1024 : (effort === 'medium' ? 4096 : 10240);
+      if (hasExplicitMaxTokens && body.max_tokens <= 1280) {
+        warnings.push('显式 max_tokens 过小，已省略 Anthropic thinking 参数');
+      } else {
+        if (hasExplicitMaxTokens && body.max_tokens < budget + 1024) {
+          budget = Math.max(1024, body.max_tokens - 1024);
+        } else if (!hasExplicitMaxTokens && body.max_tokens < budget + 2048) {
+          body.max_tokens = budget + 2048;
+        }
+        body.thinking = { type: 'enabled', budget_tokens: budget };
+        if (Object.prototype.hasOwnProperty.call(body, 'temperature')) {
+          delete body.temperature;
+          warnings.push('Anthropic 开启思考模式不支持自定义 temperature，已自动省略');
+        }
+        appliedReasoningEffort = effort;
       }
-      if (body.max_tokens < budget + 2048) {
-        body.max_tokens = budget + 2048;
-      }
-      appliedReasoningEffort = effort;
     }
   } else if (protocol === 'gemini_native') {
     const sysParts = [];
@@ -665,15 +686,31 @@ function buildLlmHttpSpec(profile, messages, apiKey, overrides = {}) {
           : effort.toUpperCase();
         body.generationConfig.thinkingConfig = { thinkingLevel };
       } else {
-        const thinkingBudget = effort === 'none'
+        let thinkingBudget = effort === 'none'
           ? (/2\.5-pro/i.test(model) ? 128 : 0)
           : (effort === 'low' ? 1024 : (effort === 'medium' ? 4096 : 12288));
+        if (thinkingBudget > 0) {
+          if (hasExplicitMaxTokens && body.generationConfig.maxOutputTokens <= 1280) {
+            thinkingBudget = /2\.5-pro/i.test(model) ? 128 : 0;
+            warnings.push('显式 maxOutputTokens 过小，已降低或关闭 Gemini thinkingBudget');
+          } else if (hasExplicitMaxTokens && body.generationConfig.maxOutputTokens < thinkingBudget + 1024) {
+            thinkingBudget = Math.max(1024, body.generationConfig.maxOutputTokens - 1024);
+            warnings.push(`显式 maxOutputTokens 较小，已自动下调 Gemini thinkingBudget 为 ${thinkingBudget}`);
+          } else if (!hasExplicitMaxTokens && !prof.lockMaxTokens && body.generationConfig.maxOutputTokens < thinkingBudget + 2048) {
+            body.generationConfig.maxOutputTokens = thinkingBudget + 2048;
+          }
+        }
         body.generationConfig.thinkingConfig = { thinkingBudget };
       }
       appliedReasoningEffort = effort;
     }
   } else {
-    body = { model, messages: cleanMsgs, max_tokens: maxTokens, stream };
+    const tokenParamName = overrides.tokenParamName
+      || (isOpenAiFixedTempModel(model) ? 'max_completion_tokens' : 'max_tokens');
+    body = { model, messages: cleanMsgs, stream };
+    if (tokenParamName !== 'none') {
+      body[tokenParamName] = maxTokens;
+    }
     if (temperature != null && Number.isFinite(Number(temperature))) body.temperature = Number(temperature);
 
     if (effort !== 'auto') {
@@ -711,9 +748,9 @@ function buildLlmHttpSpec(profile, messages, apiKey, overrides = {}) {
         || urlLow.includes('aliyuncs.com')
         || urlLow.includes('siliconflow.cn')
       ) {
-        if (/(?:^|\/)(?:gpt-|o[134](?:$|[-_])|gemini-|claude-)/i.test(modelLow)) {
+        if (/(?:^|[\/\-_:])(?:gpt-|o[134](?=$|[-_.:])|gemini-|claude-)/i.test(modelLow)) {
           const effVal = effort === 'none'
-            ? (/(?:^|\/)o[134](?:$|[-_])/i.test(modelLow) ? 'low' : (/(?:^|\/)gpt-5(?:$|[-_])/i.test(modelLow) ? 'minimal' : 'none'))
+            ? (/(?:^|[\/\-_:])o[134](?=$|[-_.:])/i.test(modelLow) ? 'low' : (/(?:^|[\/\-_:])gpt-5(?=$|[-_.:])/i.test(modelLow) ? 'minimal' : 'none'))
             : effort;
           body.reasoning_effort = effVal;
           appliedReasoningEffort = effVal;
@@ -728,10 +765,10 @@ function buildLlmHttpSpec(profile, messages, apiKey, overrides = {}) {
       } else if (effort === 'none') {
         if (modelLow.includes('deepseek-reasoner')) {
           warnings.push('DeepSeek-Reasoner 不支持关闭思考，已跳过 reasoning_effort=none');
-        } else if (/(?:^|\/)o[134](?:$|[-_])/i.test(modelLow)) {
+        } else if (/(?:^|[\/\-_:])o[134](?=$|[-_.:])/i.test(modelLow)) {
           body.reasoning_effort = 'low';
           appliedReasoningEffort = 'low';
-        } else if (/(?:^|\/)gpt-5(?:$|[-_])/i.test(modelLow)) {
+        } else if (/(?:^|[\/\-_:])gpt-5(?=$|[-_.:])/i.test(modelLow)) {
           body.reasoning_effort = 'minimal';
           appliedReasoningEffort = 'minimal';
         } else {
@@ -787,9 +824,12 @@ function extractTextFromJsonResponse(data, protocol) {
   return '';
 }
 
-function parseSseTextPayload(rawSse, protocol) {
+function parseSsePayloadWithMeta(rawSse, protocol) {
   const lines = String(rawSse || '').split(/\r?\n/);
   const chunks = [];
+  let usage = null;
+  let finishReason = '';
+  let hasReasoningOnly = false;
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) continue;
@@ -797,24 +837,45 @@ function parseSseTextPayload(rawSse, protocol) {
     if (!payload || payload === '[DONE]') continue;
     try {
       const obj = JSON.parse(payload);
+      if (obj?.usage || obj?.usageMetadata) {
+        usage = obj.usage || obj.usageMetadata;
+      }
       if (protocol === 'anthropic') {
         if (obj.type === 'content_block_delta' && obj.delta?.text) chunks.push(obj.delta.text);
-        else if (Array.isArray(obj.content)) chunks.push(extractTextFromJsonResponse(obj, 'anthropic'));
+        else if (obj.type === 'content_block_delta' && obj.delta?.thinking) hasReasoningOnly = true;
+        else if (obj.type === 'content_block_start' && obj.content_block?.type === 'thinking') hasReasoningOnly = true;
+        else if (Array.isArray(obj.content)) {
+          chunks.push(extractTextFromJsonResponse(obj, 'anthropic'));
+          if (obj.content.some((b) => b && b.type === 'thinking')) hasReasoningOnly = true;
+        }
+        const fr = obj?.delta?.stop_reason || obj?.message?.stop_reason || obj?.stop_reason || '';
+        if (fr) finishReason = String(fr);
       } else if (protocol === 'gemini_native') {
         chunks.push(extractTextFromJsonResponse(obj, 'gemini_native'));
-      } else {
-        const delta = obj?.choices?.[0]?.delta?.content;
-        if (typeof delta === 'string') chunks.push(delta);
-        else {
-          const msg = obj?.choices?.[0]?.message?.content;
-          if (typeof msg === 'string') chunks.push(msg);
+        const fr = obj?.candidates?.[0]?.finishReason || '';
+        if (fr) finishReason = String(fr);
+        if (Number(obj?.usageMetadata?.thoughtsTokenCount) > 0 || obj?.candidates?.[0]?.content?.parts?.some((p) => Boolean(p?.thought))) {
+          hasReasoningOnly = true;
         }
+      } else {
+        const delta = obj?.choices?.[0]?.delta;
+        if (typeof delta?.content === 'string') chunks.push(delta.content);
+        else if (typeof obj?.choices?.[0]?.message?.content === 'string') chunks.push(obj.choices[0].message.content);
+        if (delta?.reasoning_content || delta?.reasoning || obj?.choices?.[0]?.message?.reasoning_content || obj?.choices?.[0]?.message?.reasoning) {
+          hasReasoningOnly = true;
+        }
+        const fr = obj?.choices?.[0]?.finish_reason || '';
+        if (fr) finishReason = String(fr);
       }
     } catch {
       // ignore non-json SSE ping/comment lines
     }
   }
-  return chunks.join('');
+  return { text: chunks.join(''), usage, finishReason, hasReasoningOnly };
+}
+
+function parseSseTextPayload(rawSse, protocol) {
+  return parseSsePayloadWithMeta(rawSse, protocol).text;
 }
 
 async function fetchModels(profile, runtimeCfg = {}) {
@@ -909,6 +970,7 @@ async function callLlmStructured({
   signal,
   runtimeCfg = {},
   maxTokensOverride,
+  minTokensFloor,
   temperatureOverride,
   reasoningEffort,
   keyCursor,
@@ -928,15 +990,80 @@ async function callLlmStructured({
   const maxAttempts = Math.max(Math.min(pool.length, 3), 2);
 
   let activeReasoningEffort = reasoningEffort;
-  let reasoningFallbackNotice = '';
+  let activeMaxTokensOverride = maxTokensOverride;
+  let activeTemperatureOverride = temperatureOverride;
+  let activeTokenParamName;
+  const fallbackNotices = [];
   let lastErr = null;
+
+  const getSentTokenLimit = (specObj) => (
+    specObj?.body?.max_tokens
+    ?? specObj?.body?.max_completion_tokens
+    ?? specObj?.body?.generationConfig?.maxOutputTokens
+    ?? 0
+  );
+
+  const parseTokenCapFromError = (errText, currentLimit) => {
+    const txt = String(errText || '');
+    if (!/(?:max_tokens|max_output_tokens|max_completion_tokens|maxOutputTokens|token\s*limit)/i.test(txt)) {
+      return null;
+    }
+    const isLowerBoundOnly = /(?:must\s+be\s*>=?|greater\s+than|at\s+least|>=\s*\d+|>\s*\d+)/i.test(txt)
+      && !/(?:<=|at\s+most|maximum|max\s+allowed|too\s+large|exceed)/i.test(txt);
+    if (isLowerBoundOnly) {
+      return null;
+    }
+    const isUnsupportedParamErr = /(?:unsupported|unknown|unrecognized|not\s+supported|not\s+permitted|not\s+allowed|不支持|不允许|无效参数)/i.test(txt)
+      && !/(?:exceed|maximum|max\s+allowed|too\s+large|<=|at\s+most|range|between)/i.test(txt);
+    if (isUnsupportedParamErr) {
+      return null;
+    }
+    if (!/(?:exceed|maximum|limit|too\s+large|must\s+be|<=|at\s+most|range|between|less\s+than)/i.test(txt)) {
+      return null;
+    }
+    const patterns = [
+      /(?:maximum|max)(?:\s+allowed)?(?:\s+value)?(?:\s+is|:)?\s*(\d{2,6})/i,
+      /(?:<=|at\s+most|less\s+than(?:\s+or\s+equal\s+to)?|up\s+to|cannot\s+exceed|must\s+not\s+exceed)\s*(\d{2,6})/i,
+      /\[\s*\d+\s*,\s*(\d{2,6})\s*\]/,
+    ];
+    for (const re of patterns) {
+      const m = re.exec(txt);
+      if (m) {
+        const cap = Number(m[1]);
+        if (Number.isFinite(cap) && cap >= 64 && currentLimit > 0 && cap < currentLimit) {
+          return cap;
+        }
+      }
+    }
+    if (/(?:exceed|maximum|too\s+large|<=|at\s+most)/i.test(txt)) {
+      if (currentLimit > 8192) return 8192;
+      if (currentLimit > 4096) return 4096;
+      if (currentLimit > 2048) return 2048;
+    }
+    return null;
+  };
+
+  const detectTokenParamSwitch = (errText, specObj) => {
+    const txt = String(errText || '');
+    if (specObj?.protocol !== 'openai') return null;
+    if (/max_completion_tokens/i.test(txt) && /(?:unsupported|use\s+'?max_completion_tokens|not\s+supported|not\s+permitted|not\s+allowed|unknown|unrecognized|不支持|不允许)/i.test(txt)) {
+      return Object.prototype.hasOwnProperty.call(specObj.body, 'max_completion_tokens') ? 'max_tokens' : 'max_completion_tokens';
+    }
+    if (/max_tokens/i.test(txt) && /(?:unsupported|unknown|unrecognized|not\s+supported|not\s+permitted|not\s+allowed|use\s+'?max_completion_tokens|不支持|不允许)/i.test(txt)) {
+      return Object.prototype.hasOwnProperty.call(specObj.body, 'max_tokens') ? 'max_completion_tokens' : 'none';
+    }
+    return null;
+  };
+
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const keyIdx = (keyInfo.index + attempt) % pool.length;
     const activeKey = pool[keyIdx];
     let spec = buildLlmHttpSpec(profile, messages, activeKey, {
-      maxTokens: maxTokensOverride,
-      temperature: temperatureOverride,
+      maxTokens: activeMaxTokensOverride,
+      minTokensFloor,
+      temperature: activeTemperatureOverride,
       reasoningEffort: activeReasoningEffort,
+      tokenParamName: activeTokenParamName,
     });
 
     try {
@@ -949,14 +1076,45 @@ async function callLlmStructured({
         signal,
       });
 
-      // 400/422 且确实附带思考扩展参数时（含 ST 原生代理吞掉上游详情仅返回泛化 "Bad Request"），无条件剥离思考参数降级重试 1 次
-      if (!res.ok && (res.status === 400 || res.status === 422) && spec.appliedReasoningEffort && spec.appliedReasoningEffort !== 'auto') {
-        activeReasoningEffort = 'auto';
-        reasoningFallbackNotice = '上游接口不支持当前思考等级参数，已自动回退默认模式完成请求';
+      // 400/422 精细诊断自适应降级：先处理 token 参数名/上限超限与固定温度，再处理思考等级参数不兼容（至多 2 次内联自愈）
+      for (let adapt = 0; adapt < 2 && !res.ok; adapt += 1) {
+        const errBodyText = res.text();
+        const isParamOrCapStatus = res.status === 400 || res.status === 422
+          || (res.status === 500 && /(?:max_tokens|max_output_tokens|max_completion_tokens|thinking|reasoning|temperature)/i.test(errBodyText));
+        if (!isParamOrCapStatus) break;
+
+        const nextParam = detectTokenParamSwitch(errBodyText, spec);
+        const currentLimit = getSentTokenLimit(spec);
+        const nextCap = parseTokenCapFromError(errBodyText, currentLimit);
+        const isTempUnsupported = spec.body?.temperature !== undefined
+          && /temperature/i.test(errBodyText)
+          && /(?:unsupported|not\s+supported|does\s+not\s+support|only\s+the\s+default|not\s+permitted|不支持|不允许)/i.test(errBodyText);
+
+        if (nextParam && nextParam !== activeTokenParamName) {
+          activeTokenParamName = nextParam;
+          fallbackNotices.push(`已自动切换长度参数为 ${nextParam} 以兼容当前模型`);
+        } else if (nextCap && nextCap < currentLimit) {
+          activeMaxTokensOverride = nextCap;
+          if (spec.protocol === 'anthropic' && spec.body?.thinking?.budget_tokens >= nextCap) {
+            activeReasoningEffort = 'auto';
+          }
+          fallbackNotices.push(`上游模型输出上限较低，已自动收敛 max_tokens 为 ${nextCap}`);
+        } else if (isTempUnsupported && activeTemperatureOverride !== null) {
+          activeTemperatureOverride = null;
+          fallbackNotices.push('上游模型不支持自定义 temperature，已自动省略并重试');
+        } else if (spec.appliedReasoningEffort && spec.appliedReasoningEffort !== 'auto') {
+          activeReasoningEffort = 'auto';
+          fallbackNotices.push('上游接口不支持当前思考等级参数，已自动回退默认模式完成请求');
+        } else {
+          break;
+        }
+
         spec = buildLlmHttpSpec(profile, messages, activeKey, {
-          maxTokens: maxTokensOverride,
-          temperature: temperatureOverride,
-          reasoningEffort: 'auto',
+          maxTokens: activeMaxTokensOverride,
+          minTokensFloor,
+          temperature: activeTemperatureOverride,
+          reasoningEffort: activeReasoningEffort,
+          tokenParamName: activeTokenParamName,
         });
         res = await requestWithOptionalProxy(spec.url, {
           method: 'POST',
@@ -991,17 +1149,38 @@ async function callLlmStructured({
       let usage = null;
       let finishReason = '';
       let hasReasoningOnly = false;
+      const extractMetaFromParsed = (parsedObj) => {
+        usage = parsedObj?.usage || parsedObj?.usageMetadata || null;
+        finishReason = String(
+          parsedObj?.choices?.[0]?.finish_reason
+          || parsedObj?.stop_reason
+          || parsedObj?.candidates?.[0]?.finishReason
+          || '',
+        );
+        const hasOpenAiReasoning = Boolean(
+          parsedObj?.choices?.[0]?.message?.reasoning_content
+          || parsedObj?.choices?.[0]?.message?.reasoning,
+        );
+        const hasAnthThinking = Array.isArray(parsedObj?.content)
+          && parsedObj.content.some((b) => b && b.type === 'thinking');
+        const hasGemThinking = Number(parsedObj?.usageMetadata?.thoughtsTokenCount) > 0
+          || (Array.isArray(parsedObj?.candidates?.[0]?.content?.parts)
+            && parsedObj.candidates[0].content.parts.some((p) => Boolean(p?.thought)));
+        hasReasoningOnly = hasOpenAiReasoning || hasAnthThinking || hasGemThinking;
+      };
       const contentType = String(res.headers['content-type'] || '').toLowerCase();
       if (spec.stream || contentType.includes('text/event-stream') || rawBody.trimStart().startsWith('data:')) {
-        text = parseSseTextPayload(rawBody, spec.protocol);
-        if (!text) {
+        const sseRes = parseSsePayloadWithMeta(rawBody, spec.protocol);
+        text = sseRes.text;
+        usage = sseRes.usage;
+        finishReason = sseRes.finishReason;
+        hasReasoningOnly = sseRes.hasReasoningOnly;
+        if (!text && !finishReason && !hasReasoningOnly) {
           // 某些网关尽管传了 stream:true 但仍返回 JSON
           try {
             const parsed = JSON.parse(rawBody);
             text = extractTextFromJsonResponse(parsed, spec.protocol);
-            usage = parsed.usage || null;
-            finishReason = String(parsed?.choices?.[0]?.finish_reason || parsed?.stop_reason || '');
-            hasReasoningOnly = Boolean(parsed?.choices?.[0]?.message?.reasoning_content);
+            extractMetaFromParsed(parsed);
           } catch {
             text = '';
           }
@@ -1009,14 +1188,15 @@ async function callLlmStructured({
       } else {
         const parsed = JSON.parse(rawBody);
         text = extractTextFromJsonResponse(parsed, spec.protocol);
-        usage = parsed.usage || null;
-        finishReason = String(parsed?.choices?.[0]?.finish_reason || parsed?.stop_reason || '');
-        hasReasoningOnly = Boolean(parsed?.choices?.[0]?.message?.reasoning_content);
+        extractMetaFromParsed(parsed);
       }
 
       if (!cleanTrim(text)) {
-        if (finishReason === 'length' && hasReasoningOnly) {
-          throw new Error(`LLM 思考阶段耗尽 max_tokens (${spec.body.max_tokens}) 导致正文为空，请调高 maxTokens`);
+        const isTruncated = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'MAX_TOKENS';
+        const sentLimit = getSentTokenLimit(spec);
+        const limitLabel = sentLimit > 0 ? sentLimit : '未显式设置';
+        if (isTruncated && hasReasoningOnly) {
+          throw new Error(`LLM 思考阶段耗尽输出上限 (${limitLabel}) 导致正文为空，请调高 maxTokens`);
         }
         throw new Error(finishReason ? `LLM 返回正文为空 (finish_reason=${finishReason})` : 'LLM 返回正文为空');
       }
@@ -1026,8 +1206,8 @@ async function callLlmStructured({
         llmKeyCursorMap.set(keyInfo.cursorKey, nextKeyCursor);
       }
 
-      const finalWarnings = reasoningFallbackNotice
-        ? [...(spec.warnings || []), reasoningFallbackNotice]
+      const finalWarnings = fallbackNotices.length > 0
+        ? [...(spec.warnings || []), ...fallbackNotices]
         : (spec.warnings || []);
 
       return {

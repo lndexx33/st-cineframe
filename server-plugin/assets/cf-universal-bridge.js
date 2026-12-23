@@ -97,7 +97,7 @@
   function stripEmbeddedUiBlocks(text) {
     let out = String(text || '');
     // 先剥离带特征属性的 <div ...>...</div>（嵌套平衡计数）或 <details ...>...</details>
-    const uiMarkerRe = /<(div|section|aside|details|article|table|nav|header|footer)\b[^>]*(?:class|id|data-[a-z0-9_-]*)\s*=\s*["'][^"']*(?:status|hud|phone|mobile-ui|st-ui|dashboard|stat-bar|mvu|panel|tracker|menubar|inventory|map-widget|quest-box)[^"']*["'][^>]*>/i;
+    const uiMarkerRe = /<(div|section|aside|details|article|table|nav|header|footer)\b[^>]*(?:(?:class|id|data-[a-z0-9_-]*)\s*=\s*["'][^"']*(?:status|hud|phone|mobile-ui|st-ui|dashboard|stat-bar|mvu|panel|tracker|menubar|inventory|map-widget|quest-box|zb-forum|zb-dm-board|zb-dm-band|cf-slot-portal)[^"']*["']|\bdata-(?:zb-forum|zb-dm-board|zb-dm-band|cf-slot-portal)\b)[^>]*>/i;
 
     let guard = 0;
     while (guard < 24) {
@@ -306,6 +306,10 @@
     // 3) 线性剥离方括号 / 中文括号变体
     text = stripBracketNoiseBlocks(text, NOISE_BRACKET_TAGS, '[', ']');
     text = stripBracketNoiseBlocks(text, NOISE_CN_BRACKET_TAGS, '【', '】');
+
+    // 3.5) 剥离伴随媒介围栏代码块（论坛/弹幕公屏/弹幕/档案）与单行随场飘屏
+    text = text.replace(/```(?:论坛|弹幕公屏|弹幕|档案)(?![\p{L}\p{N}_])[\s\S]*?```/gu, '\n');
+    text = text.replace(/^[ \t]*【飘屏[^】]*】[^\r\n]*$/gm, '');
 
     // 4) 剥离内嵌状态栏/小手机 HTML 块
     text = stripEmbeddedUiBlocks(text);
@@ -796,7 +800,15 @@
   /**
    * 完整采集当前回合上下文（零延迟前序 MVU + 本楼净水正文 + 历史楼层 + 角色卡包）
    */
-  async function collectTurnContext({ mesId, contextFloors = 4, userDemand = '', swipeId } = {}) {
+  async function collectTurnContext({
+    mesId,
+    contextFloors = 4,
+    userDemand = '',
+    swipeId,
+    slotGroupId = '',
+    targetTextOverride = '',
+    isOverrideSlot = false,
+  } = {}) {
     const ctx = getStContext();
     const th = getTavernHelper();
     const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
@@ -831,6 +843,10 @@
 
     const cardBundle = await collectCardBundle(ctx, th);
 
+    const normalizedSlotGroupId = String(slotGroupId || '').trim();
+    const normalizedTargetTextOverride = String(targetTextOverride || '');
+    const effectiveIsOverrideSlot = Boolean(isOverrideSlot || normalizedTargetTextOverride.trim());
+
     let bundle = {
       mesId: targetMesId,
       swipeId: effectiveSwipeId,
@@ -840,6 +856,9 @@
       stateVars,
       stateSourceFloor: sourceFloor,
       userDemand: String(userDemand || '').trim(),
+      slotGroupId: normalizedSlotGroupId,
+      targetTextOverride: normalizedTargetTextOverride,
+      isOverrideSlot: effectiveIsOverrideSlot,
       cardBundle,
     };
 

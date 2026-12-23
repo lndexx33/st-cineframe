@@ -1,5 +1,5 @@
 /**
- * 绘幕 (CineFrame) v2.1.6 纯前端本地运行时网关
+ * 绘幕 (CineFrame) v2.1.7 纯前端本地运行时网关
  *
  * 职责：
  * - 无服务端插件时在浏览器侧提供与 server-plugin/index.js 100% 对齐的 26+ API 路由与内存事件总线
@@ -8,7 +8,7 @@
  * - NAI / ComfyUI / LLM 首选浏览器直连，遇 CORS TypeError 自动降级走 ST 原生代理端点
  */
 
-import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.6';
+import { createBrowserCineframeCore, MiniBuffer } from './vendor/cineframe-core.bundle.js?v=2.1.7';
 
 const IDB_NAME = 'cineframe_standalone_v1';
 const IDB_STORE = 'files';
@@ -31,7 +31,7 @@ const STATIC_ASSETS = [
 const STANDALONE_PLUGIN_INFO = {
   id: 'cineframe',
   name: '绘幕 (CineFrame)',
-  version: '2.1.6',
+  version: '2.1.7',
   description: 'SillyTavern 免后端纯前端四步视觉导演与 NAI/ComfyUI 同源生图扩展',
   mode: 'standalone',
 };

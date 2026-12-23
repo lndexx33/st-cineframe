@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) 酒馆内版本检查、更新日志展示与一键热更/免输网址重装控制器
  */
-import { svgIcon } from './icons.js?v=2.1.6';
-import { OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.6';
+import { svgIcon } from './icons.js?v=2.1.7';
+import { OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.7';
 import {
   CLIENT_VERSION,
   applyAtomicTheme,
@@ -14,7 +14,7 @@ import {
   resolveEffectiveTheme,
   showModalWithGuard,
   wireLightDismissFallback,
-} from './shared.js?v=2.1.6';
+} from './shared.js?v=2.1.7';
 
 export { compareSemver };
 

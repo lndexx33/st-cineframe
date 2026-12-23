@@ -1,1 +1,1 @@
-import './client-extension/index.js?v=2.1.6';
+import './client-extension/index.js?v=2.1.7';

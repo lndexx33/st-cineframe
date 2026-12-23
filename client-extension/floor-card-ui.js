@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) 楼层画框、四步步进骨架屏、审片/单步重跑抽屉与全屏对比灯箱 (v2.0)
  */
-import { svgIcon } from './icons.js?v=2.1.6';
-import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.6';
+import { svgIcon } from './icons.js?v=2.1.7';
+import { CARD_SHADOW_CSS, OVERLAY_SHADOW_CSS } from './styles.js?v=2.1.7';
 import {
   QUICK_PATCH_CHIPS,
   SHOT_PRESETS,
@@ -10,6 +10,7 @@ import {
   escapeHtml,
   getCtx,
   isHostMvuExtraAnalysisRunning,
+  parseDeclarativeSlotOptions,
   previewSdxlPromptFromTracks,
   resetDialogLightDismiss,
   resolveEffectiveTheme,
@@ -17,7 +18,7 @@ import {
   showModalWithGuard,
   slotMatchesGroupId,
   wireLightDismissFallback,
-} from './shared.js?v=2.1.6';
+} from './shared.js?v=2.1.7';
 
 export const ANCHOR_EXCLUDE_SELECTOR = [
   '.cf-illust-host',
@@ -35,6 +36,7 @@ export const ANCHOR_EXCLUDE_SELECTOR = [
   '[data-zb-dm-board="1"]',
   '[data-zb-dm-band="1"]',
   '[data-cf-slot-portal]',
+  '[data-cf-slot]',
   'style',
   'script',
   'details',
@@ -58,6 +60,7 @@ const TRAILING_FRONTEND_SELECTOR = [
   '[data-zb-dm-board="1"]',
   '[data-zb-dm-band="1"]',
   '[data-cf-slot-portal]',
+  '[data-cf-slot]',
   'iframe',
   'pre',
   'style',
@@ -76,6 +79,7 @@ const FRONTEND_DESCENDANT_SELECTOR = [
   '[data-zb-dm-board="1"]',
   '[data-zb-dm-band="1"]',
   '[data-cf-slot-portal]',
+  '[data-cf-slot]',
   'iframe',
   'pre',
 ].join(', ');
@@ -317,7 +321,7 @@ export function findAnchorTarget(mesTextEl, anchorQuote, anchorFingerprint) {
     .filter((el) => {
       if (isAnchorExcludedWithin(el, mesTextEl)) return false;
       if (hasMatchingAncestorWithin(el, mesTextEl, 'td, th, summary')) return false;
-      if (el.querySelector('button, iframe, pre, .TH-render, .xiaobaix-iframe-wrapper, [data-qy-mount], [data-st-ui], [data-zb-forum="1"], [data-zb-dm-board="1"], [data-zb-dm-band="1"], [data-cf-slot-portal]')) return false;
+      if (el.querySelector('button, iframe, pre, .TH-render, .xiaobaix-iframe-wrapper, [data-qy-mount], [data-st-ui], [data-zb-forum="1"], [data-zb-dm-board="1"], [data-zb-dm-band="1"], [data-cf-slot-portal], [data-cf-slot]')) return false;
       if (el.tagName === 'DIV' && el.querySelector('p, blockquote, li, table, details')) return false;
       return (el.textContent || '').trim().length >= 6;
     });
@@ -718,12 +722,50 @@ export function collectReviewEdits(root, origStoryboard, origCharCaptions, origE
   };
 }
 
+export function collectDeclarativePortals(mesTextEl) {
+  if (!mesTextEl || typeof mesTextEl.querySelectorAll !== 'function') return [];
+  const nodes = Array.from(mesTextEl.querySelectorAll('[data-cf-slot], [data-cf-slot-portal]'));
+  const results = [];
+  let emptyAutoSeq = 0;
+  for (const el of nodes) {
+    if (!el || typeof el.hasAttribute !== 'function') continue;
+    const hasNew = el.hasAttribute('data-cf-slot');
+    const rawNew = hasNew ? String(el.getAttribute('data-cf-slot') ?? '').trim() : '';
+    const rawLegacy = el.hasAttribute('data-cf-slot-portal') ? String(el.getAttribute('data-cf-slot-portal') ?? '').trim() : '';
+    let autoIndex = 1;
+    if (hasNew && !rawNew && !rawLegacy) {
+      emptyAutoSeq += 1;
+      autoIndex = emptyAutoSeq;
+    }
+    const options = parseDeclarativeSlotOptions(el, { mesTextEl, autoIndex });
+    if (options && options.slotGroupId) {
+      results.push({ portalEl: el, options });
+    }
+  }
+  return results;
+}
+
+export function findSlotPortalEntry(mesTextEl, slotGroupId) {
+  const gid = String(slotGroupId || '').trim();
+  if (!mesTextEl || !gid) return null;
+  const portals = collectDeclarativePortals(mesTextEl);
+  return portals.find((entry) => entry.options.slotGroupId === gid) || null;
+}
+
+export function findSlotPortal(mesTextEl, slotGroupId) {
+  return findSlotPortalEntry(mesTextEl, slotGroupId)?.portalEl || null;
+}
+
 export function createFloorCardManager(deps) {
   const {
     getState,
     getPrefs,
     getActiveEngine,
     onTriggerDraw,
+    onDrawDeclarativeSlot,
+    onCancelJob,
+    onRetrySlotError,
+    onDismissSlotError,
     onRerollFromStep3,
     onRerollFromStep4,
     onRerollSeed,
@@ -731,6 +773,7 @@ export function createFloorCardManager(deps) {
     onSetActiveVersion,
     onDeleteVersion,
     onMvuSkippedReconcile,
+    onAfterReconcile,
     showToast,
   } = deps;
 
@@ -1048,7 +1091,23 @@ export function createFloorCardManager(deps) {
     });
   }
 
-  function renderSlotHost(host, mesId, swipeId, slot) {
+  function formatSlotJobStepLabel(job) {
+    if (!job) return '正在准备绘幕...';
+    if (job.status === 'paused_step2') return '已完成分镜，等待审片确认';
+    if (job.status === 'paused_step3') return '已完成词条扩充，等待审片确认';
+    const rawMsg = String(job.message || '').replace(/^[\u2300-\u27BF\u{1F300}-\u{1FAFF}\uFE0F\u200D\s]+/u, '').trim();
+    if (rawMsg) return rawMsg;
+    const stepMap = {
+      0: '等待变量解析...',
+      1: '① 认卡挂书...',
+      2: '② 撰写分镜...',
+      3: '③ 扩充词条...',
+      4: '④ 出图中...',
+    };
+    return stepMap[Number(job.step) || 1] || '正在生成插图...';
+  }
+
+  function renderSlotHost(host, mesId, swipeId, slot, renderOpts = {}) {
     applyAtomicTheme(currentThemeAttr(), [host]);
     const root = host.shadowRoot.querySelector('.cf-card-mount');
     const { versions, activeIdx, activeVer } = resolveSlotVersions(slot);
@@ -1058,6 +1117,10 @@ export function createFloorCardManager(deps) {
       return;
     }
 
+    const uiMode = host.dataset.cfVariant === 'embedded'
+      ? (renderOpts.uiMode || host.dataset.cfUi || 'full')
+      : 'full';
+    const runningJob = renderOpts.runningJob || null;
     const drawerKey = `${mesId}:${swipeId}:${slot.slotGroupId}`;
     const isDrawerOpen = openDrawerKeys.has(drawerKey);
     const isPatchOpen = openPatchBarKeys.has(drawerKey);
@@ -1066,26 +1129,56 @@ export function createFloorCardManager(deps) {
     const engineLabel = activeVer.engine === 'comfyui' ? 'ComfyUI' : 'NovelAI';
     const safeImg = safeImageUrl(activeVer.imageUrl);
 
-    root.innerHTML = `
-      <article class="cf-card" aria-label="绘幕插图画框">
-        <div class="cf-media-wrap" data-cf-act="zoom-media" role="button" tabindex="0" aria-label="点击打开全屏对比灯箱">
-          <img class="cf-media-img" src="${escapeHtml(safeImg)}" alt="剧情插图" loading="lazy"${safeImg ? '' : ' hidden'} />
-          <div class="cf-media-fallback" data-cf-media-fallback${safeImg ? ' hidden' : ''}>
-            ${svgIcon('alert', { size: 22 })}
-            <div class="cf-media-fallback-title">图片文件已缺失或已被清理</div>
-            <div class="cf-meta">可重绘本帧或移除此失效版本</div>
-            <div class="cf-cluster">
-              <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-act="reroll-broken">
-                ${svgIcon('refresh', { size: 13 })}<span>重绘本帧</span>
+    const topBadgesHtml = (isLegacy || runningJob)
+      ? `<div class="cf-media-top-badges">
+          ${isLegacy ? '<span class="cf-glass-pill">历史存档</span>' : ''}
+          ${runningJob ? `<span class="cf-glass-pill"><span class="cf-dot is-accent" aria-hidden="true"></span><span>${escapeHtml(formatSlotJobStepLabel(runningJob))}</span></span>` : ''}
+        </div>`
+      : '';
+
+    const compactToolsHtml = uiMode === 'compact'
+      ? `<div class="cf-compact-tools">
+          ${versions.length > 1 ? `
+            <div class="cf-compact-ver">
+              <button type="button" class="cf-compact-btn" data-cf-act="prev-ver" aria-label="上一版本" title="上一版本">
+                ${svgIcon('chevronLeft', { size: 13 })}
               </button>
-              ${!isLegacy ? `<button type="button" class="cf-btn cf-btn--sm cf-btn--danger" data-cf-act="remove-broken-ver">
-                ${svgIcon('trash', { size: 13 })}<span>移除失效版本</span>
-              </button>` : ''}
+              <span class="cf-compact-ver-txt cf-num">${activeIdx + 1}/${versions.length}</span>
+              <button type="button" class="cf-compact-btn" data-cf-act="next-ver" aria-label="下一版本" title="下一版本">
+                ${svgIcon('chevronRight', { size: 13 })}
+              </button>
+            </div>` : ''}
+          <button type="button" class="cf-compact-btn" data-cf-act="toggle-patch" aria-expanded="${isPatchOpen}" aria-pressed="${isPatchOpen}" aria-label="微调改图" title="微调改图">
+            ${svgIcon('wand', { size: 13 })}
+          </button>
+          <button type="button" class="cf-compact-btn" data-cf-act="reroll-seed" aria-label="换 Seed 重绘" title="换种重绘（不消耗大模型）">
+            ${svgIcon('refresh', { size: 13 })}
+          </button>
+          <button type="button" class="cf-compact-btn" data-cf-act="zoom" aria-label="全屏灯箱" title="全屏放大与版本对比">
+            ${svgIcon('maximize', { size: 13 })}
+          </button>
+        </div>`
+      : '';
+
+    const patchDrawerHtml = (uiMode !== 'frameless' && isPatchOpen)
+      ? `<div class="cf-drawer" data-cf-patch-bar>
+          <div class="cf-subzone cf-stack--sm">
+            <div class="cf-cluster cf-cluster--chips">
+              ${QUICK_PATCH_CHIPS.map((c) => `<button type="button" class="cf-chip" data-cf-chip="${escapeHtml(c.text)}"><span>${escapeHtml(c.label)}</span></button>`).join('')}
+            </div>
+            <div class="cf-inline">
+              <label class="cf-sr-only" for="cf-inline-patch-${escapeHtml(slot.slotGroupId)}">输入画面微调要求</label>
+              <input id="cf-inline-patch-${escapeHtml(slot.slotGroupId)}" class="cf-input cf-grow" type="text" data-cf-patch-input placeholder="描述微调要求，例如：推近半身特写、改为黄昏暖逆光" />
+              <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-act="submit-patch">
+                ${svgIcon('send', { size: 13 })}<span>微调</span>
+              </button>
             </div>
           </div>
-          ${isLegacy ? '<div class="cf-media-top-badges"><span class="cf-glass-pill">历史存档</span></div>' : ''}
-        </div>
+        </div>`
+      : '';
 
+    const fullBarAndDrawersHtml = uiMode === 'full'
+      ? `
         <div class="cf-card-bar">
           <div class="cf-cluster">
             ${versions.length > 1 ? `
@@ -1134,21 +1227,7 @@ export function createFloorCardManager(deps) {
             </div>
           </div>` : ''}
 
-        ${isPatchOpen ? `
-          <div class="cf-drawer" data-cf-patch-bar>
-            <div class="cf-subzone cf-stack--sm">
-              <div class="cf-cluster cf-cluster--chips">
-                ${QUICK_PATCH_CHIPS.map((c) => `<button type="button" class="cf-chip" data-cf-chip="${escapeHtml(c.text)}"><span>${escapeHtml(c.label)}</span></button>`).join('')}
-              </div>
-              <div class="cf-inline">
-                <label class="cf-sr-only" for="cf-inline-patch-${escapeHtml(slot.slotGroupId)}">输入画面微调要求</label>
-                <input id="cf-inline-patch-${escapeHtml(slot.slotGroupId)}" class="cf-input cf-grow" type="text" data-cf-patch-input placeholder="描述微调要求，例如：推近半身特写、改为黄昏暖逆光" />
-                <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-act="submit-patch">
-                  ${svgIcon('send', { size: 13 })}<span>微调</span>
-                </button>
-              </div>
-            </div>
-          </div>` : ''}
+        ${patchDrawerHtml}
 
         ${isDrawerOpen ? buildReviewDrawerHtml({
           slotGroupId: slot.slotGroupId,
@@ -1157,7 +1236,30 @@ export function createFloorCardManager(deps) {
           charCaptions: activeVer.charCaptions,
           negativePrompt: activeVer.negativePrompt,
           canStep3: true,
-        }) : ''}
+        }) : ''}`
+      : patchDrawerHtml;
+
+    root.innerHTML = `
+      <article class="cf-card" aria-label="绘幕插图画框">
+        <div class="cf-media-wrap" data-cf-act="zoom-media" role="button" tabindex="0" aria-label="点击打开全屏对比灯箱">
+          <img class="cf-media-img" src="${escapeHtml(safeImg)}" alt="剧情插图" loading="lazy"${safeImg ? '' : ' hidden'} />
+          <div class="cf-media-fallback" data-cf-media-fallback${safeImg ? ' hidden' : ''}>
+            ${svgIcon('alert', { size: 22 })}
+            <div class="cf-media-fallback-title">图片文件已缺失或已被清理</div>
+            <div class="cf-meta">可重绘本帧或移除此失效版本</div>
+            <div class="cf-cluster">
+              <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-act="reroll-broken">
+                ${svgIcon('refresh', { size: 13 })}<span>重绘本帧</span>
+              </button>
+              ${!isLegacy ? `<button type="button" class="cf-btn cf-btn--sm cf-btn--danger" data-cf-act="remove-broken-ver">
+                ${svgIcon('trash', { size: 13 })}<span>移除失效版本</span>
+              </button>` : ''}
+            </div>
+          </div>
+          ${topBadgesHtml}
+          ${compactToolsHtml}
+        </div>
+        ${fullBarAndDrawersHtml}
       </article>
     `;
 
@@ -1173,11 +1275,11 @@ export function createFloorCardManager(deps) {
     const zoomMediaEl = root.querySelector('[data-cf-act="zoom-media"]');
     const openZoom = () => openLightboxForSlot({ mesId, swipeId, slotGroupId: slot.slotGroupId, versionId: activeVer.id });
     zoomMediaEl?.addEventListener('click', (e) => {
-      if (e.target?.closest?.('[data-cf-media-fallback], button')) return;
+      if (e.target?.closest?.('[data-cf-media-fallback], button, .cf-compact-tools')) return;
       openZoom();
     });
     zoomMediaEl?.addEventListener('keydown', (e) => {
-      if (e.target?.closest?.('[data-cf-media-fallback], button')) return;
+      if (e.target?.closest?.('[data-cf-media-fallback], button, .cf-compact-tools')) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         openZoom();
@@ -1213,16 +1315,21 @@ export function createFloorCardManager(deps) {
       ));
     });
 
+    const rerenderSelf = () => {
+      host.dataset.cfRenderSig = computeSlotRenderSig(slot, mesId, swipeId, uiMode, runningJob);
+      renderSlotHost(host, mesId, swipeId, slot, renderOpts);
+    };
+
     root.querySelector('[data-cf-act="toggle-patch"]')?.addEventListener('click', () => {
       if (openPatchBarKeys.has(drawerKey)) openPatchBarKeys.delete(drawerKey);
       else openPatchBarKeys.add(drawerKey);
-      renderSlotHost(host, mesId, swipeId, slot);
+      rerenderSelf();
     });
 
     root.querySelector('[data-cf-act="toggle-drawer"]')?.addEventListener('click', () => {
       if (openDrawerKeys.has(drawerKey)) openDrawerKeys.delete(drawerKey);
       else openDrawerKeys.add(drawerKey);
-      renderSlotHost(host, mesId, swipeId, slot);
+      rerenderSelf();
     });
 
     root.querySelector('[data-cf-act="prev-ver"]')?.addEventListener('click', () => {
@@ -1240,12 +1347,12 @@ export function createFloorCardManager(deps) {
     root.querySelector('[data-cf-act="ask-del-ver"]')?.addEventListener('click', () => {
       if (confirmDeleteMap.get(drawerKey) === activeVer.id) confirmDeleteMap.delete(drawerKey);
       else confirmDeleteMap.set(drawerKey, activeVer.id);
-      renderSlotHost(host, mesId, swipeId, slot);
+      rerenderSelf();
     });
 
     root.querySelector('[data-cf-act="cancel-del-ver"]')?.addEventListener('click', () => {
       confirmDeleteMap.delete(drawerKey);
-      renderSlotHost(host, mesId, swipeId, slot);
+      rerenderSelf();
     });
 
     const confirmDelBtn = root.querySelector('[data-cf-act="confirm-del-ver"]');
@@ -1256,7 +1363,7 @@ export function createFloorCardManager(deps) {
       ));
     });
 
-    if (isPatchOpen) {
+    if (uiMode !== 'frameless' && isPatchOpen) {
       const inp = root.querySelector('[data-cf-patch-input]');
       const submitBtn = root.querySelector('[data-cf-act="submit-patch"]');
       root.querySelectorAll('[data-cf-chip]').forEach((chip) => {
@@ -1281,7 +1388,7 @@ export function createFloorCardManager(deps) {
         }
         const dispatched = runWithActionLock(`patch:${mesId}:${swipeId}:${slot.slotGroupId}`, submitBtn, () => {
           openPatchBarKeys.delete(drawerKey);
-          renderSlotHost(host, mesId, swipeId, slot);
+          rerenderSelf();
           return onPatchImage?.({
             mesId,
             swipeId,
@@ -1301,7 +1408,7 @@ export function createFloorCardManager(deps) {
       });
     }
 
-    if (isDrawerOpen) {
+    if (uiMode === 'full' && isDrawerOpen) {
       wireReviewDrawerEvents(root, {
         mesId,
         swipeId,
@@ -1338,12 +1445,14 @@ export function createFloorCardManager(deps) {
     btn.classList.toggle('is-busy', Boolean(hasBusyJob));
   }
 
-  function computeSlotRenderSig(slot, mesId, swipeId) {
+  function computeSlotRenderSig(slot, mesId, swipeId, uiMode = 'full', runningJob = null) {
     const drawerKey = `${mesId}:${swipeId}:${slot.slotGroupId}`;
     const { versions, activeVer } = resolveSlotVersions(slot);
     const verSig = versions.map((v) => `${v.id || ''}:${v.imageUrl || ''}:${v.seed ?? ''}`).join('|');
+    const jobSig = runningJob ? `${runningJob.jobId}:${runningJob.step}:${runningJob.status}:${runningJob.message || ''}` : '';
     return [
       slot.slotGroupId,
+      uiMode,
       slot.activeVersionId || '',
       activeVer?.id || '',
       activeVer?.imageUrl || '',
@@ -1351,6 +1460,7 @@ export function createFloorCardManager(deps) {
       openDrawerKeys.has(drawerKey) ? 'D1' : 'D0',
       openPatchBarKeys.has(drawerKey) ? 'P1' : 'P0',
       confirmDeleteMap.get(drawerKey) || '',
+      jobSig,
       verSig,
     ].join('::');
   }
@@ -1371,21 +1481,25 @@ export function createFloorCardManager(deps) {
     return true;
   }
 
-  function findSlotPortal(mesTextEl, slotGroupId) {
-    const gid = String(slotGroupId || '').trim();
-    if (!mesTextEl || !gid) return null;
-    return Array.from(mesTextEl.querySelectorAll('[data-cf-slot-portal]'))
-      .find((el) => String(el.getAttribute('data-cf-slot-portal') || '').trim() === gid) || null;
+  function hasPortalDirectFallbackImage(portalEl) {
+    if (!portalEl) return false;
+    const directChildren = Array.isArray(portalEl.children) || portalEl.children?.[Symbol.iterator]
+      ? Array.from(portalEl.children)
+      : [];
+    const candidates = directChildren.length > 0
+      ? directChildren
+      : Array.from(portalEl.querySelectorAll?.(':scope > img') || []);
+    return candidates.some((el) => isPortalFallbackCandidateImg(el));
   }
 
   function isHostOwnedByPortal(hostEl, portalEl) {
     if (!hostEl || !portalEl) return false;
     if (typeof hostEl.closest === 'function') {
-      return hostEl.closest('[data-cf-slot-portal]') === portalEl;
+      return hostEl.closest('[data-cf-slot], [data-cf-slot-portal]') === portalEl;
     }
     let cur = hostEl.parentElement;
     while (cur) {
-      if (cur.getAttribute?.('data-cf-slot-portal') != null) {
+      if (cur.getAttribute?.('data-cf-slot') != null || cur.getAttribute?.('data-cf-slot-portal') != null) {
         return cur === portalEl;
       }
       cur = cur.parentElement;
@@ -1476,8 +1590,123 @@ export function createFloorCardManager(deps) {
     portalFallbackBackupMap.delete(portalEl);
   }
 
+  function renderPortalStateHost(host, mesId, swipeId, portalEl, slotOpts, stateInfo) {
+    applyAtomicTheme(currentThemeAttr(), [host]);
+    const root = host.shadowRoot.querySelector('.cf-card-mount');
+    const kind = stateInfo.kind; // 'running' | 'error' | 'empty' | 'empty-fallback'
+    host.dataset.cfVariant = 'embedded';
+    host.dataset.cfUi = slotOpts.uiMode || 'compact';
+    host.dataset.cfState = kind;
+    host.dataset.cfMountMode = 'portal';
+
+    const aspectStyle = slotOpts.ratioPreset?.aspectCss
+      ? ` style="--cf-slot-aspect:${escapeHtml(slotOpts.ratioPreset.aspectCss)}"`
+      : '';
+
+    if (kind === 'running') {
+      const stepLabel = formatSlotJobStepLabel(stateInfo.job);
+      const isPaused = Boolean(stateInfo.job?.status?.startsWith?.('paused'));
+      root.innerHTML = `
+        <p class="cf-sr-only" role="status">${escapeHtml(stepLabel)}</p>
+        <div class="cf-slot-skel" aria-busy="true"${aspectStyle}>
+          <div class="cf-slot-skel-bars" aria-hidden="true">
+            <div class="cf-slot-skel-bar is-w85"></div>
+            <div class="cf-slot-skel-bar is-w62"></div>
+            <div class="cf-slot-skel-bar is-w40"></div>
+          </div>
+          <div class="cf-slot-skel-foot">
+            <span class="cf-slot-skel-status">
+              <span class="cf-dot ${isPaused ? 'is-warn' : 'is-accent'}" aria-hidden="true"></span>
+              <span class="cf-truncate">${escapeHtml(stepLabel)}</span>
+            </span>
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-act="cancel-slot-job">
+              ${svgIcon('close', { size: 12 })}<span>取消</span>
+            </button>
+          </div>
+        </div>
+      `;
+      root.querySelector('[data-cf-act="cancel-slot-job"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (stateInfo.job?.jobId) {
+          onCancelJob?.(stateInfo.job.jobId);
+        }
+      });
+      return;
+    }
+
+    if (kind === 'error') {
+      const errMsg = String(stateInfo.errItem?.message || '插图生成失败');
+      root.innerHTML = `
+        <div class="cf-slot-err" role="alert">
+          <div class="cf-slot-err-head">
+            ${svgIcon('alert', { size: 15 })}
+            <span>${escapeHtml(errMsg)}</span>
+          </div>
+          <div class="cf-cluster">
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-act="retry-slot-err">
+              ${svgIcon('refresh', { size: 12 })}<span>重试</span>
+            </button>
+            <button type="button" class="cf-btn cf-btn--sm cf-btn--ghost" data-cf-act="dismiss-slot-err">关闭</button>
+          </div>
+        </div>
+      `;
+      root.querySelector('[data-cf-act="retry-slot-err"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (stateInfo.errItem) {
+          onRetrySlotError?.(stateInfo.errItem);
+        } else {
+          onDrawDeclarativeSlot?.({ mesId, swipeId, slotOpts, portalEl });
+        }
+      });
+      root.querySelector('[data-cf-act="dismiss-slot-err"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (stateInfo.errItem?.key) {
+          onDismissSlotError?.(stateInfo.errItem.key);
+        }
+      });
+      return;
+    }
+
+    if (kind === 'empty-fallback') {
+      if (portalEl && typeof globalThis.getComputedStyle === 'function') {
+        try {
+          if (globalThis.getComputedStyle(portalEl).position === 'static') {
+            portalEl.style.position = 'relative';
+            portalEl.dataset.cfPortalPositioned = '1';
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      root.innerHTML = `
+        <button type="button" class="cf-slot-empty-pill" data-cf-act="draw-slot-empty" aria-label="${escapeHtml(slotOpts.label)}">
+          ${svgIcon('brush', { size: 13 })}
+          <span>绘制插图</span>
+        </button>
+      `;
+      root.querySelector('[data-cf-act="draw-slot-empty"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onDrawDeclarativeSlot?.({ mesId, swipeId, slotOpts, portalEl });
+      });
+      return;
+    }
+
+    root.innerHTML = `
+      <button type="button" class="cf-slot-empty-card" data-cf-act="draw-slot-empty"${aspectStyle} aria-label="${escapeHtml(slotOpts.label)}">
+        <span class="cf-slot-empty-icon">${svgIcon('brush', { size: 18 })}</span>
+        <span class="cf-slot-empty-title">${escapeHtml(slotOpts.label)}</span>
+        ${slotOpts.ratioPreset?.label ? `<span class="cf-badge">${escapeHtml(slotOpts.ratioPreset.label)}</span>` : ''}
+      </button>
+    `;
+    root.querySelector('[data-cf-act="draw-slot-empty"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onDrawDeclarativeSlot?.({ mesId, swipeId, slotOpts, portalEl });
+    });
+  }
+
   function mountHostInMessage(mesTextEl, host, anchorQuote, anchorFingerprint, slotGroupId = '') {
-    const portalEl = findSlotPortal(mesTextEl, slotGroupId || host.dataset.cfSlotId);
+    const portalEntry = findSlotPortalEntry(mesTextEl, slotGroupId || host.dataset.cfSlotId);
+    const portalEl = portalEntry?.portalEl || null;
     if (portalEl) {
       cleanupPortalFallbackImages(portalEl);
       if (host.parentElement !== portalEl) {
@@ -1485,11 +1714,15 @@ export function createFloorCardManager(deps) {
       }
       host.dataset.cfMountMode = 'portal';
       host.dataset.cfVariant = 'embedded';
+      host.dataset.cfUi = portalEntry.options?.uiMode || 'full';
       portalEl.setAttribute('data-cf-portal-filled', '1');
       return;
     }
     if (host.dataset.cfVariant === 'embedded') {
       host.removeAttribute('data-cf-variant');
+    }
+    if (host.dataset.cfUi) {
+      host.removeAttribute('data-cf-ui');
     }
     const insertPos = getPrefs().insertPosition || 'anchor';
     if (insertPos === 'bottom') {
@@ -1525,9 +1758,12 @@ export function createFloorCardManager(deps) {
 
   function ensureHostClearOfTrailingFrontend(mesTextEl, host, allowRelocateAfterBoundary = false) {
     if (!mesTextEl || !host || !host.isConnected) return;
+    const parentEl = host.parentElement;
     const parentIsPortal = Boolean(
-      host.parentElement?.hasAttribute?.('data-cf-slot-portal')
-      ?? (host.parentElement?.getAttribute?.('data-cf-slot-portal') != null),
+      parentEl?.hasAttribute?.('data-cf-slot')
+      || parentEl?.hasAttribute?.('data-cf-slot-portal')
+      || parentEl?.getAttribute?.('data-cf-slot') != null
+      || parentEl?.getAttribute?.('data-cf-slot-portal') != null,
     );
     if (host.dataset.cfMountMode === 'portal' && parentIsPortal) {
       return;
@@ -1584,15 +1820,42 @@ export function createFloorCardManager(deps) {
         const mesTextEl = mesEl.querySelector('.mes_text');
         if (!mesTextEl) continue;
 
+        const declarativePortals = collectDeclarativePortals(mesTextEl);
+        const portalBySlotId = new Map();
+        for (const entry of declarativePortals) {
+          if (!portalBySlotId.has(entry.options.slotGroupId)) {
+            portalBySlotId.set(entry.options.slotGroupId, entry);
+          }
+        }
+
         const slots = collectDisplaySlotsForSwipe(mes, swipeId, mesId);
-        // v2.1.2 规则 1：楼层 .mes_text 仅挂载已出图完成的最终画框（slot），不插入 job/err 节点
-        const desiredKeys = new Set(slots.map((s) => `slot:${s.slotGroupId}`));
+        const filledSlotIds = new Set();
+        const desiredSlotKeys = new Set();
+        for (const s of slots) {
+          const { activeVer } = resolveSlotVersions(s);
+          if (activeVer) {
+            desiredSlotKeys.add(`slot:${s.slotGroupId}`);
+            filledSlotIds.add(String(s.slotGroupId || '').trim());
+          }
+        }
+
+        const desiredPortalStateEntries = [];
+        const desiredPortalStateKeys = new Set();
+        for (const [slotId, entry] of portalBySlotId.entries()) {
+          if (filledSlotIds.has(slotId)) continue;
+          if (entry.options.placeholderMode !== 'auto') continue;
+          desiredPortalStateKeys.add(`portal-state:${slotId}`);
+          desiredPortalStateEntries.push(entry);
+        }
 
         const existingHosts = Array.from(mesTextEl.querySelectorAll(':scope .cf-illust-host'));
         const hostMap = new Map();
         for (const h of existingHosts) {
-          const k = `${h.dataset.cfKind}:${String(h.dataset.cfSlotId || '').trim()}`;
-          if (h.dataset.cfKind !== 'slot' || h.dataset.cfSwipeId !== String(swipeId) || !desiredKeys.has(k) || hostMap.has(k)) {
+          const kind = h.dataset.cfKind;
+          const k = `${kind}:${String(h.dataset.cfSlotId || '').trim()}`;
+          const validKind = (kind === 'slot' && desiredSlotKeys.has(k))
+            || (kind === 'portal-state' && desiredPortalStateKeys.has(k));
+          if (!validKind || h.dataset.cfSwipeId !== String(swipeId) || hostMap.has(k)) {
             h.remove();
           } else {
             hostMap.set(k, h);
@@ -1612,22 +1875,39 @@ export function createFloorCardManager(deps) {
             st.dirtyHosts.delete(dirtyKey);
             continue;
           }
-          const sig = computeSlotRenderSig(slot, mesId, swipeId);
+          const portalEntry = portalBySlotId.get(String(slot.slotGroupId || '').trim()) || null;
+          const portalEl = portalEntry?.portalEl || null;
+          const uiMode = portalEntry ? (portalEntry.options.uiMode || 'full') : 'full';
+          const runningJob = portalEl
+            ? (jobs.find((j) => (j.status === 'running' || j.status?.startsWith?.('paused'))
+              && slotMatchesGroupId({ slotGroupId: j.slotGroupId || '' }, slot.slotGroupId)) || null)
+            : null;
+          const sig = computeSlotRenderSig(slot, mesId, swipeId, uiMode, runningJob);
+          const sb = extractStoryboardView(activeVer.storyboard);
+          const anchorQuote = slot.anchorText || sb.anchor_quote || '';
+
           if (!host || !host.isConnected) {
             host = createShadowHost('slot', mesId, swipeId, slot.slotGroupId);
+            if (portalEl) {
+              host.dataset.cfVariant = 'embedded';
+              host.dataset.cfUi = uiMode;
+            }
             host.dataset.cfRenderSig = sig;
-            renderSlotHost(host, mesId, swipeId, slot);
-            const sb = extractStoryboardView(activeVer.storyboard);
-            mountHostInMessage(mesTextEl, host, slot.anchorText || sb.anchor_quote, slot.anchorFingerprint, slot.slotGroupId);
+            renderSlotHost(host, mesId, swipeId, slot, { uiMode, runningJob });
+            mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint, slot.slotGroupId);
             st.dirtyHosts.delete(dirtyKey);
           } else {
+            if (portalEl) {
+              host.dataset.cfVariant = 'embedded';
+              host.dataset.cfUi = uiMode;
+            } else {
+              host.removeAttribute('data-cf-variant');
+              host.removeAttribute('data-cf-ui');
+            }
             if (host.dataset.cfRenderSig !== sig || st.dirtyHosts.has(dirtyKey)) {
               host.dataset.cfRenderSig = sig;
-              renderSlotHost(host, mesId, swipeId, slot);
+              renderSlotHost(host, mesId, swipeId, slot, { uiMode, runningJob });
             }
-            const sb = extractStoryboardView(activeVer.storyboard);
-            const anchorQuote = slot.anchorText || sb.anchor_quote || '';
-            const portalEl = findSlotPortal(mesTextEl, slot.slotGroupId);
             if (portalEl) {
               cleanupPortalFallbackImages(portalEl);
               if (host.parentElement !== portalEl || host.dataset.cfMountMode !== 'portal' || host.dataset.cfVariant !== 'embedded') {
@@ -1638,6 +1918,7 @@ export function createFloorCardManager(deps) {
             } else {
               if (host.dataset.cfMountMode === 'portal' || host.dataset.cfVariant === 'embedded') {
                 host.removeAttribute('data-cf-variant');
+                host.removeAttribute('data-cf-ui');
                 mountHostInMessage(mesTextEl, host, anchorQuote, slot.anchorFingerprint, slot.slotGroupId);
               } else if (insertPos === 'bottom') {
                 if (host.dataset.cfMountMode !== 'bottom') {
@@ -1652,15 +1933,83 @@ export function createFloorCardManager(deps) {
           }
         }
 
-        for (const portalEl of mesTextEl.querySelectorAll('[data-cf-slot-portal]')) {
+        // 声明式内嵌槽位未成图三态（running / error / empty）
+        for (const entry of desiredPortalStateEntries) {
+          const { portalEl, options } = entry;
+          const slotId = options.slotGroupId;
+          const stateKey = `portal-state:${slotId}`;
+          const activeJob = jobs.find(
+            (j) => (j.status === 'running' || j.status?.startsWith?.('paused'))
+              && slotMatchesGroupId({ slotGroupId: j.slotGroupId || '' }, slotId),
+          ) || null;
+          const errKey = `${mesId}:${swipeId}:${slotId || 'main'}`;
+          const errItem = st.inlineErrors?.get?.(errKey) || null;
+
+          let stateKind = 'empty';
+          if (activeJob) {
+            stateKind = 'running';
+            cleanupPortalFallbackImages(portalEl);
+          } else if (errItem) {
+            stateKind = 'error';
+            cleanupPortalFallbackImages(portalEl);
+          } else {
+            restorePortalFallbackImages(portalEl);
+            if (hasPortalDirectFallbackImage(portalEl)) {
+              stateKind = 'empty-fallback';
+            }
+          }
+
+          if (portalEl.getAttribute('data-cf-portal-filled') != null) {
+            portalEl.removeAttribute('data-cf-portal-filled');
+          }
+
+          const stateSig = [
+            stateKind,
+            options.uiMode,
+            options.label,
+            options.ratioPreset?.aspectCss || '',
+            options.ratioPreset?.label || '',
+            activeJob ? `${activeJob.jobId}:${activeJob.status}:${activeJob.step}:${activeJob.message || ''}` : '',
+            errItem ? `${errItem.key}:${errItem.message || ''}` : '',
+          ].join('::');
+
+          let stateHost = hostMap.get(stateKey);
+          if (!stateHost || !stateHost.isConnected) {
+            stateHost = createShadowHost('portal-state', mesId, swipeId, slotId);
+            stateHost.dataset.cfRenderSig = stateSig;
+            renderPortalStateHost(stateHost, mesId, swipeId, portalEl, options, {
+              kind: stateKind,
+              job: activeJob,
+              errItem,
+            });
+            portalEl.appendChild(stateHost);
+          } else {
+            if (stateHost.parentElement !== portalEl) {
+              portalEl.appendChild(stateHost);
+            }
+            if (stateHost.dataset.cfRenderSig !== stateSig) {
+              stateHost.dataset.cfRenderSig = stateSig;
+              renderPortalStateHost(stateHost, mesId, swipeId, portalEl, options, {
+                kind: stateKind,
+                job: activeJob,
+                errItem,
+              });
+            }
+          }
+        }
+
+        for (const entry of declarativePortals) {
+          const portalEl = entry.portalEl;
           const hasSlotHost = Array.from(portalEl.querySelectorAll('.cf-illust-host[data-cf-kind="slot"]'))
+            .some((h) => isHostOwnedByPortal(h, portalEl));
+          const hasStateHost = Array.from(portalEl.querySelectorAll('.cf-illust-host[data-cf-kind="portal-state"]'))
             .some((h) => isHostOwnedByPortal(h, portalEl));
           if (hasSlotHost) {
             cleanupPortalFallbackImages(portalEl);
             if (portalEl.getAttribute('data-cf-portal-filled') !== '1') {
               portalEl.setAttribute('data-cf-portal-filled', '1');
             }
-          } else {
+          } else if (!hasStateHost) {
             if (portalEl.getAttribute('data-cf-portal-filled') != null) {
               portalEl.removeAttribute('data-cf-portal-filled');
             }
@@ -1681,6 +2030,11 @@ export function createFloorCardManager(deps) {
       } catch (err) {
         console.warn('[CineFrame] renderLightbox failed:', err);
       }
+    }
+    try {
+      onAfterReconcile?.();
+    } catch (err) {
+      console.warn('[CineFrame] onAfterReconcile failed:', err);
     }
   }
 

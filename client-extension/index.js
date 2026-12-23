@@ -1,8 +1,8 @@
 /**
  * 绘幕 (CineFrame) SillyTavern 前端扩展主入口
  */
-import { svgIcon } from './icons.js?v=2.1.6';
-import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.6';
+import { svgIcon } from './icons.js?v=2.1.7';
+import { FLOATING_DOCK_CSS } from './styles.js?v=2.1.7';
 import {
   AUTO_ANON_SLOT_PREFIX,
   CLIENT_VERSION,
@@ -27,21 +27,25 @@ import {
   normalizeGeneralCharacterScope,
   normalizeMaxFrames,
   normalizeWbCharacterScope,
+  parseDeclarativeSlotOptions,
   resetRuntimeModeForTests,
   resolveEffectiveTheme,
+  resolveSlotRatioPreset,
   safeImageUrl,
   slotMatchesGroupId,
   subscribeRuntimeLocalEvents,
   waitForHostMvuBeforeAutoDraw,
   waitForHostMvuExtraAnalysisSettled,
-} from './shared.js?v=2.1.6';
+} from './shared.js?v=2.1.7';
 import {
+  collectDeclarativePortals,
   collectDisplaySlotsForSwipe,
   createFloorCardManager,
   getCineframeSwipeBucket,
   getMessageSwipeId,
-} from './floor-card-ui.js?v=2.1.6';
-import { createWorkbenchManager } from './workbench-ui.js?v=2.1.6';
+  normalizeVersionRecord,
+} from './floor-card-ui.js?v=2.1.7';
+import { createWorkbenchManager } from './workbench-ui.js?v=2.1.7';
 import {
   UPDATE_FROM_VERSION_KEY,
   UPDATE_NOTIFIED_SESSION_KEY,
@@ -49,12 +53,13 @@ import {
   createUpdateModalController,
   formatUpdateVersionLabel,
   performCineFrameUpdate,
-} from './updater.js?v=2.1.6';
+} from './updater.js?v=2.1.7';
 
 const CLIENT_OWNER_TOKEN = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
   ? crypto.randomUUID()
   : `cfo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 const PAUSED_JOB_TTL_MS = 2 * 60 * 60 * 1000;
+const AUTO_EMBEDDED_SLOTS_CAP = 2;
 
 const state = {
   initialized: false,
@@ -587,6 +592,7 @@ function attachPublicSlotApi() {
   if (typeof window === 'undefined') return;
   const publicApi = {
     drawSlot,
+    getSlotState,
     hasSlotImage,
     isSlotRunning,
   };
@@ -1183,6 +1189,12 @@ function upsertResultsIntoMessage({
     if (ackJobId) {
       trackInFlightAckSave(ackJobId, savePromise);
     }
+    if (writtenCount > 0) {
+      for (const item of list) {
+        const sId = item?.slotGroupId !== undefined ? String(item.slotGroupId || '').trim() : normalizedDefaultSlotGroupId;
+        pushSlotStateToFloorIframes(resolvedMesId, swipeId, sId);
+      }
+    }
     scheduleReconcile();
     return { ok: true, writtenCount, mesId: resolvedMesId, savePromise };
   }
@@ -1218,6 +1230,7 @@ function updateJobState(localJobId, patch) {
   if (!job) return;
   Object.assign(job, patch);
   state.dirtyHosts.add(`${job.mesId}:job_${localJobId}`);
+  pushSlotStateToFloorIframes(job.mesId, job.swipeId, job.slotGroupId || '');
   scheduleReconcile();
   workbenchMgr?.renderIfOpen?.();
 }
@@ -1623,6 +1636,7 @@ async function executePipeline({
   forceNew = false,
   isAuto = false,
   autoDedupKey = '',
+  skipPreMvuWait = false,
   pauseModeOverride = undefined,
   isSandbox = false,
   sandboxContext = null,
@@ -1708,8 +1722,8 @@ async function executePipeline({
   const initialSwipeId = Number.isInteger(swipeId)
     ? swipeId
     : (initialMes ? getMessageSwipeId(initialMes) : 0);
-  const mvuRunningAtStart = !isSandbox && isHostMvuExtraAnalysisRunning();
-  const shouldWaitMvuPre = !isSandbox && initialMesId >= 0 && (
+  const mvuRunningAtStart = !isSandbox && !skipPreMvuWait && isHostMvuExtraAnalysisRunning();
+  const shouldWaitMvuPre = !isSandbox && !skipPreMvuWait && initialMesId >= 0 && (
     Boolean(isAuto)
       ? (mvuRunningAtStart || isHostMvuExtraAnalysisConfigured(ctx))
       : mvuRunningAtStart
@@ -1781,6 +1795,7 @@ async function executePipeline({
     if (!shouldWaitMvuPre) {
       showToast(startMessages[startStep] || startMessages[1], 'info');
     }
+    pushSlotStateToFloorIframes(initialMesId, initialSwipeId, slotGroupId || '');
     floorCardMgr?.reconcileAllMessages();
     updateFloatingDockUI();
     workbenchMgr?.renderIfOpen?.();
@@ -1833,7 +1848,9 @@ async function executePipeline({
       job.targetUid = postWaitUid;
       if (autoDedupKey && postWaitUid) {
         const slotSuffix = slotGroupId ? `:${slotGroupId}` : '';
-        const uidDedupKey = `${expectedChatId}:${postWaitUid}:${postWaitSwipeId}${slotSuffix}`;
+        const uidDedupKey = autoDedupKey.startsWith('slot_auto:')
+          ? `slot_auto:${expectedChatId}:${postWaitUid}:${postWaitSwipeId}:${slotGroupId}`
+          : `${expectedChatId}:${postWaitUid}:${postWaitSwipeId}${slotSuffix}`;
         state.autoDrawnKeys.add(uidDedupKey);
         autoDedupKeys.add(uidDedupKey);
         if (autoDedupKey !== uidDedupKey) {
@@ -2194,6 +2211,9 @@ async function executePipeline({
 
     state.activeJobs.delete(localJobId);
     if (job.serverJobId) state.serverJobMap.delete(job.serverJobId);
+    if (!isSandbox && targetMesId >= 0) {
+      pushSlotStateToFloorIframes(targetMesId, targetSwipeId, slotGroupId || '');
+    }
     scheduleReconcile();
     workbenchMgr?.renderIfOpen?.();
     return { ok: true };
@@ -2341,6 +2361,7 @@ async function executePipeline({
           ...(shouldPersistMaxFramesOverride ? { maxFramesOverride: effectiveMaxFrames } : {}),
         },
       });
+      pushSlotStateToFloorIframes(liveMesId, targetSwipeId, slotGroupId || '');
     }
     scheduleReconcile();
     workbenchMgr?.renderIfOpen?.();
@@ -2450,23 +2471,154 @@ function isSlotRunning(mesId, swipeId, slotGroupId = '') {
   return running;
 }
 
-async function drawSlot({
-  mesId,
-  swipeId,
-  slotGroupId = '',
-  userDemand = '',
-  targetTextOverride = '',
-  sizeModeOverride = '',
-  widthOverride = 0,
-  heightOverride = 0,
-  characterScopeOverride = '',
-  characterScope = '',
-  maxFramesOverride = 0,
-  maxFrames = 0,
-  isAuto = false,
-  forceNew = false,
-  autoDedupKey = '',
-} = {}) {
+function normalizeDrawSlotArgs(slotOrOpts, textArg, extraOpts) {
+  let opts;
+  if (typeof slotOrOpts === 'string') {
+    if (typeof textArg === 'string') {
+      opts = {
+        ...(extraOpts && typeof extraOpts === 'object' ? extraOpts : {}),
+        slotGroupId: slotOrOpts,
+        targetTextOverride: textArg,
+      };
+    } else if (textArg && typeof textArg === 'object') {
+      opts = { ...textArg, slotGroupId: slotOrOpts };
+    } else {
+      opts = { slotGroupId: slotOrOpts };
+    }
+  } else {
+    opts = slotOrOpts && typeof slotOrOpts === 'object' ? { ...slotOrOpts } : {};
+  }
+
+  if (opts.slotGroupId === undefined && opts.slotId !== undefined) {
+    opts.slotGroupId = opts.slotId;
+  }
+  if (opts.targetTextOverride === undefined && opts.text !== undefined) {
+    opts.targetTextOverride = opts.text;
+  }
+  if (opts.userDemand === undefined && opts.demand !== undefined) {
+    opts.userDemand = opts.demand;
+  }
+  if (opts.characterScopeOverride === undefined && opts.characterScope === undefined && opts.scope !== undefined) {
+    opts.characterScopeOverride = opts.scope;
+  }
+  if (opts.ratio !== undefined && String(opts.ratio || '').trim()) {
+    const preset = resolveSlotRatioPreset(opts.ratio);
+    if (preset) {
+      if (!String(opts.sizeModeOverride || '').trim()) {
+        opts.sizeModeOverride = preset.sizeModeOverride;
+      }
+      if (!(Number(opts.widthOverride) > 0)) {
+        opts.widthOverride = preset.widthOverride;
+      }
+      if (!(Number(opts.heightOverride) > 0)) {
+        opts.heightOverride = preset.heightOverride;
+      }
+    }
+  }
+  return opts;
+}
+
+function normalizeGetSlotStateArgs(slotIdOrOpts, maybeOpts) {
+  if (typeof slotIdOrOpts === 'string') {
+    return {
+      ...(maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {}),
+      slotGroupId: slotIdOrOpts,
+    };
+  }
+  if (slotIdOrOpts && typeof slotIdOrOpts === 'object') {
+    return { ...slotIdOrOpts };
+  }
+  return {};
+}
+
+function getSlotState(slotIdOrOpts, maybeOpts) {
+  const opts = normalizeGetSlotStateArgs(slotIdOrOpts, maybeOpts);
+  const slotId = String(opts.slotGroupId ?? opts.slotId ?? '').trim();
+  const { targetMesId, mes, effectiveSwipeId } = resolveFloorAndSwipe(opts.mesId, opts.swipeId);
+
+  let activeVer = null;
+  if (mes && targetMesId >= 0) {
+    const slots = collectDisplaySlotsForSwipe(mes, effectiveSwipeId, targetMesId);
+    const matchedSlot = slots.find((s) => slotMatchesGroupId(s, slotId)) || null;
+    if (matchedSlot) {
+      const rawVers = Array.isArray(matchedSlot.versions) && matchedSlot.versions.length
+        ? matchedSlot.versions
+        : (matchedSlot.imageUrl || matchedSlot.url ? [matchedSlot] : []);
+      const normVers = rawVers.map((v, i) => normalizeVersionRecord(v, i));
+      const activeId = matchedSlot.activeVersionId || normVers[normVers.length - 1]?.id || '';
+      const cand = normVers.find((v) => v.id === activeId) || normVers[0] || null;
+      if (cand && safeImageUrl(cand.imageUrl)) {
+        activeVer = cand;
+      }
+    }
+  }
+
+  let activeJob = null;
+  if (targetMesId >= 0) {
+    for (const j of state.activeJobs.values()) {
+      if (!j) continue;
+      if (Number(j.mesId) === targetMesId
+        && Number(j.swipeId) === effectiveSwipeId
+        && slotMatchesGroupId({ slotGroupId: j.slotGroupId || '' }, slotId)) {
+        if (j.status === 'running' || j.status?.startsWith?.('paused')) {
+          activeJob = j;
+          break;
+        }
+      }
+    }
+  }
+
+  const errKey = `${targetMesId}:${effectiveSwipeId}:${slotId || 'main'}`;
+  const inlineErr = targetMesId >= 0 ? (state.inlineErrors.get(errKey) || null) : null;
+  const hasImage = Boolean(activeVer && activeVer.imageUrl);
+
+  let status = 'empty';
+  if (activeJob?.status === 'running') {
+    status = 'running';
+  } else if (activeJob?.status?.startsWith?.('paused')) {
+    status = activeJob.status;
+  } else if (hasImage) {
+    status = 'filled';
+  } else if (inlineErr) {
+    status = 'error';
+  }
+
+  return {
+    ok: true,
+    slotId,
+    slotGroupId: slotId,
+    mesId: targetMesId,
+    swipeId: effectiveSwipeId,
+    status,
+    step: activeJob?.step || 0,
+    message: activeJob?.message || '',
+    hasImage,
+    imageUrl: activeVer?.imageUrl || '',
+    seed: activeVer?.seed ?? '',
+    versionId: activeVer?.id || '',
+    error: inlineErr?.message || '',
+  };
+}
+
+async function drawSlot(slotOrOpts, textArg, extraOpts) {
+  const {
+    mesId,
+    swipeId,
+    slotGroupId = '',
+    userDemand = '',
+    targetTextOverride = '',
+    sizeModeOverride = '',
+    widthOverride = 0,
+    heightOverride = 0,
+    characterScopeOverride = '',
+    characterScope = '',
+    maxFramesOverride = 0,
+    maxFrames = 0,
+    isAuto = false,
+    forceNew = false,
+    autoDedupKey = '',
+    skipPreMvuWait = false,
+  } = normalizeDrawSlotArgs(slotOrOpts, textArg, extraOpts);
   const ctx = getCtx();
   if (!ctx?.chat?.length) {
     if (autoDedupKey) state.autoDrawnKeys.delete(autoDedupKey);
@@ -2529,6 +2681,7 @@ async function drawSlot({
     forceNew: Boolean(forceNew),
     isAuto: Boolean(isAuto),
     autoDedupKey,
+    skipPreMvuWait: Boolean(skipPreMvuWait),
   });
 }
 
@@ -2604,6 +2757,7 @@ async function cancelJobById(localJobId) {
     /* ignore */
   }
   state.activeJobs.delete(localJobId);
+  pushSlotStateToFloorIframes(job.mesId, job.swipeId, job.slotGroupId || '');
   if (typeof document !== 'undefined') updateFloatingDockUI();
   scheduleReconcile();
   workbenchMgr?.renderIfOpen?.();
@@ -4088,6 +4242,500 @@ function realignTrackedStateWithChat(chat) {
   state.dirtyHosts.clear();
 }
 
+function isImageEngineCredentialsReady() {
+  const prefs = getPrefs();
+  const srv = state.serverConfig || {};
+  const engine = prefs.engineOverride || srv.activeEngine || 'nai';
+  if (engine === 'comfyui') {
+    return Boolean(String(srv.comfyui?.baseUrl || '').trim());
+  }
+  const naiCfg = srv.nai || {};
+  return Boolean(
+    String(naiCfg.apiKey || '').trim()
+    || (Array.isArray(naiCfg.keys) && naiCfg.keys.some((k) => String(k || '').trim())),
+  );
+}
+
+function drawDeclarativeSlot({ mesId, swipeId, slotOpts, isAuto = false, autoDedupKey = '', skipPreMvuWait = false } = {}) {
+  if (!slotOpts || !slotOpts.slotGroupId) {
+    return Promise.resolve({ ok: false, error: '无效的插图槽位' });
+  }
+  return drawSlot({
+    mesId,
+    swipeId,
+    slotGroupId: slotOpts.slotGroupId,
+    targetTextOverride: slotOpts.targetTextOverride || '',
+    userDemand: slotOpts.userDemand || '',
+    ...(slotOpts.ratioPreset ? {
+      sizeModeOverride: slotOpts.ratioPreset.sizeModeOverride,
+      widthOverride: slotOpts.ratioPreset.widthOverride,
+      heightOverride: slotOpts.ratioPreset.heightOverride,
+    } : {}),
+    ...(slotOpts.characterScopeOverride ? { characterScopeOverride: slotOpts.characterScopeOverride } : {}),
+    isAuto: Boolean(isAuto),
+    ...(autoDedupKey ? { autoDedupKey } : {}),
+    ...(skipPreMvuWait ? { skipPreMvuWait: true } : {}),
+  });
+}
+
+const wiredTriggerChatEls = new WeakSet();
+
+function findNearestDeclarativeSlotEl(triggerEl, mesTextEl) {
+  if (!triggerEl || !mesTextEl) return null;
+  let cur = triggerEl;
+  while (cur && cur !== mesTextEl) {
+    if (cur.matches?.('[data-cf-slot], [data-cf-slot-portal]')) return cur;
+    const desc = cur.querySelector?.('[data-cf-slot]');
+    if (desc) return desc;
+    cur = cur.parentElement;
+  }
+  return mesTextEl.querySelector?.('[data-cf-slot]') || mesTextEl.querySelector?.('[data-cf-slot-portal]') || null;
+}
+
+function handleChatTriggerClick(e) {
+  const triggerEl = e?.target?.closest?.('[data-cf-trigger]');
+  if (!triggerEl) return;
+  const mesEl = triggerEl.closest?.('.mes[mesid]');
+  const mesTextEl = triggerEl.closest?.('.mes_text') || mesEl?.querySelector?.('.mes_text');
+  if (!mesEl || !mesTextEl) return;
+  const mesId = parseExplicitFloorIndex(mesEl.getAttribute('mesid'));
+  if (mesId === null || Number.isNaN(mesId)) return;
+  const mes = getCtx()?.chat?.[mesId];
+  if (!mes) return;
+  const swipeId = getMessageSwipeId(mes);
+
+  e.preventDefault?.();
+
+  const portals = collectDeclarativePortals(mesTextEl);
+  const rawTriggerVal = String(triggerEl.getAttribute('data-cf-trigger') || '').trim();
+  const triggerOpts = parseDeclarativeSlotOptions(triggerEl, { mesTextEl }) || {};
+
+  let resolvedOpts = null;
+  if (rawTriggerVal) {
+    const matched = portals.find((p) => p.options.slotGroupId === rawTriggerVal) || null;
+    if (matched) {
+      resolvedOpts = {
+        ...matched.options,
+        slotGroupId: matched.options.slotGroupId,
+        targetTextOverride: triggerOpts.targetTextOverride || matched.options.targetTextOverride || '',
+        userDemand: triggerOpts.userDemand || matched.options.userDemand || '',
+        ratioPreset: triggerOpts.ratioPreset || matched.options.ratioPreset || null,
+        characterScopeOverride: triggerOpts.characterScopeOverride || matched.options.characterScopeOverride || '',
+      };
+    } else {
+      resolvedOpts = {
+        ...triggerOpts,
+        slotGroupId: rawTriggerVal,
+      };
+    }
+  } else {
+    const nearestEl = findNearestDeclarativeSlotEl(triggerEl, mesTextEl);
+    if (!nearestEl) return;
+    const matched = portals.find((p) => p.portalEl === nearestEl) || null;
+    const baseOpts = matched?.options || parseDeclarativeSlotOptions(nearestEl, { mesTextEl });
+    if (!baseOpts?.slotGroupId) return;
+    resolvedOpts = {
+      ...baseOpts,
+      targetTextOverride: triggerOpts.targetTextOverride || baseOpts.targetTextOverride || '',
+      userDemand: triggerOpts.userDemand || baseOpts.userDemand || '',
+      ratioPreset: triggerOpts.ratioPreset || baseOpts.ratioPreset || null,
+      characterScopeOverride: triggerOpts.characterScopeOverride || baseOpts.characterScopeOverride || '',
+    };
+  }
+
+  drawDeclarativeSlot({ mesId, swipeId, slotOpts: resolvedOpts });
+}
+
+function wireChatTriggerDelegation() {
+  if (typeof document === 'undefined') return;
+  const chatEl = document.getElementById('chat');
+  if (!chatEl || wiredTriggerChatEls.has(chatEl)) return;
+  wiredTriggerChatEls.add(chatEl);
+  chatEl.addEventListener?.('click', handleChatTriggerClick);
+}
+
+const inFlightAutoEmbeddedFloors = new Set();
+
+async function maybeAutoDrawEmbeddedSlots(mesId) {
+  const prefs = getPrefs();
+  if (prefs.allowCardAutoSlots === false) return;
+  if (!isImageEngineCredentialsReady()) return;
+
+  const ctx0 = getCtx();
+  const chat0 = Array.isArray(ctx0?.chat) ? ctx0.chat : [];
+  if (mesId < 0 || mesId >= chat0.length) return;
+  const mes0 = chat0[mesId];
+  if (!mes0 || mes0.is_user || mes0.is_system) return;
+  for (let i = mesId + 1; i < chat0.length; i += 1) {
+    const later = chat0[i];
+    if (later && !later.is_user && !later.is_system) return;
+  }
+
+  const expectedChatId = getCurrentChatId();
+  const expectedSwipeId = getMessageSwipeId(mes0);
+  const flightKey = `${expectedChatId}:${mesId}:${expectedSwipeId}`;
+  if (inFlightAutoEmbeddedFloors.has(flightKey)) return;
+  inFlightAutoEmbeddedFloors.add(flightKey);
+
+  try {
+    await new Promise((r) => setTimeout(r, 120));
+
+    const checkAbort = () => {
+      const curCtx = getCtx();
+      const curChat = Array.isArray(curCtx?.chat) ? curCtx.chat : [];
+      const curChatId = getCurrentChatId();
+      if (expectedChatId && curChatId && curChatId !== expectedChatId) return true;
+      const curMes = curChat[mesId];
+      if (!curMes || curMes !== mes0) return true;
+      if (getMessageSwipeId(curMes) !== expectedSwipeId) return true;
+      return false;
+    };
+    if (checkAbort()) return;
+
+    let didWaitMvu = false;
+    if (isHostMvuExtraAnalysisRunning() || isHostMvuExtraAnalysisConfigured(getCtx())) {
+      const mvuRes = await waitForHostMvuBeforeAutoDraw({
+        maxWaitMs: MVU_ANALYSIS_WAIT_MAX_MS,
+        shouldAbort: checkAbort,
+      });
+      if (!mvuRes?.settled || checkAbort()) return;
+      didWaitMvu = true;
+    }
+
+    if (!isImageEngineCredentialsReady() || getPrefs().allowCardAutoSlots === false) return;
+    if (typeof document === 'undefined') return;
+    const chatEl = document.getElementById('chat');
+    const mesEl = chatEl?.querySelector?.(`.mes[mesid="${mesId}"]`);
+    const mesTextEl = mesEl?.querySelector?.('.mes_text');
+    if (!mesTextEl) return;
+
+    const portals = collectDeclarativePortals(mesTextEl);
+    const autoPortals = portals.filter((p) => p.options?.autoDraw === true);
+    if (!autoPortals.length) return;
+
+    const existingUid = String(mes0?.extra?.cineframe?.__uid || '');
+    const uid = existingUid || (!isHostMvuExtraAnalysisRunning() ? ensureMessageUid(mes0) : '');
+    const prefix = `slot_auto:${expectedChatId}:${uid || mesId}:${expectedSwipeId}:`;
+
+    let alreadyTriggeredCount = 0;
+    const seenAutoSlotIds = new Set();
+    for (const key of state.autoDrawnKeys) {
+      if (typeof key === 'string' && key.startsWith(prefix)) {
+        seenAutoSlotIds.add(key.slice(prefix.length));
+        alreadyTriggeredCount += 1;
+      }
+    }
+    if (alreadyTriggeredCount >= AUTO_EMBEDDED_SLOTS_CAP) return;
+
+    for (const entry of autoPortals) {
+      if (alreadyTriggeredCount >= AUTO_EMBEDDED_SLOTS_CAP) break;
+      const opts = entry.options;
+      const slotId = opts.slotGroupId;
+      if (!slotId || seenAutoSlotIds.has(slotId)) continue;
+      const dedupKey = `${prefix}${slotId}`;
+      if (state.autoDrawnKeys.has(dedupKey)) continue;
+      if (hasSlotImage(mesId, expectedSwipeId, slotId) || isSlotRunning(mesId, expectedSwipeId, slotId)) {
+        continue;
+      }
+      state.autoDrawnKeys.add(dedupKey);
+      seenAutoSlotIds.add(slotId);
+      alreadyTriggeredCount += 1;
+      drawDeclarativeSlot({
+        mesId,
+        swipeId: expectedSwipeId,
+        slotOpts: opts,
+        isAuto: true,
+        autoDedupKey: dedupKey,
+        ...(didWaitMvu ? { skipPreMvuWait: true } : {}),
+      }).catch(() => {});
+    }
+  } finally {
+    inFlightAutoEmbeddedFloors.delete(flightKey);
+  }
+}
+
+function isSameHostOrigin(event) {
+  try {
+    const loc = globalThis.location || globalThis.window?.location;
+    const hostRef = loc?.href || loc?.origin || '';
+    if (!hostRef) return false;
+    if ('Origin' in globalThis && typeof globalThis.Origin?.from === 'function') {
+      const hostOrigin = globalThis.Origin.from(hostRef);
+      let senderOrigin;
+      try {
+        senderOrigin = globalThis.Origin.from(event);
+      } catch {
+        senderOrigin = globalThis.Origin.from(event.origin);
+      }
+      return senderOrigin.isSameOrigin(hostOrigin);
+    }
+    const hostUrl = new URL(hostRef);
+    const senderUrl = new URL(event.origin);
+    return senderUrl.origin !== 'null' && senderUrl.origin === hostUrl.origin;
+  } catch {
+    return false;
+  }
+}
+
+function findChatFloorByIframeSource(sourceWin) {
+  if (!sourceWin || typeof document === 'undefined') return null;
+  const chatEl = document.getElementById('chat');
+  if (!chatEl) return null;
+  const mesNodes = chatEl.querySelectorAll('.mes[mesid]');
+  for (const mesEl of mesNodes) {
+    const mesId = parseExplicitFloorIndex(mesEl.getAttribute('mesid'));
+    if (mesId === null || Number.isNaN(mesId)) continue;
+    const iframes = mesEl.querySelectorAll('iframe');
+    for (const iframeEl of iframes) {
+      let cw = null;
+      try {
+        cw = iframeEl.contentWindow;
+      } catch {
+        cw = null;
+      }
+      if (!cw) continue;
+      if (cw === sourceWin) {
+        return { mesEl, iframeEl, mesId };
+      }
+      try {
+        const frames = cw.frames;
+        const len = Number(frames?.length) || 0;
+        for (let i = 0; i < len; i += 1) {
+          if (frames[i] === sourceWin) {
+            return { mesEl, iframeEl, mesId };
+          }
+        }
+      } catch {
+        /* 跨域嵌套 iframe 忽略 */
+      }
+    }
+  }
+  return null;
+}
+
+function pushSlotStateToFloorIframes(mesId, swipeId, slotGroupId = '') {
+  if (typeof document === 'undefined') return;
+  const parsedMesId = parseExplicitFloorIndex(mesId);
+  if (parsedMesId === null || Number.isNaN(parsedMesId) || parsedMesId < 0) return;
+  const chatEl = document.getElementById('chat');
+  if (!chatEl) return;
+  let targetMesEl = null;
+  for (const el of chatEl.querySelectorAll('.mes[mesid]')) {
+    if (Number(el.getAttribute('mesid')) === parsedMesId) {
+      targetMesEl = el;
+      break;
+    }
+  }
+  if (!targetMesEl) return;
+  const iframes = targetMesEl.querySelectorAll('iframe');
+  if (!iframes.length) return;
+  const snap = getSlotState(String(slotGroupId || '').trim(), { mesId: parsedMesId, swipeId });
+  const payload = { type: 'cineframe:slot-state', ...snap };
+  for (const iframeEl of iframes) {
+    try {
+      iframeEl.contentWindow?.postMessage?.(payload, '*');
+    } catch {
+      /* ignore postMessage error */
+    }
+  }
+}
+
+function injectSameOriginIframeProxies() {
+  if (typeof document === 'undefined') return;
+  const chatEl = document.getElementById('chat');
+  if (!chatEl) return;
+  for (const mesEl of chatEl.querySelectorAll('.mes[mesid]')) {
+    const mesId = parseExplicitFloorIndex(mesEl.getAttribute('mesid'));
+    if (mesId === null || Number.isNaN(mesId)) continue;
+    for (const iframeEl of mesEl.querySelectorAll('iframe')) {
+      if (!iframeEl.dataset.cfLoadHooked && typeof iframeEl.addEventListener === 'function') {
+        iframeEl.dataset.cfLoadHooked = '1';
+        iframeEl.addEventListener('load', () => {
+          injectSameOriginIframeProxies();
+        });
+      }
+      try {
+        const w = iframeEl.contentWindow;
+        if (!w || !w.document || w.__cfProxyMesBound === mesId) continue;
+        const boundMesId = mesId;
+        const resolveBoundSwipe = () => {
+          const m = getCtx()?.chat?.[boundMesId];
+          return m ? getMessageSwipeId(m) : 0;
+        };
+        const proxyApi = {
+          drawSlot: (slotOrOpts, textArg, extraOpts) => {
+            const opts = normalizeDrawSlotArgs(slotOrOpts, textArg, extraOpts);
+            if (opts.mesId === undefined) opts.mesId = boundMesId;
+            if (opts.swipeId === undefined) opts.swipeId = resolveBoundSwipe();
+            return drawSlot(opts);
+          },
+          getSlotState: (slotIdOrOpts, maybeOpts) => {
+            const opts = normalizeGetSlotStateArgs(slotIdOrOpts, maybeOpts);
+            if (opts.mesId === undefined) opts.mesId = boundMesId;
+            if (opts.swipeId === undefined) opts.swipeId = resolveBoundSwipe();
+            return getSlotState(opts);
+          },
+          hasSlotImage: (slotOrMesId, maybeSwipeId, maybeSlotGroupId) => {
+            if (typeof slotOrMesId === 'string') {
+              return hasSlotImage(boundMesId, resolveBoundSwipe(), slotOrMesId);
+            }
+            if (slotOrMesId === undefined) {
+              return hasSlotImage(boundMesId, resolveBoundSwipe(), '');
+            }
+            return hasSlotImage(slotOrMesId, maybeSwipeId, maybeSlotGroupId);
+          },
+          isSlotRunning: (slotOrMesId, maybeSwipeId, maybeSlotGroupId) => {
+            if (typeof slotOrMesId === 'string') {
+              return isSlotRunning(boundMesId, resolveBoundSwipe(), slotOrMesId);
+            }
+            if (slotOrMesId === undefined) {
+              return isSlotRunning(boundMesId, resolveBoundSwipe(), '');
+            }
+            return isSlotRunning(slotOrMesId, maybeSwipeId, maybeSlotGroupId);
+          },
+        };
+        w.CineFrame = Object.assign(w.CineFrame || {}, proxyApi);
+        w.__cfProxyMesBound = boundMesId;
+      } catch {
+        /* 跨域 iframe 自动跳过 */
+      }
+    }
+  }
+}
+
+async function handleCineFramePostMessage(event) {
+  const data = event?.data;
+  if (!data || typeof data !== 'object' || typeof data.type !== 'string' || !data.type.startsWith('cineframe:')) {
+    return;
+  }
+  if (event.origin && event.origin !== 'null' && !isSameHostOrigin(event)) {
+    return;
+  }
+  const floorMatch = findChatFloorByIframeSource(event.source);
+  if (!floorMatch) return;
+
+  const ctx = getCtx();
+  const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+  const reqMesId = parseExplicitFloorIndex(data.mesId);
+  const targetMesId = (reqMesId !== null && !Number.isNaN(reqMesId) && reqMesId >= 0 && reqMesId < chat.length)
+    ? reqMesId
+    : floorMatch.mesId;
+  const targetMes = chat[targetMesId] || null;
+  const reqSwipeId = parseExplicitFloorIndex(data.swipeId);
+  const targetSwipeId = (reqSwipeId !== null && !Number.isNaN(reqSwipeId))
+    ? reqSwipeId
+    : (targetMes ? getMessageSwipeId(targetMes) : 0);
+  const requestId = data.requestId;
+
+  const reply = (payload) => {
+    try {
+      const targetOrigin = (event.origin && event.origin !== 'null') ? event.origin : '*';
+      event.source?.postMessage?.(payload, targetOrigin);
+    } catch {
+      /* ignore postMessage failure */
+    }
+  };
+
+  switch (data.type) {
+    case 'cineframe:ping': {
+      reply({
+        type: 'cineframe:pong',
+        requestId,
+        version: CLIENT_VERSION,
+        mesId: targetMesId,
+        swipeId: targetSwipeId,
+      });
+      return;
+    }
+    case 'cineframe:get-slot': {
+      const slotId = String(data.slotId ?? data.slotGroupId ?? '').trim();
+      reply({
+        type: 'cineframe:slot-state',
+        requestId,
+        ...getSlotState(slotId, { mesId: targetMesId, swipeId: targetSwipeId }),
+      });
+      return;
+    }
+    case 'cineframe:get-slots': {
+      const seenIds = new Set();
+      if (targetMes) {
+        for (const s of collectDisplaySlotsForSwipe(targetMes, targetSwipeId, targetMesId)) {
+          seenIds.add(String(s.slotGroupId || '').trim());
+        }
+      }
+      for (const j of state.activeJobs.values()) {
+        if (j && Number(j.mesId) === targetMesId && Number(j.swipeId) === targetSwipeId) {
+          seenIds.add(String(j.slotGroupId || '').trim());
+        }
+      }
+      for (const errItem of state.inlineErrors.values()) {
+        if (errItem && Number(errItem.mesId) === targetMesId && Number(errItem.swipeId) === targetSwipeId) {
+          seenIds.add(String(errItem.slotGroupId || '').trim());
+        }
+      }
+      const slots = Array.from(seenIds).map((id) => getSlotState(id, { mesId: targetMesId, swipeId: targetSwipeId }));
+      reply({
+        type: 'cineframe:slots-snapshot',
+        requestId,
+        mesId: targetMesId,
+        swipeId: targetSwipeId,
+        slots,
+      });
+      return;
+    }
+    case 'cineframe:draw-slot': {
+      const slotId = String(data.slotId ?? data.slotGroupId ?? '').trim() || 'iframe_slot_1';
+      const drawPayload = { ...data };
+      delete drawPayload.type;
+      delete drawPayload.requestId;
+      const res = await drawSlot({
+        ...drawPayload,
+        slotId,
+        slotGroupId: slotId,
+        mesId: targetMesId,
+        swipeId: targetSwipeId,
+      });
+      const snap = getSlotState(slotId, { mesId: targetMesId, swipeId: targetSwipeId });
+      reply({
+        type: 'cineframe:draw-slot-result',
+        requestId,
+        ...snap,
+        ok: Boolean(res?.ok),
+        ...(res?.error ? { error: res.error } : {}),
+        ...(res?.duplicate ? { duplicate: true } : {}),
+        ...(res?.cached ? { cached: true } : {}),
+        ...(res?.skipped ? { skipped: true, reason: res.reason || '' } : {}),
+      });
+      return;
+    }
+    case 'cineframe:cancel-slot': {
+      const slotId = String(data.slotId ?? data.slotGroupId ?? '').trim();
+      for (const [jid, j] of Array.from(state.activeJobs.entries())) {
+        if (j && Number(j.mesId) === targetMesId && Number(j.swipeId) === targetSwipeId
+          && slotMatchesGroupId({ slotGroupId: j.slotGroupId || '' }, slotId)) {
+          await cancelJobById(jid);
+          break;
+        }
+      }
+      reply({
+        type: 'cineframe:slot-state',
+        requestId,
+        ...getSlotState(slotId, { mesId: targetMesId, swipeId: targetSwipeId }),
+      });
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+function wirePostMessageBridge() {
+  if (typeof window === 'undefined' || window.__cfPostMessageBridgeWired) return;
+  if (typeof window.addEventListener !== 'function') return;
+  window.__cfPostMessageBridgeWired = true;
+  window.addEventListener('message', handleCineFramePostMessage);
+}
+
 function maybeAutoIllustrate(mesId) {
   pruneExpiredPausedJobs();
   const prefs = getPrefs();
@@ -4163,6 +4811,7 @@ function wireEvents() {
     const id = parseExplicitFloorIndex(mesId);
     if (id !== null && !Number.isNaN(id) && id >= 0) {
       maybeAutoIllustrate(id);
+      maybeAutoDrawEmbeddedSlots(id);
     }
     scheduleReconcile();
   });
@@ -4173,6 +4822,7 @@ function wireEvents() {
     const id = parseExplicitFloorIndex(mesId);
     if (type !== 'first_message' && id !== null && !Number.isNaN(id) && id >= 0) {
       maybeAutoIllustrate(id);
+      maybeAutoDrawEmbeddedSlots(id);
     }
   });
 
@@ -4217,6 +4867,7 @@ function wireEvents() {
 }
 
 function initChatObserver() {
+  wireChatTriggerDelegation();
   const chatEl = document.getElementById('chat');
   if (!chatEl || state.chatObserver || typeof MutationObserver !== 'function') return;
   const isOurs = (n) => n && n.nodeType === 1 && (n.classList?.contains('cf-illust-host') || n.classList?.contains('cf-mes-btn'));
@@ -4418,6 +5069,30 @@ async function bootstrap() {
     getPrefs,
     getActiveEngine: () => getPrefs().engineOverride || state.serverConfig.activeEngine || 'nai',
     onTriggerDraw: ({ mesId }) => triggerDraw({ mesId }),
+    onDrawDeclarativeSlot: ({ mesId, swipeId, slotOpts }) => drawDeclarativeSlot({ mesId, swipeId, slotOpts }),
+    onCancelJob: (jobId) => cancelJobById(jobId),
+    onRetrySlotError: (errItem) => {
+      if (!errItem) return;
+      state.inlineErrors.delete(errItem.key);
+      updateFloatingDockUI();
+      scheduleReconcile();
+      workbenchMgr?.renderIfOpen?.();
+      executePipeline({ ...(errItem.retryParams || {}), startStep: 1, stopAfterStep: 4, forceNew: true });
+    },
+    onDismissSlotError: (errKey) => {
+      if (!errKey) return;
+      const errItem = state.inlineErrors.get(errKey);
+      state.inlineErrors.delete(errKey);
+      if (errItem) {
+        pushSlotStateToFloorIframes(errItem.mesId, errItem.swipeId, errItem.slotGroupId || '');
+      }
+      updateFloatingDockUI();
+      scheduleReconcile();
+      workbenchMgr?.renderIfOpen?.();
+    },
+    onAfterReconcile: () => {
+      injectSameOriginIframeProxies();
+    },
     onRerollFromStep3: ({ mesId, swipeId, slotGroupId, jobId, storyboard }) => {
       if (!checkStep4KeyReady('none')) return;
       const overrides = resolveSlotOverrides(mesId, swipeId, slotGroupId, jobId);
@@ -5034,6 +5709,8 @@ async function bootstrap() {
 
   // 提前绑定事件、独立 Toast 宿主与悬浮球，消除启动异步窗口期漏配图
   attachPublicSlotApi();
+  wirePostMessageBridge();
+  wireChatTriggerDelegation();
   wireEvents();
   initChatObserver();
   ensureToastHostMounted();
@@ -5121,12 +5798,18 @@ export {
   clearTrackedJobsAndErrorsForServerJob,
   connectSse,
   maybeAutoIllustrate,
+  maybeAutoDrawEmbeddedSlots,
   executePipeline,
   triggerDraw,
   drawSlot,
+  getSlotState,
   hasSlotImage,
   isSlotRunning,
   cancelJobById,
+  handleCineFramePostMessage,
+  injectSameOriginIframeProxies,
+  wireChatTriggerDelegation,
+  wirePostMessageBridge,
   updateFloatingDockUI,
   ensureFloatingDockMounted,
   teardownFloatingDock,

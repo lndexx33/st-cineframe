@@ -97,7 +97,7 @@
   function stripEmbeddedUiBlocks(text) {
     let out = String(text || '');
     // 先剥离带特征属性的 <div ...>...</div>（嵌套平衡计数）或 <details ...>...</details>
-    const uiMarkerRe = /<(div|section|aside|details|article|table|nav|header|footer)\b[^>]*(?:(?:class|id|data-[a-z0-9_-]*)\s*=\s*["'][^"']*(?:status|hud|phone|mobile-ui|st-ui|dashboard|stat-bar|mvu|panel|tracker|menubar|inventory|map-widget|quest-box|zb-forum|zb-dm-board|zb-dm-band|cf-slot-portal)[^"']*["']|\bdata-(?:zb-forum|zb-dm-board|zb-dm-band|cf-slot-portal)\b)[^>]*>/i;
+    const uiMarkerRe = /<(div|section|aside|details|article|table|nav|header|footer)\b[^>]*(?:(?:class|id|data-[a-z0-9_-]*)\s*=\s*["'][^"']*(?:status|hud|phone|mobile-ui|st-ui|dashboard|stat-bar|mvu|panel|tracker|menubar|inventory|map-widget|quest-box|zb-forum|zb-dm-board|zb-dm-band|cf-slot-portal|cf-slot)[^"']*["']|\bdata-(?:zb-forum|zb-dm-board|zb-dm-band|cf-slot-portal|cf-slot)\b)[^>]*>/i;
 
     let guard = 0;
     while (guard < 24) {

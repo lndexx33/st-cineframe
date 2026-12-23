@@ -3,7 +3,7 @@
  * 书架切换与绑卡 · AI 书写紧凑条 · 浅层级条目检视流 · 玩家入画与本书选项
  * 零 Emoji · 零内联 style · 100% 功能保真
  */
-import { svgIcon } from '../icons.js?v=2.1.6';
+import { svgIcon } from '../icons.js?v=2.1.7';
 import {
   SLOT_REASONING_EFFORT_OPTIONS,
   USER_APPEARANCE_PREFS,
@@ -14,7 +14,7 @@ import {
   normalizePlayerFramePref,
   normalizeReasoningEffort,
   normalizeWbCharacterScope,
-} from '../shared.js?v=2.1.6';
+} from '../shared.js?v=2.1.7';
 
 const LORE_CATEGORIES = [
   { value: 'world', label: '世界背景' },

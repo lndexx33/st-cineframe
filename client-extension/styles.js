@@ -1650,6 +1650,360 @@ ${CONTROLS_CSS}
   border-radius: inherit;
 }
 
+/* 三档内嵌皮肤：compact / frameless */
+:host([data-cf-variant="embedded"][data-cf-ui="compact"]) .cf-card {
+  border: 0;
+  background: transparent;
+  border-radius: inherit;
+}
+
+:host([data-cf-variant="embedded"][data-cf-ui="compact"]) .cf-media-wrap {
+  border-radius: inherit;
+  overflow: hidden;
+  inline-size: 100%;
+}
+
+:host([data-cf-variant="embedded"][data-cf-ui="compact"]) .cf-media-img {
+  inline-size: 100%;
+  block-size: auto;
+  max-block-size: none;
+  object-fit: cover;
+}
+
+:host([data-cf-variant="embedded"][data-cf-ui="frameless"]) {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  border-radius: inherit;
+}
+
+:host([data-cf-variant="embedded"][data-cf-ui="frameless"]) .cf-card-mount,
+:host([data-cf-variant="embedded"][data-cf-ui="frameless"]) .cf-card,
+:host([data-cf-variant="embedded"][data-cf-ui="frameless"]) .cf-media-wrap {
+  inline-size: 100%;
+  block-size: 100%;
+  max-inline-size: 100%;
+  border: 0;
+  background: transparent;
+  border-radius: inherit;
+}
+
+:host([data-cf-variant="embedded"][data-cf-ui="frameless"]) .cf-media-img {
+  inline-size: 100%;
+  block-size: 100%;
+  max-block-size: none;
+  object-fit: cover;
+}
+
+/* compact 档右上角悬浮微工具胶囊 */
+.cf-compact-tools {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-end: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--cf-radius-pill);
+  background: rgba(14, 16, 20, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #F4F5F7;
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  opacity: 0.84;
+  transition: opacity 150ms var(--cf-ease), background-color 150ms var(--cf-ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cf-compact-tools {
+    opacity: 0;
+  }
+
+  .cf-card:hover .cf-compact-tools,
+  .cf-card:focus-within .cf-compact-tools,
+  .cf-compact-tools:focus-within {
+    opacity: 1;
+  }
+}
+
+.cf-compact-ver {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding-inline-end: 3px;
+  margin-inline-end: 2px;
+  border-inline-end: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.cf-compact-ver-txt {
+  font-size: 11px;
+  font-weight: 600;
+  color: #F4F5F7;
+  padding-inline: 2px;
+  line-height: 1;
+}
+
+.cf-compact-btn {
+  appearance: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #F4F5F7;
+  cursor: pointer;
+  flex: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms var(--cf-ease), color 120ms var(--cf-ease);
+}
+
+.cf-compact-btn:hover:not([disabled]) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.cf-compact-btn[aria-pressed="true"] {
+  background: var(--cf-accent-solid);
+  color: var(--cf-accent-ink);
+}
+
+.cf-compact-btn[disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+@media (pointer: coarse) {
+  .cf-compact-tools {
+    opacity: 0.84;
+  }
+
+  .cf-compact-btn::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+}
+
+/* 声明式内嵌槽位：四态原地托管（empty / empty-fallback / running / error） */
+:host([data-cf-kind="portal-state"]) {
+  margin: 0;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  border-radius: inherit;
+}
+
+:host([data-cf-kind="portal-state"][data-cf-state="empty-fallback"]) {
+  position: absolute;
+  inset-block-end: 8px;
+  inset-inline-end: 8px;
+  z-index: 4;
+  inline-size: auto;
+  max-inline-size: calc(100% - 16px);
+  pointer-events: none;
+}
+
+.cf-slot-empty-pill {
+  appearance: none;
+  pointer-events: auto;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  block-size: 30px;
+  padding-inline: 11px;
+  border-radius: var(--cf-radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(14, 16, 20, 0.78);
+  color: #F4F5F7;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  touch-action: manipulation;
+  transition: background-color 140ms var(--cf-ease), border-color 140ms var(--cf-ease);
+}
+
+.cf-slot-empty-pill:hover {
+  background: rgba(15, 118, 110, 0.9);
+  border-color: rgba(255, 255, 255, 0.36);
+}
+
+@media (pointer: coarse) {
+  .cf-slot-empty-pill::after {
+    content: "";
+    position: absolute;
+    inset: -7px;
+  }
+}
+
+.cf-slot-empty-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  inline-size: 100%;
+  min-block-size: 132px;
+  aspect-ratio: var(--cf-slot-aspect, auto);
+  padding: 18px 14px;
+  border-radius: inherit;
+  border: 1px dashed var(--cf-ln-strong);
+  background: var(--cf-bg-subtle);
+  color: var(--cf-ink-1);
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms var(--cf-ease), border-color 140ms var(--cf-ease), color 140ms var(--cf-ease);
+}
+
+.cf-slot-empty-card:hover {
+  background: var(--cf-accent-soft);
+  border-color: var(--cf-accent-bd);
+}
+
+.cf-slot-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 36px;
+  block-size: 36px;
+  border-radius: 50%;
+  background: var(--cf-bg-panel);
+  border: 1px solid var(--cf-ln);
+  color: var(--cf-accent);
+  flex: none;
+}
+
+.cf-slot-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cf-ink-1);
+  line-height: 1.35;
+}
+
+/* 遵循 Modern Web Guidance skeleton 规范的框内加载态 */
+.cf-slot-skel {
+  --skeleton-tone: var(--cf-bg-subtle);
+  --skeleton-tone: color-mix(in oklab, var(--cf-bg-subtle) 82%, var(--cf-ink-1) 18%);
+  --skeleton-highlight: var(--cf-bg-panel);
+  --skeleton-highlight: color-mix(in oklab, var(--cf-bg-subtle) 56%, var(--cf-bg-panel) 44%);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  inline-size: 100%;
+  min-block-size: 132px;
+  aspect-ratio: var(--cf-slot-aspect, auto);
+  padding: 14px;
+  border-radius: inherit;
+  border: 1px solid var(--cf-ln);
+  background: var(--cf-bg-panel);
+  overflow: hidden;
+}
+
+.cf-slot-skel-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  justify-content: center;
+  min-block-size: 42px;
+}
+
+.cf-slot-skel-bar {
+  block-size: 10px;
+  border-radius: 5px;
+  background-color: var(--skeleton-tone);
+}
+
+.cf-slot-skel-bar.is-w85 { inline-size: 85%; }
+.cf-slot-skel-bar.is-w62 { inline-size: 62%; }
+.cf-slot-skel-bar.is-w40 { inline-size: 40%; }
+
+@keyframes cf-skel-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cf-slot-skel[aria-busy="true"] .cf-slot-skel-bar {
+    background-image: linear-gradient(
+      110deg,
+      transparent 0%,
+      var(--skeleton-highlight) 45%,
+      transparent 90%
+    );
+    background-size: 200% 100%;
+    background-attachment: fixed;
+    animation: cf-skel-shimmer 1.8s linear infinite;
+  }
+}
+
+@media (forced-colors: active) {
+  .cf-slot-skel[aria-busy="true"] {
+    --skeleton-tone: GrayText;
+    --skeleton-highlight: GrayText;
+  }
+  .cf-slot-skel[aria-busy="true"] .cf-slot-skel-bar {
+    forced-color-adjust: none;
+  }
+}
+
+.cf-slot-skel-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.cf-slot-skel-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cf-ink-2);
+}
+
+.cf-slot-skel-status > span.cf-truncate {
+  min-inline-size: 0;
+}
+
+.cf-slot-err {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  inline-size: 100%;
+  min-block-size: 112px;
+  padding: 12px 14px;
+  border-radius: inherit;
+  border: 1px solid var(--cf-err-bd);
+  background: var(--cf-err-soft);
+  color: var(--cf-err);
+}
+
+.cf-slot-err-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
 /* 四步骨架屏 */
 .cf-skel {
   padding: 12px 14px;

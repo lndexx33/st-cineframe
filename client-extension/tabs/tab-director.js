@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) v2.0 总控页签 (tabs/tab-director.js)
  * 四步流水线态势 + 快捷开拍 + 核心画风画幅检视 + 引擎高阶参数 + 导演调度 + 试拍沙盒
  */
-import { svgIcon } from '../icons.js?v=2.1.6';
+import { svgIcon } from '../icons.js?v=2.1.7';
 import {
   CHARACTER_SCOPE_OPTIONS,
   COMFY_SAMPLERS,
@@ -19,7 +19,7 @@ import {
   normalizeGeneralCharacterScope,
   normalizeMaxFrames,
   normalizeWbCharacterScope,
-} from '../shared.js?v=2.1.6';
+} from '../shared.js?v=2.1.7';
 
 const PAUSE_MODE_OPTIONS = [
   { value: 'none', label: '一气呵成' },
@@ -43,6 +43,148 @@ const RATING_CAP_OPTIONS = [
   { value: 'R', label: 'R · 轻微亲密' },
   { value: 'X', label: 'X · 不设限' },
 ];
+
+const WIZARD_MODE_OPTIONS = [
+  { value: 'html', label: '纯正则 · 零代码' },
+  { value: 'iframe', label: '小手机 · iframe 跨帧' },
+  { value: 'js', label: '助手脚本 · 简写 JS' },
+];
+
+const WIZARD_RATIO_OPTIONS = [
+  { value: 'landscape', label: '横屏封面 3:2' },
+  { value: '16:9', label: '宽屏 16:9' },
+  { value: 'portrait', label: '竖屏立绘 2:3' },
+  { value: 'square', label: '方形头像 1:1' },
+];
+
+const WIZARD_TRIGGER_OPTIONS = [
+  { value: 'auto', label: '随楼自动出图' },
+  { value: 'click', label: '玩家点击出图' },
+];
+
+const WIZARD_UI_OPTIONS = [
+  { value: 'compact', label: '悬浮微栏' },
+  { value: 'frameless', label: '纯净无框' },
+  { value: 'full', label: '完整底栏' },
+];
+
+const WIZARD_ASPECT_MAP = {
+  landscape: '3 / 2',
+  '16:9': '16 / 9',
+  portrait: '2 / 3',
+  square: '1 / 1',
+};
+
+function sanitizeSlotAttrValue(raw) {
+  return String(raw || '').trim().replace(/["'<>`]/g, '');
+}
+
+function escapeRegexLiteral(raw) {
+  return String(raw || '').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+}
+
+function generateUuidV4() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : ((r & 0x3) | 0x8);
+    return v.toString(16);
+  });
+}
+
+function buildHtmlSlotTag(draft, { withTextPlaceholder = false } = {}) {
+  const slotId = sanitizeSlotAttrValue(draft?.slotId);
+  const ratio = WIZARD_RATIO_OPTIONS.some((o) => o.value === draft?.ratio) ? draft.ratio : 'landscape';
+  const ui = WIZARD_UI_OPTIONS.some((o) => o.value === draft?.ui) ? draft.ui : 'compact';
+  const isAuto = draft?.trigger === 'auto';
+  const attrs = [slotId ? `data-cf-slot="${slotId}"` : 'data-cf-slot'];
+  if (isAuto) attrs.push('data-cf-auto');
+  attrs.push(`data-cf-ratio="${ratio}"`);
+  attrs.push(`data-cf-ui="${ui}"`);
+  if (withTextPlaceholder) attrs.push('data-cf-text="$1"');
+  return `<div ${attrs.join(' ')}></div>`;
+}
+
+function buildWizardSnippet(draft) {
+  const mode = draft?.mode || 'html';
+  const slotId = sanitizeSlotAttrValue(draft?.slotId);
+  const ratio = WIZARD_RATIO_OPTIONS.some((o) => o.value === draft?.ratio) ? draft.ratio : 'landscape';
+  if (mode === 'iframe') {
+    const jsSlot = slotId || 'slot_1';
+    const aspect = WIZARD_ASPECT_MAP[ratio] || '3 / 2';
+    return [
+      `<div id="cf-box" style="aspect-ratio: ${aspect};">`,
+      `  <img id="cf-img" hidden alt="剧情配图" style="width:100%;height:100%;object-fit:cover;" />`,
+      `  <button type="button" id="cf-btn">生成配图</button>`,
+      `</div>`,
+      `<script>`,
+      `(() => {`,
+      `  const SLOT = '${jsSlot}';`,
+      `  const img = document.getElementById('cf-img');`,
+      `  const btn = document.getElementById('cf-btn');`,
+      `  btn.onclick = () => {`,
+      `    btn.disabled = true; btn.textContent = '绘制中…';`,
+      `    window.parent.postMessage({ type: 'cineframe:draw-slot', slotId: SLOT, text: '画面描述', ratio: '${ratio}' }, '*');`,
+      `  };`,
+      `  window.addEventListener('message', (e) => {`,
+      `    const d = e.data;`,
+      `    if (!d || d.type !== 'cineframe:slot-state' || (d.slotId ?? d.slotGroupId) !== SLOT) return;`,
+      `    if ((d.status === 'filled' || d.hasImage) && d.imageUrl) {`,
+      `      img.src = d.imageUrl; img.hidden = false; btn.hidden = true;`,
+      `    } else if (d.status === 'running') {`,
+      `      btn.disabled = true; btn.textContent = d.message || '绘制中…';`,
+      `    } else if (d.status === 'error') {`,
+      `      btn.disabled = false; btn.textContent = d.error || '重试配图';`,
+      `    }`,
+      `  });`,
+      `  window.parent.postMessage({ type: 'cineframe:get-slot', slotId: SLOT }, '*');`,
+      `})();`,
+      `</script>`,
+    ].join('\n');
+  }
+  if (mode === 'js') {
+    const jsSlot = slotId || 'forum_cover';
+    return `window.CineFrame?.drawSlot('${jsSlot}', '画面描述', { ratio: '${ratio}' });`;
+  }
+  return buildHtmlSlotTag(draft, { withTextPlaceholder: false });
+}
+
+function buildTavernRegexScript(draft) {
+  const slotId = sanitizeSlotAttrValue(draft?.slotId);
+  const rawPrefix = String(draft?.prefix ?? '').trim() || '插图';
+  const escapedPrefix = escapeRegexLiteral(rawPrefix);
+  const nameSuffix = slotId || rawPrefix;
+  return {
+    id: generateUuidV4(),
+    scriptName: `绘幕内嵌画框 · ${nameSuffix}`,
+    findRegex: `/\\[${escapedPrefix}\\s*[:：]\\s*([^\\]]+?)\\]/g`,
+    replaceString: buildHtmlSlotTag(draft, { withTextPlaceholder: true }),
+    trimStrings: [],
+    placement: [2],
+    disabled: false,
+    markdownOnly: true,
+    promptOnly: false,
+    runOnEdit: true,
+    substituteRegex: 0,
+    minDepth: null,
+    maxDepth: null,
+  };
+}
+
+function getHostRegexTarget() {
+  try {
+    const ctx = window.SillyTavern?.getContext?.();
+    const ext = ctx?.extensionSettings;
+    if (!ext || typeof ext !== 'object') return null;
+    const disabled = Array.isArray(ext.disabledExtensions) ? ext.disabledExtensions : [];
+    if (disabled.includes('regex') || !Array.isArray(ext.regex)) return null;
+    return { ctx, list: ext.regex };
+  } catch {
+    return null;
+  }
+}
 
 function cloneJsonSafe(val) {
   if (!val || typeof val !== 'object') return {};
@@ -120,6 +262,14 @@ export function createDirectorTab(uiCtx) {
   let reviewDraftJobId = '';
   let reviewStoryboardDraft = null;
   let reviewExpandedDraft = null;
+  const wizardDraft = {
+    mode: 'html',
+    ratio: 'landscape',
+    trigger: 'click',
+    ui: 'compact',
+    slotId: 'forum_cover',
+    prefix: '插图',
+  };
 
   function normalizeStoryboardForEditor(rawSb) {
     const src = rawSb && typeof rawSb === 'object' ? cloneJsonSafe(rawSb) : {};
@@ -510,6 +660,14 @@ export function createDirectorTab(uiCtx) {
 
     const engineParamsOpen = uiCtx.openDetailsSet?.has('dir-engine-params') ? 'open' : '';
     const sandboxOpen = uiCtx.openDetailsSet?.has('dir-sandbox') ? 'open' : '';
+    const slotWizardOpen = uiCtx.openDetailsSet?.has('dir-slot-wizard') ? 'open' : '';
+    const wizMode = wizardDraft.mode || 'html';
+    const wizRatio = wizardDraft.ratio || 'landscape';
+    const wizTrigger = wizardDraft.trigger || 'click';
+    const wizUi = wizardDraft.ui || 'compact';
+    const wizSnippet = buildWizardSnippet(wizardDraft);
+    const wizPrefixDisplay = String(wizardDraft.prefix ?? '').trim() || '插图';
+    const wizSlotClean = sanitizeSlotAttrValue(wizardDraft.slotId);
 
     return `
       <div class="cf-stack">
@@ -807,6 +965,14 @@ export function createDirectorTab(uiCtx) {
               </label>
             </div>
 
+            <div class="cf-stack--xs">
+              <label class="cf-switch">
+                <input type="checkbox" data-cf-dir-check="allowCardAutoSlots" ${prefs.allowCardAutoSlots !== false ? 'checked' : ''} />
+                <span>响应卡片自动画框</span>
+              </label>
+              <p class="cf-hint">允许角色卡内嵌的自动画框在最新楼随剧情出图（单楼最多自动 2 框）</p>
+            </div>
+
             <div class="cf-divider"></div>
 
             <div class="cf-row">
@@ -928,6 +1094,121 @@ export function createDirectorTab(uiCtx) {
                 </div>
 
                 ${sandboxResult ? renderSandboxResultHtml(sandboxResult) : ''}
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- 区块 5：角色卡内嵌画框向导 -->
+        <section class="cf-panel" aria-label="角色卡内嵌画框向导">
+          <div class="cf-panel-body">
+            <details class="cf-collapse" data-cf-det-id="dir-slot-wizard" ${slotWizardOpen}>
+              <summary class="cf-collapse-sum">
+                <span class="cf-inline">
+                  ${svgIcon('code', { size: 13 })}
+                  <span>角色卡内嵌画框向导</span>
+                </span>
+                <span class="cf-inline">
+                  <span class="cf-meta">三档代码生成与正则导出</span>
+                </span>
+              </summary>
+
+              <div class="cf-subzone cf-stack--sm">
+                <div class="cf-row">
+                  <span class="cf-row-label" id="cf-dir-wiz-mode-lbl">接入方式</span>
+                  <div class="cf-row-ctrl">
+                    <div class="cf-seg" role="group" aria-labelledby="cf-dir-wiz-mode-lbl">
+                      ${WIZARD_MODE_OPTIONS.map((o) => `<button type="button" class="cf-seg-btn" data-cf-wiz-seg="mode" data-val="${escapeHtml(o.value)}" aria-pressed="${wizMode === o.value}">${escapeHtml(o.label)}</button>`).join('')}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="cf-row">
+                  <span class="cf-row-label" id="cf-dir-wiz-ratio-lbl">画幅比例</span>
+                  <div class="cf-row-ctrl">
+                    <div class="cf-seg" role="group" aria-labelledby="cf-dir-wiz-ratio-lbl">
+                      ${WIZARD_RATIO_OPTIONS.map((o) => `<button type="button" class="cf-seg-btn" data-cf-wiz-seg="ratio" data-val="${escapeHtml(o.value)}" aria-pressed="${wizRatio === o.value}">${escapeHtml(o.label)}</button>`).join('')}
+                    </div>
+                  </div>
+                </div>
+
+                ${wizMode === 'html' ? `
+                  <div class="cf-row">
+                    <span class="cf-row-label" id="cf-dir-wiz-trig-lbl">触发时机</span>
+                    <div class="cf-row-ctrl">
+                      <div class="cf-seg" role="group" aria-labelledby="cf-dir-wiz-trig-lbl">
+                        ${WIZARD_TRIGGER_OPTIONS.map((o) => `<button type="button" class="cf-seg-btn" data-cf-wiz-seg="trigger" data-val="${escapeHtml(o.value)}" aria-pressed="${wizTrigger === o.value}">${escapeHtml(o.label)}</button>`).join('')}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="cf-row">
+                    <span class="cf-row-label" id="cf-dir-wiz-ui-lbl">画框外观</span>
+                    <div class="cf-row-ctrl">
+                      <div class="cf-seg" role="group" aria-labelledby="cf-dir-wiz-ui-lbl">
+                        ${WIZARD_UI_OPTIONS.map((o) => `<button type="button" class="cf-seg-btn" data-cf-wiz-seg="ui" data-val="${escapeHtml(o.value)}" aria-pressed="${wizUi === o.value}">${escapeHtml(o.label)}</button>`).join('')}
+                      </div>
+                    </div>
+                  </div>
+                ` : ''}
+
+                <div class="${wizMode === 'html' ? 'cf-grid-2' : 'cf-field'}">
+                  <div class="cf-field">
+                    <label class="cf-label" for="cf-dir-wiz-slot">槽位名称（可选）</label>
+                    <input
+                      id="cf-dir-wiz-slot"
+                      class="cf-input cf-mono"
+                      type="text"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      data-cf-wiz-input="slotId"
+                      value="${escapeHtml(wizardDraft.slotId)}"
+                      placeholder="留空自动编号，如 forum_cover"
+                    />
+                    <p class="cf-hint" data-cf-wiz-slot-hint>${wizSlotClean ? '同一楼层多个画框请使用不同槽位名称' : '已留空：运行时将由绘幕自动按序编号'}</p>
+                  </div>
+
+                  ${wizMode === 'html' ? `
+                    <div class="cf-field">
+                      <label class="cf-label" for="cf-dir-wiz-prefix">正文触发前缀</label>
+                      <input
+                        id="cf-dir-wiz-prefix"
+                        class="cf-input"
+                        type="text"
+                        data-cf-wiz-input="prefix"
+                        value="${escapeHtml(wizardDraft.prefix)}"
+                        placeholder="插图"
+                      />
+                      <p class="cf-hint" data-cf-wiz-prefix-hint>匹配 [${escapeHtml(wizPrefixDisplay)}: 画面描述]，导出正则自动注入画面文本</p>
+                    </div>
+                  ` : ''}
+                </div>
+
+                <div class="cf-field">
+                  <div class="cf-field-head">
+                    <span class="cf-label">接入代码预览</span>
+                    <span class="cf-meta">${wizMode === 'html' ? '嵌入卡片或正则替换目标' : (wizMode === 'iframe' ? '贴入小手机 iframe 页面' : '在脚本中直接调用')}</span>
+                  </div>
+                  <pre class="cf-kb-pre" data-cf-wiz-code tabindex="0">${escapeHtml(wizSnippet)}</pre>
+                </div>
+
+                <div class="cf-cluster">
+                  <button type="button" class="cf-btn cf-btn--sm cf-btn--primary" data-cf-dir-act="wiz-copy-code">
+                    ${svgIcon('copy', { size: 12 })}
+                    <span>复制接入代码</span>
+                  </button>
+                  ${wizMode === 'html' ? `
+                    <button type="button" class="cf-btn cf-btn--sm cf-btn--soft" data-cf-dir-act="wiz-download-regex">
+                      ${svgIcon('download', { size: 12 })}
+                      <span>下载酒馆正则 JSON</span>
+                    </button>
+                    <button type="button" class="cf-btn cf-btn--sm" data-cf-dir-act="wiz-apply-regex">
+                      ${svgIcon('plug', { size: 12 })}
+                      <span>一键写入酒馆正则</span>
+                    </button>
+                  ` : ''}
+                </div>
               </div>
             </details>
           </div>
@@ -1550,6 +1831,91 @@ export function createDirectorTab(uiCtx) {
     rootEl.querySelector('[data-cf-dir-act="copy-sandbox-prompt"]')?.addEventListener('click', async () => {
       const ok = await copyTextSafe(sandboxResult?.prompt || '');
       uiCtx.showToast?.(ok ? '已复制最终 Prompt' : '复制失败，请手动选取', ok ? 'ok' : 'err');
+    }, opts);
+
+    // 9. 角色卡内嵌画框向导
+    const syncWizardPreviewDom = () => {
+      const codeEl = rootEl.querySelector('[data-cf-wiz-code]');
+      if (codeEl) codeEl.textContent = buildWizardSnippet(wizardDraft);
+      const slotHintEl = rootEl.querySelector('[data-cf-wiz-slot-hint]');
+      if (slotHintEl) {
+        slotHintEl.textContent = sanitizeSlotAttrValue(wizardDraft.slotId)
+          ? '同一楼层多个画框请使用不同槽位名称'
+          : '已留空：运行时将由绘幕自动按序编号';
+      }
+      const prefixHintEl = rootEl.querySelector('[data-cf-wiz-prefix-hint]');
+      if (prefixHintEl) {
+        const p = String(wizardDraft.prefix ?? '').trim() || '插图';
+        prefixHintEl.textContent = `匹配 [${p}: 画面描述]，导出正则自动注入画面文本`;
+      }
+    };
+
+    rootEl.querySelectorAll('[data-cf-wiz-seg]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.cfWizSeg;
+        const val = btn.dataset.val;
+        if (!key || wizardDraft[key] === val) return;
+        wizardDraft[key] = val;
+        uiCtx.render();
+      }, opts);
+    });
+
+    rootEl.querySelectorAll('[data-cf-wiz-input]').forEach((el) => {
+      el.addEventListener('input', () => {
+        const key = el.dataset.cfWizInput;
+        if (!key) return;
+        wizardDraft[key] = el.value;
+        syncWizardPreviewDom();
+      }, opts);
+    });
+
+    rootEl.querySelector('[data-cf-dir-act="wiz-copy-code"]')?.addEventListener('click', async () => {
+      const ok = await copyTextSafe(buildWizardSnippet(wizardDraft));
+      uiCtx.showToast?.(ok ? '已复制接入代码' : '复制失败，请手动选取', ok ? 'ok' : 'err');
+    }, opts);
+
+    const downloadWizardRegexJson = () => {
+      const scriptObj = buildTavernRegexScript(wizardDraft);
+      const rawTag = sanitizeSlotAttrValue(wizardDraft.slotId) || String(wizardDraft.prefix ?? '').trim() || 'slot';
+      const safeFile = rawTag.replace(/[\\/:*?"<>|\s]+/g, '_').toLowerCase() || 'slot';
+      if (typeof uiCtx.downloadJsonFile === 'function') {
+        uiCtx.downloadJsonFile(`cineframe-regex-${safeFile}.json`, scriptObj);
+        return true;
+      }
+      return false;
+    };
+
+    rootEl.querySelector('[data-cf-dir-act="wiz-download-regex"]')?.addEventListener('click', () => {
+      if (downloadWizardRegexJson()) {
+        uiCtx.showToast?.('已生成酒馆正则 JSON 文件', 'ok');
+      } else {
+        uiCtx.showToast?.('当前环境不支持触发文件下载', 'err');
+      }
+    }, opts);
+
+    rootEl.querySelector('[data-cf-dir-act="wiz-apply-regex"]')?.addEventListener('click', () => {
+      const target = getHostRegexTarget();
+      if (!target) {
+        const downloaded = downloadWizardRegexJson();
+        uiCtx.showToast?.(
+          downloaded ? '当前酒馆未启用原生正则扩展，已自动转为下载 JSON' : '当前酒馆未启用原生正则扩展',
+          'warn',
+        );
+        return;
+      }
+      const scriptObj = buildTavernRegexScript(wizardDraft);
+      const idx = target.list.findIndex((s) => s && s.scriptName === scriptObj.scriptName);
+      if (idx >= 0) {
+        if (target.list[idx].id) scriptObj.id = target.list[idx].id;
+        target.list[idx] = scriptObj;
+      } else {
+        target.list.push(scriptObj);
+      }
+      target.ctx.saveSettingsDebounced?.();
+      uiCtx.showToast?.(
+        idx >= 0 ? '已更新酒馆全局正则，刷新楼层或新消息生效' : '已写入酒馆全局正则，刷新楼层或新消息生效',
+        'ok',
+      );
     }, opts);
   }
 

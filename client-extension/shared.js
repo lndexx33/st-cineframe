@@ -2,7 +2,7 @@
  * 绘幕 (CineFrame) 前端共享常量、API 封装、预设解析器与无障碍原语
  */
 
-export const CLIENT_VERSION = '2.1.6';
+export const CLIENT_VERSION = '2.1.7';
 export const MODULE_NAME = 'st-cineframe';
 export const API_BASE = '/api/plugins/cineframe';
 export const PREF_STORAGE_KEY = 'cf_client_prefs_v1';
@@ -428,6 +428,7 @@ export function normalizeMaxFrames(raw, fallback = 1) {
 
 export const DEFAULT_LOCAL_PREFS = {
   autoIllustrate: false,
+  allowCardAutoSlots: true,
   showFloatingDock: true,
   themeMode: 'auto', // 'auto' | 'light' | 'dark'
   insertPosition: 'anchor', // 'anchor' | 'bottom'
@@ -504,6 +505,177 @@ export function slotMatchesGroupId(slot, targetSlotGroupId) {
     return isFloorDefaultSlotGroupId(slot && typeof slot === 'object' ? slot : actual);
   }
   return actual === target;
+}
+
+const SLOT_RATIO_PRESETS = Object.freeze({
+  portrait: { sizeModeOverride: 'portrait', widthOverride: 832, heightOverride: 1216, aspectCss: '832 / 1216', label: '竖屏 2:3' },
+  landscape: { sizeModeOverride: 'landscape', widthOverride: 1216, heightOverride: 832, aspectCss: '1216 / 832', label: '横屏 3:2' },
+  wide: { sizeModeOverride: 'custom', widthOverride: 1280, heightOverride: 768, aspectCss: '1280 / 768', label: '宽屏 16:9' },
+  tall: { sizeModeOverride: 'custom', widthOverride: 768, heightOverride: 1280, aspectCss: '768 / 1280', label: '竖长屏 9:16' },
+  square: { sizeModeOverride: 'square', widthOverride: 1024, heightOverride: 1024, aspectCss: '1 / 1', label: '方图 1:1' },
+});
+
+const SLOT_RATIO_ALIAS_MAP = Object.freeze({
+  portrait: 'portrait',
+  '2:3': 'portrait',
+  '3:4': 'portrait',
+  vertical: 'portrait',
+  竖屏: 'portrait',
+  竖图: 'portrait',
+  landscape: 'landscape',
+  '3:2': 'landscape',
+  '4:3': 'landscape',
+  horizontal: 'landscape',
+  横屏: 'landscape',
+  横图: 'landscape',
+  '16:9': 'wide',
+  wide: 'wide',
+  宽屏: 'wide',
+  '9:16': 'tall',
+  square: 'square',
+  '1:1': 'square',
+  方图: 'square',
+  头像: 'square',
+});
+
+export function resolveSlotRatioPreset(rawRatio) {
+  const raw = String(rawRatio ?? '').trim();
+  if (!raw) return null;
+  const presetKey = SLOT_RATIO_ALIAS_MAP[raw.toLowerCase()];
+  if (presetKey && SLOT_RATIO_PRESETS[presetKey]) {
+    return { ...SLOT_RATIO_PRESETS[presetKey] };
+  }
+  const dimMatch = raw.match(/^(\d+)\s*[xX*×]\s*(\d+)$/);
+  if (dimMatch) {
+    const clampSnap64 = (n) => Math.min(2048, Math.max(256, Math.round(n / 64) * 64));
+    const rawW = Number(dimMatch[1]);
+    const rawH = Number(dimMatch[2]);
+    if (Number.isFinite(rawW) && Number.isFinite(rawH) && rawW > 0 && rawH > 0) {
+      const w = clampSnap64(rawW);
+      const h = clampSnap64(rawH);
+      return {
+        sizeModeOverride: 'custom',
+        widthOverride: w,
+        heightOverride: h,
+        aspectCss: `${w} / ${h}`,
+        label: `${w}×${h}`,
+      };
+    }
+  }
+  return null;
+}
+
+const SLOT_TEXT_SKIP_SELECTOR = 'script, style, .cf-illust-host, [data-cf-slot], [data-cf-slot-portal], [data-cf-trigger]';
+
+function extractVisibleSlotText(node, rootNode) {
+  if (!node) return '';
+  if (node.nodeType === 3 || node.nodeType === 4) {
+    return String(node.nodeValue ?? node.textContent ?? '');
+  }
+  if (node.nodeType !== 1) return '';
+  if (node !== rootNode && typeof node.matches === 'function' && node.matches(SLOT_TEXT_SKIP_SELECTOR)) {
+    return '';
+  }
+  if (node === rootNode && typeof node.matches === 'function' && node.matches('script, style, .cf-illust-host, [data-cf-trigger]')) {
+    return '';
+  }
+  const childNodes = node.childNodes;
+  if (childNodes && childNodes.length > 0) {
+    const parts = [];
+    for (const ch of childNodes) {
+      const t = extractVisibleSlotText(ch, rootNode);
+      if (t) parts.push(t);
+    }
+    return parts.join(' ');
+  }
+  const kids = Array.isArray(node.children) ? node.children : (node.children ? Array.from(node.children) : []);
+  const ownText = typeof node._textContent === 'string'
+    ? node._textContent
+    : (kids.length === 0 ? String(node.textContent || '') : '');
+  const parts = ownText ? [ownText] : [];
+  for (const ch of kids) {
+    const t = extractVisibleSlotText(ch, rootNode);
+    if (t) parts.push(t);
+  }
+  return parts.join(' ');
+}
+
+export function parseDeclarativeSlotOptions(el, { mesTextEl = null, autoIndex = 1 } = {}) {
+  if (!el || typeof el.hasAttribute !== 'function') return null;
+  const hasNewAttr = Boolean(el.hasAttribute('data-cf-slot'));
+  const hasLegacyAttr = Boolean(el.hasAttribute('data-cf-slot-portal'));
+  const rawNew = hasNewAttr ? String(el.getAttribute('data-cf-slot') ?? '').trim() : '';
+  const rawLegacy = hasLegacyAttr ? String(el.getAttribute('data-cf-slot-portal') ?? '').trim() : '';
+  const slotGroupId = rawNew || rawLegacy || (hasNewAttr ? `slot_auto_${Math.max(1, Number(autoIndex) || 1)}` : '');
+
+  const rawPlaceholder = String(el.getAttribute('data-cf-placeholder') || '').trim().toLowerCase();
+  const rawUi = String(el.getAttribute('data-cf-ui') || '').trim().toLowerCase();
+  const validUiMode = (rawUi === 'compact' || rawUi === 'frameless' || rawUi === 'full') ? rawUi : '';
+
+  let placeholderMode;
+  let uiMode;
+  if (!hasNewAttr && hasLegacyAttr) {
+    placeholderMode = rawPlaceholder === 'auto' ? 'auto' : 'none';
+    uiMode = validUiMode || 'full';
+  } else if (hasNewAttr) {
+    placeholderMode = (rawPlaceholder === 'none' || rawPlaceholder === 'off' || rawPlaceholder === 'false') ? 'none' : 'auto';
+    uiMode = validUiMode || 'compact';
+  } else {
+    placeholderMode = rawPlaceholder === 'auto' ? 'auto' : 'none';
+    uiMode = validUiMode || 'compact';
+  }
+
+  let targetTextOverride = String(el.getAttribute('data-cf-text') || '').trim();
+  if (!targetTextOverride) {
+    const rawFrom = String(el.getAttribute('data-cf-text-from') || '').trim();
+    const scopeRoot = mesTextEl || el.closest?.('.mes_text') || null;
+    if (rawFrom && scopeRoot) {
+      let found = null;
+      try {
+        if (rawFrom.startsWith('closest:')) {
+          const sel = rawFrom.slice('closest:'.length).trim();
+          const hit = sel ? (el.closest?.(sel) || null) : null;
+          if (hit && scopeRoot.contains?.(hit)) {
+            found = hit;
+          }
+        } else {
+          found = scopeRoot.querySelector?.(rawFrom) || null;
+        }
+      } catch {
+        found = null;
+      }
+      if (found) {
+        targetTextOverride = extractVisibleSlotText(found, found)
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 2400);
+      }
+    }
+  }
+
+  const userDemand = String(el.getAttribute('data-cf-demand') || '').trim();
+  const ratioPreset = resolveSlotRatioPreset(el.getAttribute('data-cf-ratio') || '');
+  const rawScope = String(el.getAttribute('data-cf-scope') || '').trim();
+  const characterScopeOverride = rawScope ? normalizeCharacterScope(rawScope, '') : '';
+  const autoDraw = Boolean(
+    el.hasAttribute('data-cf-auto')
+    && !['false', '0', 'off', 'no'].includes(String(el.getAttribute('data-cf-auto') || '').trim().toLowerCase()),
+  );
+  const label = String(el.getAttribute('data-cf-label') || '').trim() || '点击生成插图';
+
+  return {
+    slotGroupId,
+    hasNewAttr,
+    hasLegacyAttr,
+    placeholderMode,
+    uiMode,
+    targetTextOverride,
+    userDemand,
+    ratioPreset,
+    characterScopeOverride,
+    autoDraw,
+    label,
+  };
 }
 
 export function isHostMvuExtraAnalysisRunning() {
@@ -1070,7 +1242,7 @@ export function resetRuntimeModeForTests() {
 
 async function loadLocalBackendModule() {
   if (!localBackendModPromise) {
-    localBackendModPromise = import('./local-backend.js?v=2.1.6').then(async (mod) => {
+    localBackendModPromise = import('./local-backend.js?v=2.1.7').then(async (mod) => {
       loadedLocalBackendMod = mod;
       await mod.initLocalBackend();
       return mod;

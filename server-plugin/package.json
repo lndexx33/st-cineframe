@@ -1,6 +1,6 @@
 {
   "name": "sillytavern-plugin-cineframe",
-  "version": "2.1.6",
+  "version": "2.1.7",
   "description": "CineFrame (绘幕) - Zero-dependency native visual director & NAI/ComfyUI engine for SillyTavern",
   "main": "index.js",
   "type": "commonjs",
